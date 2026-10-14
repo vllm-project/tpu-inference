@@ -223,6 +223,9 @@ def _get_jax_mamba_type(
 class KVCacheManager:
 
     def __init__(self, runner: "TPUModelRunner"):
+        from tpu_inference.platforms import tpu_platform
+
+        tpu_platform._install_tpu_kv_cache_utils_hooks()
         self.runner = runner
         # Layer pairings for cross-layer KV sharing.
         # If an Attention layer `layer_name` is in the keys of this dict, it
@@ -948,8 +951,13 @@ class KVCacheManager:
                 else:
                     # TODO: unify the hybrid kv cache of jax path and tochax path.
                     num_kv_heads, head_size = jax_layer_kv_shape(i)
-                    # TODO: Re-enable sliding_window once mixed dims with sliding_window is supported.
-                    sliding_window = None
+                    layer_type = "full_attention"
+                    if hasattr(text_config, "layer_types") and i < len(
+                            text_config.layer_types):
+                        layer_type = text_config.layer_types[i]
+                    sliding_window = (getattr(text_config, "sliding_window",
+                                              None) if layer_type
+                                      == "sliding_attention" else None)
                     layer_configs[
                         f"layer.{i}"] = self._create_attention_layer_config(
                             block_size,
@@ -1382,21 +1390,34 @@ class KVCacheManager:
                         slot_num_blocks[slot_key] = mamba_num_blocks
                     elif not alloc_per_layer:
                         # Legacy single-cache aliasing for this tensor
-                        slot_key = (f"tensor_{i}", 0,
-                                    getattr(spec, 'num_kv_heads', None),
-                                    getattr(spec, 'head_size', None),
-                                    getattr(spec, 'dtype', None))
+                        if self._mixed_head_dim_page_sizes is not None:
+                            slot_key = (f"tensor_{i}", 0,
+                                        getattr(spec, 'num_kv_heads', None),
+                                        getattr(spec, 'head_size', None),
+                                        getattr(spec, 'dtype', None))
+                        else:
+                            slot_key = (f"tensor_{i}", 0,
+                                        getattr(spec, 'page_size_bytes', None),
+                                        getattr(spec, 'dtype', None))
                         slot_num_blocks[slot_key] = tensor_num_blocks
                     else:
                         stride_val = layer_stride if layer_stride > 0 else tensor_num_blocks * page_size_bytes
                         layer_offset = offset + j * stride_val
-                        slot_key = (
-                            layer_offset,
-                            block_stride,
-                            getattr(spec, 'num_kv_heads', None),
-                            getattr(spec, 'head_size', None),
-                            getattr(spec, 'dtype', None),
-                        )
+                        if self._mixed_head_dim_page_sizes is not None:
+                            slot_key = (
+                                layer_offset,
+                                block_stride,
+                                getattr(spec, 'num_kv_heads', None),
+                                getattr(spec, 'head_size', None),
+                                getattr(spec, 'dtype', None),
+                            )
+                        else:
+                            slot_key = (
+                                layer_offset,
+                                block_stride,
+                                getattr(spec, 'page_size_bytes', None),
+                                getattr(spec, 'dtype', None),
+                            )
                         slot_num_blocks[slot_key] = tensor_num_blocks
 
                     if not isinstance(spec, MambaSpec):
@@ -1415,7 +1436,11 @@ class KVCacheManager:
 
         # Pass 2: Allocate one physical cache per unique slot and map layers
         for slot_key, layer_names in slots.items():
-            first_layer_name = layer_names[0]
+            first_layer_name = max(
+                layer_names,
+                key=lambda ln: getattr(layer_name_to_spec[ln], 'num_kv_heads',
+                                       0),
+            )
             layer_spec = layer_name_to_spec[first_layer_name]
             num_blocks = slot_num_blocks[slot_key]
 
