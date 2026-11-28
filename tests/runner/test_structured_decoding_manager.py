@@ -160,17 +160,23 @@ class TestStructuredDecodingManager:
             # req-1 and req-3 require structured decoding
             # Bitmask rows follow structured_output_request_ids order, which
             # is scheduling order and need not be sorted (regression test
-            # for vllm-project/tpu-inference#3594).
+            # for vllm-project/tpu-inference#3594). "req-x" is not in the
+            # input batch: it must still consume its row so that req-1 keeps
+            # its own mask.
             mock_scheduler_output = MagicMock()
             mock_scheduler_output.structured_output_request_ids = [
-                "req-3", "req-1"
+                "req-3", "req-x", "req-1"
             ]
             # Bitmask: vocab_size=64, so 2 int32s per request
             # Mask for req-1: allow tokens 0-31
             mask1 = np.array([-1, 0], dtype=np.int32)
             # Mask for req-3: allow tokens 32-63
             mask2 = np.array([0, -1], dtype=np.int32)
-            mock_scheduler_output.grammar_bitmask = np.array([mask2, mask1])
+            # Mask for req-x: allow all tokens (would leave req-1 unmasked
+            # if req-1 were shifted onto this row)
+            mask_x = np.array([-1, -1], dtype=np.int32)
+            mock_scheduler_output.grammar_bitmask = np.array(
+                [mask2, mask_x, mask1])
 
             # Mock logits
             logits_shape = (num_reqs, self.runner.vocab_size)
