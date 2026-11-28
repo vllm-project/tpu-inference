@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from tpu_inference.layers.common.sharding import (
-    LazyShardingAxisName, ShardingAxisName, ShardingAxisName2D,
+    LazyShardingAxisName, Sharding, ShardingAxisName, ShardingAxisName2D,
     ShardingAxisNameBase, ShardingConfigManager, ShardingStrategy)
 
 
@@ -317,6 +317,33 @@ class TestShardingConfigManager(unittest.TestCase):
         manager = ShardingConfigManager.from_vllm_config(vllm_config)
         # Should use ss_tensor_parallelism (4)
         self.assertEqual(manager.tp_size, 4)
+
+
+class TestShardingOverrides(unittest.TestCase):
+
+    def test_phase_overrides_do_not_modify_all_rules(self):
+        logical_rules = {
+            "all": {
+                "mlp_tensor": "model"
+            },
+            "prefill": {
+                "attn_head": "data"
+            },
+        }
+        sharding = Sharding.__new__(Sharding)
+        sharding.vllm_config = MagicMock()
+        sharding.vllm_config.additional_config = {
+            "sharding": {
+                "logical_rules": logical_rules
+            }
+        }
+
+        prefill = sharding._get_overrides("prefill")
+        generate = sharding._get_overrides("generate")
+
+        self.assertEqual(prefill, {"mlp_tensor": "model", "attn_head": "data"})
+        self.assertEqual(generate, {"mlp_tensor": "model"})
+        self.assertEqual(logical_rules["all"], {"mlp_tensor": "model"})
 
 
 class TestLazyShardingAxisName(unittest.TestCase):
