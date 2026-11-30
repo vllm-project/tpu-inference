@@ -264,6 +264,15 @@ class TpuPlatform(Platform):
         logger.info("Using %s backend.", selected_backend.name)
         return selected_backend.get_path()
 
+    @staticmethod
+    def _disable_mamba_prefix_caching(cache_config, model_config) -> None:
+        """Disables mamba prefix caching and resets any derived mamba_block_size."""
+        set_mamba_prefix_caching(cache_config, False)
+        if (getattr(cache_config, "mamba_block_size", None) is not None
+                and not getattr(cache_config,
+                                "user_specified_mamba_block_size", False)):
+            cache_config.mamba_block_size = model_config.max_model_len
+
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
         try:
@@ -416,12 +425,8 @@ class TpuPlatform(Platform):
                 "[tpu_platform] Ignoring mamba_cache_mode='align' because "
                 "enable_prefix_caching is disabled; normalizing to "
                 "mamba_cache_mode='none'.")
-            set_mamba_prefix_caching(cache_config, False)
-            if (getattr(cache_config, "mamba_block_size", None) is not None
-                    and not getattr(cache_config,
-                                    "user_specified_mamba_block_size", False)):
-                cache_config.mamba_block_size = (
-                    vllm_config.model_config.max_model_len)
+            cls._disable_mamba_prefix_caching(cache_config,
+                                              vllm_config.model_config)
 
         # Hybrid (mamba/linear-attention) models cannot use prefix caching with
         # speculative decoding because verify windows need consecutive state slots.
@@ -432,13 +437,8 @@ class TpuPlatform(Platform):
                     "[tpu_platform] Disabling prefix caching: hybrid "
                     "(mamba/linear-attention) models do not support cached "
                     "prefixes with speculative decoding on TPU.")
-                set_mamba_prefix_caching(cache_config, False)
-                if (getattr(cache_config, "mamba_block_size", None) is not None
-                        and
-                        not getattr(cache_config,
-                                    "user_specified_mamba_block_size", False)):
-                    cache_config.mamba_block_size = (
-                        vllm_config.model_config.max_model_len)
+                cls._disable_mamba_prefix_caching(cache_config,
+                                                  vllm_config.model_config)
             elif (cache_config.prefix_match_unit is not None and
                   cache_config.prefix_match_unit < cache_config.block_size):
                 # Mamba prefix caching asks the worker to copy state between

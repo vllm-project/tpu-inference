@@ -384,6 +384,10 @@ class TestTpuPlatform:
                            match="'all' is not supported on TPU"):
             TpuPlatform.check_and_update_config(vllm_config)
 
+    @pytest.mark.parametrize(
+        "user_specified,expected_mamba_block_size",
+        [(False, 4096), (True, 16)],
+    )
     @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
            "")
     @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
@@ -391,7 +395,8 @@ class TestTpuPlatform:
         "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
     )
     def test_check_and_update_config_normalizes_mamba_align_without_prefix_caching(
-            self, mock_update, mock_sharding, vllm_config):
+            self, mock_update, mock_sharding, vllm_config, user_specified,
+            expected_mamba_block_size):
         """mamba_cache_mode='align' with enable_prefix_caching=False must fall back to 'none'."""
         vllm_config.parallel_config.pipeline_parallel_size = 1
         vllm_config.scheduler_config.is_multimodal_model = False
@@ -402,7 +407,8 @@ class TestTpuPlatform:
         vllm_config.cache_config.enable_prefix_caching = False
         vllm_config.cache_config.mamba_cache_mode = "align"
         vllm_config.cache_config.mamba_block_size = 16
-        vllm_config.cache_config.user_specified_mamba_block_size = False
+        vllm_config.cache_config.user_specified_mamba_block_size = (
+            user_specified)
         vllm_config.speculative_config = None
 
         TpuPlatform.check_and_update_config(vllm_config)
@@ -411,7 +417,8 @@ class TestTpuPlatform:
         assert vllm_config.cache_config.mamba_cache_mode == "none"
         assert mamba_prefix_caching_enabled(vllm_config.cache_config,
                                             vllm_config.model_config) is False
-        assert vllm_config.cache_config.mamba_block_size == 4096
+        assert (vllm_config.cache_config.mamba_block_size ==
+                expected_mamba_block_size)
 
     @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
            "")
