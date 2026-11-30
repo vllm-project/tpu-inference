@@ -6,6 +6,23 @@ from typing import List
 
 from setuptools import find_packages, setup
 
+# Install a .pth file into site-packages so the torch compatibility shim
+# (_tpu_torch_compat) runs before any user code.  This is needed because
+# vLLM imports torch._opaque_base at module scope and the TPU torch build
+# omits that internal module.
+try:
+    import site as _site
+    for _sp in _site.getsitepackages():
+        try:
+            _pth_dst = os.path.join(_sp, "_tpu_torch_compat.pth")
+            with open(_pth_dst, "w") as _f:
+                _f.write("import _tpu_torch_compat\n")
+            break
+        except OSError:
+            continue
+except Exception:
+    pass
+
 ROOT_DIR = os.path.dirname(__file__)
 
 
@@ -78,6 +95,7 @@ setup(
     long_description_content_type="text/markdown",
     author="tpu_inference Contributors",
     packages=find_packages(),
+    py_modules=["_tpu_torch_compat"],
     python_requires=">=3.10",
     install_requires=get_requirements(),
     include_package_data=True,

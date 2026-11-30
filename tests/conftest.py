@@ -35,6 +35,7 @@ Example Usage:
 ======================================================================
 """
 
+import _tpu_torch_compat  # noqa: F401,E402
 import os
 from unittest.mock import patch
 

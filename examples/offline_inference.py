@@ -4,6 +4,7 @@
 import json
 import os
 
+import _tpu_torch_compat  # noqa: F401,E402
 from vllm import LLM, EngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 

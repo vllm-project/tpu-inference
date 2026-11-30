@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Inject stubs for internal PyTorch modules that the TPU torch build omits
+# but upstream vLLM references at import time (torch._opaque_base).
+import _tpu_torch_compat  # noqa: F401,E402
+
 # Engine-first XLA load. Each Raiden module statically links its own XLA and its
 # own copy of `xla/pjrt/proto/execute_options.proto`; whichever is dlopened first
 # wins the protobuf registry and a later one aborts the process. Must precede
