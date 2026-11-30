@@ -165,6 +165,16 @@ class VllmFp8LinearMethod(
         # We need to monkeypatch init_fp8_linear_kernel and explicitly set use_marlin = True
         # in order to bypass using native vLLM's vllm/vllm/model_executor/layers/quantization/utils/quant_utils.py:scaled_quantize.
         vllm_fp8.init_fp8_linear_kernel = lambda *args, **kwargs: None
+
+        original_expose = vllm_fp8.expose_input_quant_key
+
+        def safe_expose_input_quant_key(layer, kernel):
+            if kernel is None:
+                return
+            original_expose(layer, kernel)
+
+        vllm_fp8.expose_input_quant_key = safe_expose_input_quant_key
+
         super().__init__(quant_config)
         self.use_marlin = True
 
