@@ -27,6 +27,7 @@ from vllm.config.multimodal import BaseDummyOptions
 from vllm.distributed.aux_output_connector.connector import \
     AuxOutputConnectorMetadata
 
+from tpu_inference.core.mamba_prefix_caching import set_mamba_prefix_caching
 from tpu_inference.models.common.interface import (ModelInterface,
                                                    MultiModalInterface)
 from tpu_inference.runner import utils as runner_utils
@@ -1723,7 +1724,7 @@ class TestTPUJaxRunnerDisableMM:
         runner.max_model_len = 1024
         runner.block_size = 16
         runner.kv_cache_config.has_mamba_layers = True
-        runner.cache_config.mamba_cache_mode = "align"
+        set_mamba_prefix_caching(runner.cache_config, True)
         runner.cache_config.mamba_block_size = 16
         runner.input_batch.num_reqs = 2
 
@@ -1738,7 +1739,7 @@ class TestTPUJaxRunnerDisableMM:
         assert TPUModelRunner._get_min_remaining_slots(runner) == 1
 
         # 3. Non-align mode ("none"): only capped by max_model_len
-        runner.cache_config.mamba_cache_mode = "none"
+        set_mamba_prefix_caching(runner.cache_config, False)
         runner.input_batch.num_tokens = np.array([16, 20], dtype=np.int32)
         assert TPUModelRunner._get_min_remaining_slots(runner) == 1004
 
@@ -1872,6 +1873,51 @@ def test_modify_prev_results_skips_request_resent_after_preemption():
     assert new_state.output_token_ids == [7, 8]
     assert runner.input_batch.token_ids_cpu[0].tolist() == [0] * 8
     assert runner.input_batch.num_tokens_no_spec[0] == 4
+
+
+def test_modify_prev_results_fixes_running_request_removed_from_batch():
+    """A running request that is not scheduled in the current step (e.g. a
+    paused or 0-token step) is removed from the persistent batch by
+    update_states before the previous step's results are written back. Its
+    placeholder must still be replaced, or re-adding it to the batch later
+    feeds placeholder token 0 to the model."""
+    req_state = SimpleNamespace(output_token_ids=[7, 0])  # 0 = placeholder
+    runner = _modify_prev_results_runner(req_state, req_state)
+    runner.input_batch.req_id_to_index = {}
+    with patch.object(runner_utils,
+                      "host_extract_sampled_tokens",
+                      return_value=[[42]]):
+        TPUModelRunner._modify_prev_results(runner)
+    assert req_state.output_token_ids == [7, 42]
+    assert runner.input_batch.token_ids_cpu[0].tolist() == [0] * 8
+
+
+def test_modify_prev_results_fixes_removed_request_with_spec_tokens():
+    """With spec decoding the previous step appended 1 + num_draft
+    placeholders; a removed request gets all of them replaced by the accepted
+    tokens (here 2 of 3)."""
+    req_state = SimpleNamespace(output_token_ids=[7, 0, 0, 0])
+    runner = _modify_prev_results_runner(req_state, req_state)
+    runner.input_batch.req_id_to_index = {}
+    runner._pre_async_results.scheduler_output = SimpleNamespace(
+        scheduled_spec_decode_tokens={"req": [11, 12]})
+    with patch.object(runner_utils,
+                      "host_extract_sampled_tokens",
+                      return_value=[[42, 43]]):
+        TPUModelRunner._modify_prev_results(runner)
+    assert req_state.output_token_ids == [7, 42, 43]
+
+
+def test_modify_prev_results_skips_finished_request():
+    req_state = SimpleNamespace(output_token_ids=[7, 0])
+    runner = _modify_prev_results_runner(req_state, req_state)
+    runner.input_batch.req_id_to_index = {}
+    runner.requests = {}
+    with patch.object(runner_utils,
+                      "host_extract_sampled_tokens",
+                      return_value=[[42]]):
+        TPUModelRunner._modify_prev_results(runner)
+    assert req_state.output_token_ids == [7, 0]
 
 
 def test_init_phased_profiling_uses_additional_config(monkeypatch, tmp_path):

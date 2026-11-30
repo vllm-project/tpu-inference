@@ -47,6 +47,8 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 
 import tpu_inference.envs as envs
 from tpu_inference import utils as common_utils
+from tpu_inference.core.mamba_prefix_caching import \
+    mamba_prefix_caching_enabled
 from tpu_inference.core.sched.utils import DEFAULT_MAX_DECODE_STEPS
 from tpu_inference.layers.common.attention_backend import (
     HostStepInputs, attention_backend_name, create_attention_backend)
@@ -95,6 +97,7 @@ from tpu_inference.spec_decode.jax.utils import (
     concat_last_sampled_tokens_and_draft_tokens, extend_logits_simple,
     extract_last_sampled_tokens, filter_speculative_logprobs,
     process_and_extend_logits)
+from tpu_inference.spec_decode.methods import uses_eagle
 from tpu_inference.spec_decode.ngram_proposer import NgramProposer
 from tpu_inference.utils import (device_array, make_optimized_mesh,
                                  time_function, to_jax_dtype, to_torch_dtype)
@@ -1103,7 +1106,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                         (self.max_num_reqs, ), dtype=np.int32)
             elif self.speculative_config.method == "dflash":
                 self.drafter = DFlashProposer(self.vllm_config, self)
-            elif self.speculative_config.use_eagle():
+            elif uses_eagle(self.speculative_config):
                 self.drafter = Eagle3Proposer(self.vllm_config, self)
             else:
                 raise NotImplementedError(
@@ -1609,20 +1612,15 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             if not sampled_ids:
                 continue
 
-            # If request not active in the *current* batch (e.g. finished or evicted), skip it.
             req_id = pre_req_ids[pre_req_idx]
-            if req_id not in self.input_batch.req_id_to_index:
-                continue
 
-            # A request preempted and re-sent as a new request in this step
-            # (vllm-project/vllm#63373) is back in the batch, but update_states
-            # replaced its state, which is being re-prefilled from
-            # prefill_token_ids. The previous step's sampled tokens belong to
-            # the dropped state, so don't write them into the new one.
+            # Skip requests whose state update_states() dropped or replaced:
+            # finished, preempted, or preempted and re-sent as a new request
+            # in this step (vllm-project/vllm#63373). A re-sent request is
+            # re-prefilled from prefill_token_ids, so the previous step's
+            # sampled tokens belong to the dropped state.
             if self.requests.get(req_id) is not req_state:
                 continue
-
-            req_idx = self.input_batch.req_id_to_index[req_id]
 
             # Updated on previous execute
             pre_num_placeholder_tokens = 1
@@ -1630,6 +1628,19 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             pre_num_placeholder_tokens += len(
                 pre_scheduler_output.scheduled_spec_decode_tokens.get(
                     req_id, []))
+            assert len(
+                req_state.output_token_ids) >= pre_num_placeholder_tokens
+
+            if req_id not in self.input_batch.req_id_to_index:
+                # Still running but not scheduled in this step (e.g. a paused
+                # or 0-token step), so update_states() removed it from the
+                # persistent batch. Fix its cached output so re-adding it to
+                # the batch later does not expose placeholder tokens.
+                del req_state.output_token_ids[-pre_num_placeholder_tokens:]
+                req_state.output_token_ids.extend(sampled_ids)
+                continue
+
+            req_idx = self.input_batch.req_id_to_index[req_id]
 
             end_idx = self.input_batch.num_tokens_no_spec[req_idx]
             num_sampled_tokens = min(len(sampled_ids),
@@ -1961,8 +1972,8 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         if len(remaining_slots) == 0:
             return 0
         min_remaining = int(np.min(remaining_slots))
-        if (self.kv_cache_config.has_mamba_layers and getattr(
-                self.cache_config, "mamba_cache_mode", "none") == "align"):
+        if (self.kv_cache_config.has_mamba_layers
+                and mamba_prefix_caching_enabled(self.cache_config)):
             # In mamba align mode (prefix caching), MambaManager does not
             # pre-allocate lookahead blocks and TPUMambaManager only caches
             # state checkpoints at block boundaries (seq_len % mamba_block_size == 0).
@@ -2011,6 +2022,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             tokens_indices_selector,
             _,
         ) = self._prepare_inputs(scheduler_output)
+        # continue_decode fuses sampling into the on-device decode loop and is
+        # only precompiled with the default (all filters) static flags.
+        if sampling_metadata is not None:
+            sampling_metadata = sampling_metadata.with_all_filters()
 
         init_tokens = input_ids
         # Map active rows correctly across DP buckets by checking valid query locations.
@@ -3258,8 +3273,8 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         # signature on those models is unchanged).
         # In align mode (prefix caching), mamba state indices are derived on-device
         # from the block tables, so mamba_state_indices is None.
-        if (self.kv_cache_config.has_mamba_layers and getattr(
-                self.cache_config, "mamba_cache_mode", "none") != "align"):
+        if (self.kv_cache_config.has_mamba_layers
+                and not mamba_prefix_caching_enabled(self.cache_config)):
             # Reorder mamba_state_indices per DP rank (like block_tables)
             # and convert global slot ids to rank-local indices so they
             # index correctly into the per-rank shard of the mamba state.

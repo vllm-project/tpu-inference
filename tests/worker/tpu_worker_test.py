@@ -38,6 +38,10 @@ def mock_vllm_config():
     mock_cache_conf.num_cpu_blocks = 0
 
     mock_parallel_conf = MagicMock()
+    # init_device() initializes vLLM's world group under this config, which
+    # reads the distributed timeouts; MagicMock values are not timedeltas.
+    mock_parallel_conf.distributed_timeout_seconds = None
+    mock_parallel_conf.effective_cpu_distributed_timeout = None
     mock_parallel_conf.tensor_parallel_size = 2
     mock_parallel_conf.data_parallel_size = 1
     mock_parallel_conf.pipeline_parallel_size = 1
