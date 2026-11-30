@@ -400,7 +400,7 @@ class _DisaggOrchestrator:
 def _create_engine_cores(
     slice_sizes: tuple[int, ...],
     vllm_config: VllmConfig,
-    log_stats: bool,
+    collect_stats: bool,
     executor_fail_callback: Optional[Callable] = None,
 ) -> list[vLLMEngineCore]:
     engine_cores = []
@@ -408,7 +408,7 @@ def _create_engine_cores(
         engine_core = vLLMEngineCore(
             vllm_config,
             disagg_executor.DisaggExecutor,
-            log_stats,
+            collect_stats,
             executor_fail_callback,
         )
 
@@ -451,9 +451,10 @@ class DisaggEngineCore(vLLMEngineCore):
         self,
         vllm_config: VllmConfig,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool = False,
         executor_fail_callback: Optional[Callable] = None,
     ):
+        log_stats = collect_stats
         self.vllm_config = vllm_config
 
         self.output_queue = queue.Queue[Union[tuple[int, EngineCoreOutputs],
@@ -615,11 +616,12 @@ class DisaggEngineCoreProc(vLLMEngineCoreProc):
         local_client: bool,
         handshake_address: str,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool = False,
         client_handshake_address: Optional[str] = None,
         engine_index: int = 0,
         **kwargs,
     ):
+        log_stats = collect_stats
         if 'dp_rank' in kwargs or 'local_dp_rank' in kwargs:
             logger.debug(
                 "Ignoring data parallelism arguments for non-DP disaggregated engine."

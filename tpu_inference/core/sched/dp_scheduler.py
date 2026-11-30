@@ -288,7 +288,7 @@ def _scheduler_worker_process(
         "block_size": block_size,
         "mm_registry": mm_registry,
         "include_finished_set": include_finished_set,
-        "log_stats": log_stats,
+        "collect_stats": log_stats,
     }
     if "hash_block_size" in sig.parameters:
         scheduler_kwargs["hash_block_size"] = hash_block_size
@@ -545,12 +545,13 @@ class DPScheduler(SchedulerInterface):
         hash_block_size: int = None,
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         include_finished_set: bool = False,
-        log_stats: bool = False,
+        collect_stats: bool = False,
     ) -> None:
         self.vllm_config = vllm_config
         self.block_size = block_size
         self.hash_block_size = hash_block_size if hash_block_size is not None else block_size
-        self.log_stats = log_stats
+        self.collect_stats = collect_stats
+        self.log_stats = collect_stats
         self.connector = None
         self.ec_connector = None
         self.structured_output_manager = structured_output_manager
@@ -650,7 +651,7 @@ class DPScheduler(SchedulerInterface):
                     hash_block_size=self.hash_block_size,
                     mm_registry=mm_registry,
                     include_finished_set=include_finished_set,
-                    log_stats=log_stats,
+                    log_stats=collect_stats,
                     original_scheduler_cls=original_scheduler_cls,
                 )
                 if self._start_method == "spawn":

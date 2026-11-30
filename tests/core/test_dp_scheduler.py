@@ -111,7 +111,7 @@ class TestDPScheduler:
                     kv_cache_config=mock_kv_cache_config,
                     structured_output_manager=mock_structured_output_manager,
                     block_size=16,
-                    log_stats=log_stats,
+                    collect_stats=log_stats,
                 )
         return scheduler
 
@@ -134,7 +134,7 @@ class TestDPScheduler:
                     kv_cache_config=mock_kv_cache_config,
                     structured_output_manager=mock_structured_output_manager,
                     block_size=16,
-                    log_stats=True,
+                    collect_stats=True,
                 )
 
                 # Verify processes and connections were created
@@ -221,7 +221,7 @@ class TestDPScheduler:
                             structured_output_manager=
                             mock_structured_output_manager,
                             block_size=16,
-                            log_stats=True,
+                            collect_stats=True,
                         )
 
                         # Verify init_none_hash was called with correct hash function
@@ -255,7 +255,7 @@ class TestDPScheduler:
                         structured_output_manager=
                         mock_structured_output_manager,
                         block_size=16,
-                        log_stats=True,
+                        collect_stats=True,
                     )
 
                     # Verify init_none_hash was NOT called
@@ -1795,7 +1795,7 @@ class TestDPScheduler:
                     kv_cache_config=mock_kv_cache_config,
                     structured_output_manager=mock_structured_output_manager,
                     block_size=16,
-                    log_stats=False,
+                    collect_stats=False,
                 )
 
         assert observed_during_spawn == [
@@ -1847,7 +1847,7 @@ class TestDPScheduler:
                         structured_output_manager=
                         mock_structured_output_manager,
                         block_size=16,
-                        log_stats=False,
+                        collect_stats=False,
                     )
 
         assert mock_vllm_config.compilation_config.static_forward_context == {
@@ -1876,7 +1876,7 @@ class TestDPScheduler:
                     kv_cache_config=mock_kv_cache_config,
                     structured_output_manager=mock_structured_output_manager,
                     block_size=16,
-                    log_stats=False,
+                    collect_stats=False,
                 )
 
         mock_get_context.assert_called_once_with("fork")
@@ -1950,7 +1950,7 @@ class TestDPScheduler:
                 structured_output_manager=mock_structured_output_manager,
                 block_size=16,
                 mm_registry="mm_registry",
-                log_stats=True,
+                collect_stats=True,
             )
 
         mock_get_context.assert_called_once_with("spawn")
