@@ -82,10 +82,8 @@ class _OpaqueObjectPatcher(importlib.abc.MetaPathFinder):
 
         def _exec_then_patch(module):
             orig_exec(module)
-            if not hasattr(module, "register_opaque_type"):
-                module.register_opaque_type = lambda *a, **k: None
-            if not hasattr(module, "register_custom_class"):
-                module.register_custom_class = lambda *a, **k: None
+            module.register_opaque_type = lambda *a, **k: None
+            module.register_custom_class = lambda *a, **k: None
 
         spec.loader.exec_module = _exec_then_patch
         return spec
