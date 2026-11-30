@@ -324,26 +324,28 @@ class TestShardingOverrides(unittest.TestCase):
     def test_phase_overrides_do_not_modify_all_rules(self):
         logical_rules = {
             "all": {
-                "mlp_tensor": "model"
+                "norm_scale": ("model", )
             },
             "prefill": {
-                "attn_head": "data"
+                "logits_tv": ("model", "data")
             },
         }
-        sharding = Sharding.__new__(Sharding)
-        sharding.vllm_config = MagicMock()
-        sharding.vllm_config.additional_config = {
+        vllm_config = MagicMock()
+        vllm_config.additional_config = {
             "sharding": {
                 "logical_rules": logical_rules
             }
         }
 
-        prefill = sharding._get_overrides("prefill")
-        generate = sharding._get_overrides("generate")
+        sharding_cfg = Sharding(vllm_config=vllm_config).get_sharding_cfg()
 
-        self.assertEqual(prefill, {"mlp_tensor": "model", "attn_head": "data"})
-        self.assertEqual(generate, {"mlp_tensor": "model"})
-        self.assertEqual(logical_rules["all"], {"mlp_tensor": "model"})
+        self.assertEqual(sharding_cfg.prefill_rules.norm_scale, ("model", ))
+        self.assertEqual(sharding_cfg.prefill_rules.logits_tv,
+                         ("model", "data"))
+        self.assertEqual(sharding_cfg.generate_rules.norm_scale, ("model", ))
+        self.assertNotEqual(sharding_cfg.generate_rules.logits_tv,
+                            ("model", "data"))
+        self.assertEqual(logical_rules["all"], {"norm_scale": ("model", )})
 
 
 class TestLazyShardingAxisName(unittest.TestCase):
