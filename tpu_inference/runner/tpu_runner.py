@@ -1039,7 +1039,12 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         additional_config = (getattr(self.vllm_config, "additional_config",
                                      None) or {})
         phased_opts = additional_config.get("phased_profiler_options") or {}
-        if phased_opts.get("enable") is False:
+        enable = phased_opts.get("enable")
+        if enable is not None and not isinstance(enable, bool):
+            raise TypeError(
+                f"phased_profiler_options['enable'] must be a bool, got {type(enable).__name__}"
+            )
+        if enable is False:
             self.phased_profiling_dir = ""
         else:
             self.phased_profiling_dir = (phased_opts.get("dir")
@@ -1063,7 +1068,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     "decode_kv_len_threshold"),
                 track_concurrency=phased_opts.get("track_concurrency"),
             )
-        elif phased_opts.get("enable") is True:
+        elif enable is True:
             logger.warning(
                 "Phased profiling is enabled in additional_config, but no "
                 "profile directory was specified (set 'dir' in "
