@@ -10,8 +10,11 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import os
 import sys
 import types
+
+os.environ.setdefault("VLLM_USE_LAYERNAME", "0")
 
 _STUB_ATTRS = {
     "torch._opaque_base": {"OpaqueBase": object},
