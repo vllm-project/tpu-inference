@@ -1372,7 +1372,7 @@ class TestKVCacheManager:
         )
         mock_hf_config = SimpleNamespace(
             model_type="qwen3_5_moe",
-            n_predict=1,
+            n_predict=2,
             text_config=mock_text_config,
         )
         mock_draft_model_config = SimpleNamespace(
@@ -1386,15 +1386,18 @@ class TestKVCacheManager:
 
         layer_configs = self.runner.get_kv_cache_layer_configs()
 
-        assert "draft_layer.0" in layer_configs
-        assert layer_configs["draft_layer.0"].is_draft is True
-        draft_spec = layer_configs["draft_layer.0"].spec
-        assert isinstance(draft_spec, AttentionSpec)
-        assert draft_spec.block_size == self.runner.vllm_config.cache_config.block_size
-        assert draft_spec.num_kv_heads == common_utils.get_padded_num_heads(
-            2, self.runner.mesh.shape["model"])
-        assert draft_spec.head_size == common_utils.get_padded_head_dim(256)
-        assert draft_spec.dtype == torch.bfloat16
+        for layer_name in ("draft_layer.0", "draft_layer.1"):
+            assert layer_name in layer_configs
+            assert layer_configs[layer_name].is_draft is True
+            draft_spec = layer_configs[layer_name].spec
+            assert isinstance(draft_spec, AttentionSpec)
+            assert draft_spec.block_size == self.runner.vllm_config.cache_config.block_size
+            assert draft_spec.num_kv_heads == common_utils.get_padded_num_heads(
+                2, self.runner.mesh.shape["model"])
+            assert draft_spec.head_size == common_utils.get_padded_head_dim(
+                256)
+            assert draft_spec.dtype == torch.bfloat16
+        assert "draft_layer.2" not in layer_configs
 
     def test_initialize_kv_cache_hybrid_mamba_with_draft_layer_tensor(self):
         # When draft_layer.0 is added to a hybrid model (e.g. Qwen3.5 with 10

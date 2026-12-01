@@ -426,21 +426,57 @@ class TestPrecompileSpecDecodeDPSharding:
 
     def test_precompile_extract_last_sampled_tokens_uses_attn_data_sharding(
             self):
-        manager = self._make_manager()
-        calls = {}
 
-        def record(name, fn, *args, **kwargs):
-            calls[name] = args
+        class _NonFullyAddressableArray:
 
-        manager._run_compilation = record
-        CompilationManager._precompile_extract_last_sampled_tokens(manager)
+            def __init__(self, arr):
+                self._arr = arr
+                self.sharding = arr.sharding
+                self.shape = arr.shape
+                self.dtype = arr.dtype
+                self.is_fully_addressable = False
 
-        extract_args = calls["worker0 extract_last_sampled_tokens"]
+        def run_for(async_scheduling: bool):
+            manager = self._make_manager()
+            manager.runner.scheduler_config.async_scheduling = async_scheduling
+            manager.runner.num_logits_paddings = [4, 32]
+            manager.runner.num_reqs_paddings = [8]
+            manager._should_skip_padding_combination = (
+                CompilationManager._should_skip_padding_combination.__get__(
+                    manager, CompilationManager))
+            orig_create = CompilationManager._create_dummy_tensor.__get__(
+                manager, CompilationManager)
+            manager._create_dummy_tensor = (
+                lambda *a, **kw: _NonFullyAddressableArray(
+                    orig_create(*a, **kw)))
+            calls = []
+
+            def record(name, fn, *args, **kwargs):
+                calls.append((name, args, kwargs))
+
+            manager._run_compilation = record
+            CompilationManager._precompile_extract_last_sampled_tokens(manager)
+            return calls
+
+        async_calls = run_for(async_scheduling=True)
+        # (num_logits=4, num_reqs=8) must be skipped; only (32, 8) runs.
+        assert [name for name, _, _ in async_calls] == [
+            "worker0 extract_last_sampled_tokens",
+            "worker0 _replicate_tokens_for_host",
+        ]
+        extract_args = async_calls[0][1]
         spec_meta, sampled_token_ids = extract_args[0], extract_args[1]
         assert spec_meta.draft_lengths.sharding.spec == PartitionSpec(
             ShardingAxisName.ATTN_DATA)
         assert sampled_token_ids.sharding.spec == PartitionSpec(
             ShardingAxisName.ATTN_DATA)
+        replicate_args = async_calls[1][1]
+        assert replicate_args == (sampled_token_ids, )
+
+        sync_calls = run_for(async_scheduling=False)
+        assert [name for name, _, _ in sync_calls] == [
+            "worker0 extract_last_sampled_tokens",
+        ]
 
     def test_precompile_extend_logits_simple_and_gather_logprobs_use_attn_data_sharding(
             self):

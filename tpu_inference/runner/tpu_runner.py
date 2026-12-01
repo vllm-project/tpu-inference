@@ -2444,7 +2444,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     and not getattr(next_tokens, "is_fully_addressable", True)
                     and
                     not getattr(next_tokens, "is_fully_replicated", False)):
-                with jax.set_mesh(self.mesh):
+                with self.maybe_forbid_compile, jax.set_mesh(self.mesh):
                     next_tokens = _replicate_tokens_for_host(next_tokens)
             next_tokens = jax.copy_to_host_async(next_tokens)
             # Async mode: assume all drafts accepted; `_prepare_inputs`
