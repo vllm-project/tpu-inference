@@ -452,15 +452,14 @@ def get_flax_model(
                 ),
                 donate_argnums=1,  # 0 is state_leaves, 1 is kv_cache
                 static_argnums=(5, ),  # 5 is layer_name_to_kvcache_index
-                static_argnames=("spec_step_idx", ),
             )
             _draft_step_fns[key] = fn
         return fn
 
-    def run_draft_model_impl(state_leaves, *args, **kwargs):
+    def run_draft_model_impl(state_leaves, *args):
         state = jax.tree_util.tree_unflatten(_state_treedef, state_leaves)
         model = nnx.merge(graphdef, state)
-        return model(*args, **kwargs)
+        return model(*args)
 
     logits_sharding = NamedSharding(
         mesh,
