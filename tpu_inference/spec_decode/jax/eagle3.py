@@ -72,16 +72,6 @@ class Eagle3Proposer:
 
     def load_model(self, target_model: Any) -> None:
         """Loads the draft model."""
-        if self.method == "mtp" and hasattr(self.runner.model, "mtp_model_fn"):
-            self.model_fn = self.runner.model.mtp_model_fn
-            self.compute_logits_fn = self.runner.model.mtp_compute_logits_fn
-            self.combine_hidden_states_fn = (
-                self.runner.model.mtp_combine_hidden_states_fn)
-            self.state = target_model
-            self.state_leaves = self.runner.state_leaves
-            self.model = self.runner.model
-            return
-
         shared_names = [
             "vllm_model.language_model.model.embed_tokens.weight",
             "vllm_model.model.embed_tokens.weight"
@@ -106,6 +96,7 @@ class Eagle3Proposer:
         self.state = model.state
         self.state_leaves = model.state_leaves
         self.model = model.model
+        self._shared_embed_paths: tuple[str, str] | None = None
 
         draft_model_impl = resolve_model_impl_type(self.vllm_config,
                                                    is_draft_model=True)
@@ -119,16 +110,22 @@ class Eagle3Proposer:
         # Reuse the target model's embedding if the draft model doesn't have its own or if they are identical, to save memory.
         # TODO(ranlihao): Unify the weight loading process for jax and torchax path.
         if draft_model_impl == "flax_nnx":
+            if callable(getattr(self.model, "bind_target_weights", None)):
+                self.refresh_shared_weights(target_model)
+                return
+
             from tpu_inference.models.jax.utils.weight_utils import get_param
 
             # 1. Resolve draft embed param in self.state
             draft_embed_param = None
+            draft_embed_path = None
             for path in [
                     "model.embed_tokens.weight", "model.embed.embedding",
                     "model.embed_tokens.embedding"
             ]:
                 try:
                     draft_embed_param = get_param(self.state, path)
+                    draft_embed_path = path
                     logger.info(f"Resolved draft model embedding path: {path}")
                     break
                 except ValueError:
@@ -136,6 +133,7 @@ class Eagle3Proposer:
 
             # 2. Resolve target embed param in target_model (which is already the target state)
             target_embed_param = None
+            target_embed_path = None
             for path in [
                     "model.language_model.embed_tokens.weight",
                     "language_model.embed_tokens.weight",
@@ -144,6 +142,7 @@ class Eagle3Proposer:
             ]:
                 try:
                     target_embed_param = get_param(target_model, path)
+                    target_embed_path = path
                     logger.info(
                         f"Resolved target model embedding path: {path}")
                     break
@@ -157,17 +156,23 @@ class Eagle3Proposer:
                         "Draft model does not have embedding. Setting draft model's embed_tokens to target model's embed"
                     )
                     draft_embed_param.value = target_embed_param.value
+                    self._shared_embed_paths = (draft_embed_path,
+                                                target_embed_path)
                 elif uses_gemma4_mtp(self.speculative_config):
                     logger.info(
                         "Setting draft model's embed_tokens to target model's embed unconditionally (Gemma4-MTP/KV-sharing layout)"
                     )
                     draft_embed_param.value = target_embed_param.value
+                    self._shared_embed_paths = (draft_embed_path,
+                                                target_embed_path)
                 elif jnp.array_equal(draft_embed_param.value,
                                      target_embed_param.value):
                     logger.info(
                         "Draft model's embed_tokens is identical to target model's embed. Sharing the embedding."
                     )
                     draft_embed_param.value = target_embed_param.value
+                    self._shared_embed_paths = (draft_embed_path,
+                                                target_embed_path)
                 else:
                     logger.info("Draft model has its own embed_tokens.")
             else:
@@ -177,6 +182,25 @@ class Eagle3Proposer:
 
         # The embed_tokens assignment above may have mutated `self.state`;
         # re-derive `state_leaves` so the dispatch-side view matches.
+        if isinstance(self.state, nnx.State):
+            self.state_leaves = tuple(jax.tree_util.tree_leaves(self.state))
+        else:
+            self.state_leaves = self.state
+
+    def refresh_shared_weights(self, target_state: Any) -> None:
+        """Re-binds target-shared weights (e.g. embeddings/LM head) after target state updates."""
+        if callable(getattr(self.model, "bind_target_weights", None)):
+            self.model.bind_target_weights(self.state, target_state)
+        elif getattr(self, "_shared_embed_paths", None) is not None:
+            from tpu_inference.models.jax.utils.weight_utils import get_param
+
+            draft_path, target_path = self._shared_embed_paths
+            get_param(self.state,
+                      draft_path).value = get_param(target_state,
+                                                    target_path).value
+        else:
+            return
+
         if isinstance(self.state, nnx.State):
             self.state_leaves = tuple(jax.tree_util.tree_leaves(self.state))
         else:
@@ -346,11 +370,10 @@ class Eagle3Proposer:
 
         # The last KV cache group is for the draft model.
         block_tables = get_draft_block_tables(self.runner, req_indices_dp)
-        block_tables = device_array(
-            self.mesh,
-            block_tables,
-            sharding=NamedSharding(self.mesh,
-                                   PartitionSpec(ShardingAxisName.ATTN_DATA)))
+        block_tables = device_array(self.mesh,
+                                    block_tables,
+                                    sharding=PartitionSpec(
+                                        ShardingAxisName.ATTN_DATA))
         num_reqs = num_reqs_dp
         return self._prepare_inputs(
             state_leaves=self.state_leaves,
@@ -591,18 +614,16 @@ class Eagle3Proposer:
         last_token_indices,
         target_hidden_states,
     ) -> tuple[list[jax.Array], jnp.ndarray]:
-        propose_fn = (self._propose
-                      if getattr(self.mesh.devices.flat[0], "platform", None)
-                      == "tpu" else self._propose_no_compiler_options)
-        return propose_fn(state_leaves=self.state_leaves,
-                          kv_caches=kv_caches,
-                          input_ids=input_ids,
-                          attn_metadata=attn_metadata,
-                          last_token_indices=last_token_indices,
-                          target_hidden_states=target_hidden_states,
-                          num_speculative_tokens=self.num_speculative_tokens,
-                          layer_name_to_kvcache_index=tuple(
-                              self.runner.layer_name_to_kvcache_index.items()))
+        return self._propose(
+            state_leaves=self.state_leaves,
+            kv_caches=kv_caches,
+            input_ids=input_ids,
+            attn_metadata=attn_metadata,
+            last_token_indices=last_token_indices,
+            target_hidden_states=target_hidden_states,
+            num_speculative_tokens=self.num_speculative_tokens,
+            layer_name_to_kvcache_index=tuple(
+                self.runner.layer_name_to_kvcache_index.items()))
 
     @jax.jit(
         donate_argnames=("kv_caches", ),
@@ -698,10 +719,3 @@ class Eagle3Proposer:
         draft_token_ids = self._stack_draft_token_ids(draft_token_ids_list)
 
         return kv_caches, draft_token_ids
-
-    _propose_no_compiler_options = jax.jit(
-        _propose.__wrapped__,
-        donate_argnames=("kv_caches", ),
-        out_shardings=(None, None),
-        static_argnums=(0, 7, 8),
-    )

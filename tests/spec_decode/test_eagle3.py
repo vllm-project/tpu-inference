@@ -456,48 +456,63 @@ def _create_mock_proposer(
     return Eagle3Proposer(vllm_config=vllm_config, runner=mock_runner)
 
 
-def test_load_model_builtin_mtp_from_runner_model():
-    """Verify Eagle3Proposer.load_model reuses built-in MTP functions and
-    state_leaves directly when self.runner.model exposes mtp_model_fn."""
+def test_load_model_binds_target_weights_and_refreshes_on_resync():
+    """Verify Eagle3Proposer.load_model loads a draft model via get_model(is_draft_model=True),
+    invokes bind_target_weights when exposed, and re-binds on refresh_shared_weights()."""
+    from flax import nnx
+
     proposer = _create_mock_proposer("mtp", 2)
 
-    target_state = mock.sentinel.target_state
-    target_leaves = (mock.sentinel.leaf0, mock.sentinel.leaf1)
-    target_model = mock.MagicMock()
-    target_model.mtp_model_fn = mock.sentinel.mtp_model_fn
-    target_model.mtp_compute_logits_fn = mock.sentinel.mtp_compute_logits_fn
-    target_model.mtp_combine_hidden_states_fn = (
-        mock.sentinel.mtp_combine_hidden_states_fn)
+    class DummyTarget(nnx.Module):
 
-    proposer.runner.model = target_model
+        def __init__(self):
+            self.embed = nnx.Param(jnp.full((4, 4), 2.0, dtype=jnp.float32))
+
+    class DummyDraft(nnx.Module):
+
+        def __init__(self):
+            self.embed = nnx.Param(jnp.zeros((4, 4), dtype=jnp.float32))
+            self.bind_calls = 0
+
+        def bind_target_weights(self, draft_state, target_state):
+            self.bind_calls += 1
+            draft_state["embed"].value = target_state["embed"].value
+
+    target_mod = DummyTarget()
+    _, target_state = nnx.split(target_mod)
+    draft_mod = DummyDraft()
+    _, draft_state = nnx.split(draft_mod)
+
     proposer.runner.state = target_state
-    proposer.runner.state_leaves = target_leaves
+    mock_iface = mock.MagicMock(
+        model_fn=mock.sentinel.draft_model_fn,
+        compute_logits_fn=mock.sentinel.draft_logits_fn,
+        pooler_fn=None,
+        combine_hidden_states_fn=mock.sentinel.combine_fn,
+        state=draft_state,
+        state_leaves=tuple(jax.tree_util.tree_leaves(draft_state)),
+        model=draft_mod,
+    )
 
-    with mock.patch("tpu_inference.spec_decode.jax.eagle3.get_model"
-                    ) as mock_get_model:
+    with mock.patch(
+            "tpu_inference.spec_decode.jax.eagle3.get_model",
+            return_value=mock_iface) as mock_get_model, mock.patch(
+                "tpu_inference.spec_decode.jax.eagle3.resolve_model_impl_type",
+                return_value="flax_nnx"):
         proposer.load_model(target_state)
 
-    mock_get_model.assert_not_called()
-    assert proposer.model_fn is mock.sentinel.mtp_model_fn
-    assert proposer.compute_logits_fn is mock.sentinel.mtp_compute_logits_fn
-    assert (proposer.combine_hidden_states_fn
-            is mock.sentinel.mtp_combine_hidden_states_fn)
-    assert proposer.state is target_state
-    assert proposer.state_leaves is target_leaves
-    assert proposer.model is target_model
+    mock_get_model.assert_called_once()
+    assert mock_get_model.call_args.kwargs["is_draft_model"] is True
+    assert draft_mod.bind_calls == 1
+    assert jnp.allclose(proposer.state_leaves[0],
+                        jnp.full((4, 4), 2.0, dtype=jnp.float32))
 
-    # Verify method="eagle3" does NOT hijack built-in mtp_model_fn
-    eagle3_proposer = _create_mock_proposer("eagle3", 2)
-    eagle3_proposer.runner.model = target_model
-    eagle3_proposer.runner.state = {}
-    with mock.patch(
-            "tpu_inference.spec_decode.jax.eagle3.get_model"
-    ) as mock_get_model_eagle3, mock.patch(
-            "tpu_inference.spec_decode.jax.eagle3.resolve_model_impl_type",
-            return_value="vllm"):
-        eagle3_proposer.load_model(target_state)
-    mock_get_model_eagle3.assert_called_once()
-    assert eagle3_proposer.model_fn is not mock.sentinel.mtp_model_fn
+    # Simulate RL weight sync replacing target_state leaf and refreshing drafter.
+    target_state["embed"].value = jnp.full((4, 4), 5.0, dtype=jnp.float32)
+    proposer.refresh_shared_weights(target_state)
+    assert draft_mod.bind_calls == 2
+    assert jnp.allclose(proposer.state_leaves[0],
+                        jnp.full((4, 4), 5.0, dtype=jnp.float32))
 
 
 def test_prepare_inputs_mtp():

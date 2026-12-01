@@ -960,27 +960,34 @@ class CompilationManager:
                     num_reqs=num_reqs)
 
     def _get_logits_dtype(self) -> jnp.dtype:
+        cached = getattr(self, "_logits_dtype", None)
+        if cached is not None:
+            return cached
         compute_logits_fn = getattr(self.runner, "compute_logits_fn", None)
         if compute_logits_fn is None:
-            return self.runner.model_config.dtype
-        hsize = self.runner.model_config.get_hidden_size()
-        num_reqs = self.runner.num_reqs_paddings[0]
-        hidden_states = jax.ShapeDtypeStruct(
-            (num_reqs, hsize),
-            jnp.bfloat16,
-            sharding=NamedSharding(
-                self.runner.mesh,
-                PartitionSpec(ShardingAxisName.ATTN_DATA, None)),
-        )
-        with self.runner.maybe_select_dummy_loras(
-                self.runner.lora_config, np.array([num_reqs], dtype=np.int32)):
-            lora_metadata = self.runner.lora_utils.extract_lora_metadata()
-            return jax.eval_shape(
-                self.runner.compute_logits_fn,
-                self.runner.state_leaves,
-                hidden_states,
-                lora_metadata,
-            ).dtype
+            dtype = self.runner.model_config.dtype
+        else:
+            hsize = self.runner.model_config.get_hidden_size()
+            num_reqs = self.runner.num_reqs_paddings[0]
+            hidden_states = jax.ShapeDtypeStruct(
+                (num_reqs, hsize),
+                jnp.bfloat16,
+                sharding=NamedSharding(
+                    self.runner.mesh,
+                    PartitionSpec(ShardingAxisName.ATTN_DATA, None)),
+            )
+            with self.runner.maybe_select_dummy_loras(
+                    self.runner.lora_config,
+                    np.array([num_reqs], dtype=np.int32)):
+                lora_metadata = self.runner.lora_utils.extract_lora_metadata()
+                dtype = jax.eval_shape(
+                    compute_logits_fn,
+                    self.runner.state_leaves,
+                    hidden_states,
+                    lora_metadata,
+                ).dtype
+        self._logits_dtype = dtype
+        return dtype
 
     def _precompile_select_from_array_helper(
         self,
@@ -993,6 +1000,7 @@ class CompilationManager:
         only_equal_paddings: bool = False,
         check_should_skip_padding: bool = True,
         dtype: Any = jnp.bfloat16,
+        compile_only: bool = True,
     ) -> None:
         """Precompile select_from_array operations with various input shape combinations.
 
@@ -1022,11 +1030,22 @@ class CompilationManager:
                         array_size, indices_count, only_equal_paddings):
                     continue
 
-                array = jax.ShapeDtypeStruct((array_size, hidden_dim),
-                                             dtype,
-                                             sharding=input_sharding)
-                indices_to_select = jax.ShapeDtypeStruct(
-                    (indices_count, ), jnp.int32, sharding=indices_sharding)
+                if compile_only:
+                    array = jax.ShapeDtypeStruct((array_size, hidden_dim),
+                                                 dtype,
+                                                 sharding=input_sharding)
+                    indices_to_select = jax.ShapeDtypeStruct(
+                        (indices_count, ),
+                        jnp.int32,
+                        sharding=indices_sharding)
+                else:
+                    array = self._create_dummy_tensor((array_size, hidden_dim),
+                                                      dtype,
+                                                      sharding=input_sharding)
+                    indices_to_select = self._create_dummy_tensor(
+                        (indices_count, ),
+                        jnp.int32,
+                        sharding=indices_sharding)
 
                 self._run_compilation(
                     f"select_from_array [{name}]",
@@ -1035,7 +1054,7 @@ class CompilationManager:
                     indices_to_select,
                     self.runner.mesh,
                     self.runner.vllm_config.sharding_config.prefill_cp_size,
-                    compile_only=True,
+                    compile_only=compile_only,
                     array_size=array_size,
                     index_size=indices_count,
                 )
@@ -1067,35 +1086,6 @@ class CompilationManager:
             input_sharding=hidden_states_sharding,
             indices_sharding=dp_sharding,
         )
-
-        if self.runner.speculative_config:
-            vocab_size = self.runner.vocab_size
-            logits_dtype = self._get_logits_dtype()
-            logits_sharding = NamedSharding(
-                self.runner.mesh,
-                PartitionSpec(ShardingAxisName.MLP_DATA,
-                              ShardingAxisName.MLP_TENSOR))
-            self._precompile_select_from_array_helper(
-                name=
-                f"worker{self.runner.rank} select bonus tokens for spec decoding",
-                source_paddings=self.runner.num_logits_paddings,
-                indices_paddings=self.runner.num_reqs_paddings,
-                hidden_dim=vocab_size,
-                input_sharding=logits_sharding,
-                indices_sharding=dp_sharding,
-                dtype=logits_dtype,
-            )
-            self._precompile_select_from_array_helper(
-                name=
-                f"worker{self.runner.rank} select target tokens for spec decoding",
-                source_paddings=self.runner.num_logits_paddings,
-                indices_paddings=self.runner.num_logits_paddings,
-                hidden_dim=vocab_size,
-                input_sharding=logits_sharding,
-                indices_sharding=dp_sharding,
-                only_equal_paddings=True,
-                dtype=logits_dtype,
-            )
 
     def _precompile_compute_logits(self) -> None:
         logger.info("Compiling compute_logits with different input shapes.")
@@ -1474,47 +1464,33 @@ class CompilationManager:
         logger.info("Compiling select_from_array with different input shapes.")
         vocab_size = self.runner.vocab_size
         logits_dtype = self._get_logits_dtype()
-        sharding = NamedSharding(
+        logits_sharding = NamedSharding(
             self.runner.mesh,
             PartitionSpec(ShardingAxisName.MLP_DATA,
                           ShardingAxisName.MLP_TENSOR))
         indices_sharding = NamedSharding(
             self.runner.mesh, PartitionSpec(ShardingAxisName.ATTN_DATA))
-
-        for num_logits in self.runner.num_logits_paddings:
-            array = self._create_dummy_tensor((num_logits, vocab_size),
-                                              logits_dtype, sharding)
-            for num_reqs in self.runner.num_reqs_paddings:
-                if self._should_skip_padding_combination(num_logits,
-                                                         num_reqs,
-                                                         only_equal=False):
-                    continue
-                # Case 1: Select bonus logits (indices shape (num_reqs, ))
-                indices_bonus = self._create_dummy_tensor(
-                    (num_reqs, ), jnp.int32, indices_sharding)
-                self._run_compilation(
-                    f"worker{self.runner.rank} select_bonus_logits",
-                    self.runner._select_from_array_fn,
-                    array,
-                    indices_bonus,
-                    self.runner.mesh,
-                    self.runner.vllm_config.sharding_config.prefill_cp_size,
-                    num_logits=num_logits,
-                    num_reqs=num_reqs,
-                )
-
-            # Case 2: Select target logits (indices shape (num_logits, ))
-            indices_target = self._create_dummy_tensor(
-                (num_logits, ), jnp.int32, indices_sharding)
-            self._run_compilation(
-                f"worker{self.runner.rank} select_target_logits",
-                self.runner._select_from_array_fn,
-                array,
-                indices_target,
-                self.runner.mesh,
-                self.runner.vllm_config.sharding_config.prefill_cp_size,
-                num_logits=num_logits,
-            )
+        self._precompile_select_from_array_helper(
+            name=f"worker{self.runner.rank} select_bonus_logits",
+            source_paddings=self.runner.num_logits_paddings,
+            indices_paddings=self.runner.num_reqs_paddings,
+            hidden_dim=vocab_size,
+            input_sharding=logits_sharding,
+            indices_sharding=indices_sharding,
+            dtype=logits_dtype,
+            compile_only=False,
+        )
+        self._precompile_select_from_array_helper(
+            name=f"worker{self.runner.rank} select_target_logits",
+            source_paddings=self.runner.num_logits_paddings,
+            indices_paddings=self.runner.num_logits_paddings,
+            hidden_dim=vocab_size,
+            input_sharding=logits_sharding,
+            indices_sharding=indices_sharding,
+            only_equal_paddings=True,
+            dtype=logits_dtype,
+            compile_only=False,
+        )
 
     def _precompile_extract_draft_token_ids(self) -> None:
         logger.info(

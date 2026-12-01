@@ -1395,9 +1395,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         """
         self.state_leaves = (tuple(jax.tree_util.tree_leaves(self.state)) if
                              isinstance(self.state, nnx.State) else self.state)
-        if getattr(self, "drafter", None) is not None and getattr(
-                self.drafter, "model", None) is self.model:
-            self.drafter.state_leaves = self.state_leaves
+        drafter = getattr(self, "drafter", None)
+        if drafter is not None and callable(
+                getattr(drafter, "refresh_shared_weights", None)):
+            drafter.refresh_shared_weights(self.state)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         runner_type = self.model_config.runner_type
@@ -3237,9 +3238,9 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     max_num_reqs_per_dp_rank=max_num_reqs_per_dp_rank,
                 ))
             logits_indices_view[:] = (
-                spec_decode_metadata.final_logits_indices_cpu if getattr(
-                    spec_decode_metadata, "final_logits_indices_cpu", None)
-                is not None else spec_decode_metadata.final_logits_indices)
+                spec_decode_metadata.final_logits_indices_cpu
+                if spec_decode_metadata.final_logits_indices_cpu is not None
+                else spec_decode_metadata.final_logits_indices)
 
         # Put to device
         sampling_metadata = TPUSupportedSamplingMetadata.from_input_batch(

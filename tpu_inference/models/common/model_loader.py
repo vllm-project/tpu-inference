@@ -437,15 +437,13 @@ def get_flax_model(
 
     _draft_step_fns: Dict[Any, Any] = {}
 
-    def _get_draft_step_fn(kv_caches, impl_fn=None):
-        if impl_fn is None:
-            impl_fn = run_draft_model_impl
+    def _get_draft_step_fn(kv_caches):
         shardings = _kv_cache_out_shardings(kv_caches)
-        key = (impl_fn, tuple(jax.tree.leaves(shardings)))
+        key = tuple(jax.tree.leaves(shardings))
         fn = _draft_step_fns.get(key)
         if fn is None:
             fn = jax.jit(
-                impl_fn,
+                run_draft_model_impl,
                 out_shardings=(
                     shardings,
                     hidden_states_sharding,
@@ -630,34 +628,6 @@ def get_flax_model(
     # `ModelInterface.model`. The torchax path sets the same attribute in
     # `models/vllm/vllm_model_wrapper.py`, so both paths define it.
     jit_model.step_fn_no_options = wrapped_model_fn_no_options
-
-    if (not is_draft_model and hasattr(jit_model, "mtp_forward")
-            and getattr(jit_model, "mtp_layer", None) is not None):
-
-        def run_mtp_model_impl(state_leaves, *args, **kwargs):
-            state = jax.tree_util.tree_unflatten(_state_treedef, state_leaves)
-            model = nnx.merge(graphdef, state)
-            return model.mtp_forward(*args, **kwargs)
-
-        def wrapped_mtp_model_fn(*args, **kwargs):
-            kwargs.pop("shared_attention_metadata", None)
-            return _get_draft_step_fn(args[1], run_mtp_model_impl)(*args,
-                                                                   **kwargs)
-
-        has_mtp_logits = hasattr(jit_model, "compute_mtp_logits")
-
-        @jax.jit(out_shardings=(logits_sharding))
-        def run_mtp_compute_logits(state_leaves, *args):
-            state = jax.tree_util.tree_unflatten(_state_treedef, state_leaves)
-            model = nnx.merge(graphdef, state)
-            hidden_state, *_ = args
-            if has_mtp_logits:
-                return model.compute_mtp_logits(hidden_state)
-            return model.compute_logits(hidden_state)
-
-        jit_model.mtp_model_fn = wrapped_mtp_model_fn
-        jit_model.mtp_compute_logits_fn = run_mtp_compute_logits
-        jit_model.mtp_combine_hidden_states_fn = combine_hidden_states
 
     return ModelInterface(
         model_fn=wrapped_model_fn,

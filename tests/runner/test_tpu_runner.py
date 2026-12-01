@@ -2039,27 +2039,25 @@ class TestTPUJaxRunnerDisableMM:
         np.testing.assert_array_equal(entry.rows, expert_indices[:2, :, 0, :])
 
     def test_refresh_state_leaves_updates_shared_drafter(self):
-        """refresh_state_leaves propagates runner.state_leaves to runner.drafter
-        when drafter shares the target model (built-in MTP)."""
-        shared_model = object()
-        drafter_shared = SimpleNamespace(model=shared_model, state_leaves=None)
+        """refresh_state_leaves invokes drafter.refresh_shared_weights(state)
+        so target-shared draft weights stay in sync after RL weight updates."""
+        seen_states = []
+        drafter = SimpleNamespace(refresh_shared_weights=seen_states.append)
         runner = SimpleNamespace(
             state=("leaf_a", "leaf_b"),
             state_leaves=None,
-            model=shared_model,
-            drafter=drafter_shared,
+            drafter=drafter,
         )
         TPUModelRunner.refresh_state_leaves(runner)
         assert runner.state_leaves == ("leaf_a", "leaf_b")
-        assert drafter_shared.state_leaves == ("leaf_a", "leaf_b")
+        assert seen_states == [("leaf_a", "leaf_b")]
 
-        separate_drafter = SimpleNamespace(model=object(),
-                                           state_leaves=("orig", ))
-        runner.drafter = separate_drafter
+        # Drafters without refresh_shared_weights (e.g. NgramProposer) are ignored.
+        runner.drafter = SimpleNamespace()
         runner.state = ("leaf_c", )
         TPUModelRunner.refresh_state_leaves(runner)
         assert runner.state_leaves == ("leaf_c", )
-        assert separate_drafter.state_leaves == ("orig", )
+        assert seen_states == [("leaf_a", "leaf_b")]
 
     def test_get_min_remaining_slots_mamba_align_mode(self):
         """In mamba align mode, _get_min_remaining_slots caps steps at block boundaries."""

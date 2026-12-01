@@ -762,13 +762,10 @@ class KVCacheManager:
                     if raw_head_size is None:
                         hidden_size = _get_draft_int("hidden_size")
                         num_attn_heads = _get_draft_int("num_attention_heads")
-                        if (hidden_size is not None
-                                and num_attn_heads is not None):
-                            raw_head_size = hidden_size // num_attn_heads
-                        else:
-                            raw_head_size = (
-                                draft_hf_config.hidden_size //
-                                draft_hf_config.num_attention_heads)
+                        raw_head_size = (hidden_size // num_attn_heads if
+                                         (hidden_size is not None
+                                          and num_attn_heads is not None) else
+                                         base_head_size)
 
                     num_kv_heads = common_utils.get_padded_num_heads(
                         raw_num_kv_heads, model_cnt)

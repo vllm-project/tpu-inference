@@ -189,8 +189,7 @@ class SpeculativeDecodingManager:
         next_prompt_token_id, is_in_prefill, num_reqs_dp = device_array(
             self.runner.mesh,
             (next_prompt_token_id, is_in_prefill, num_reqs_dp),
-            sharding=NamedSharding(self.runner.mesh,
-                                   PartitionSpec(ShardingAxisName.ATTN_DATA)))
+            sharding=(PartitionSpec(ShardingAxisName.ATTN_DATA)))
 
         aux_hidden_states_for_drafter = aux_hidden_states
 
@@ -245,18 +244,13 @@ class SpeculativeDecodingManager:
             # Since all groups share the same seq_lens and input_positions, any would work for those.
             # However, we specifically look for the draft layer or an attention layer key to get
             # the correct block_tables structure for the draft model (which is all attention).
-            if "draft_layer.0" in attn_metadata:
-                attn_metadata = attn_metadata["draft_layer.0"]
-            else:
-                attn_key = None
-                for key in attn_metadata.keys():
-                    if key.startswith("draft_layer.") or ".self_attn." in key:
-                        attn_key = key
-                        break
-                if attn_key is not None:
-                    attn_metadata = attn_metadata[attn_key]
-                else:
-                    attn_metadata = next(iter(attn_metadata.values()))
+            attn_key = (
+                "draft_layer.0" if "draft_layer.0" in attn_metadata else next(
+                    (k for k in attn_metadata
+                     if k.startswith("draft_layer.") or ".self_attn." in k),
+                    None))
+            attn_metadata = (attn_metadata[attn_key] if attn_key is not None
+                             else next(iter(attn_metadata.values())))
 
         req_ids = self.runner.input_batch.req_ids
         max_num_seqs = attn_metadata.seq_lens.shape[0]
@@ -287,8 +281,7 @@ class SpeculativeDecodingManager:
         next_prompt_token_id, is_in_prefill, num_reqs_dp = device_array(
             self.runner.mesh,
             (next_prompt_token_id, is_in_prefill, num_reqs_dp),
-            sharding=NamedSharding(self.runner.mesh,
-                                   PartitionSpec(ShardingAxisName.ATTN_DATA)))
+            sharding=(PartitionSpec(ShardingAxisName.ATTN_DATA)))
 
         if self.runner.speculative_config.method == "mtp":
             aux_hidden_states_for_drafter = (tuple(aux_hidden_states)
