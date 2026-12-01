@@ -32,7 +32,8 @@ from jax.sharding import Mesh
 
 from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
 from tpu_inference.layers.jax.linear import (JaxLinear,
-                                             JaxMergedColumnParallelLinear)
+                                             JaxMergedColumnParallelLinear,
+                                             JaxQKVParallelLinear)
 from tpu_inference.layers.jax.moe.moe import JaxMoE
 from tpu_inference.layers.jax.quantization import wna16
 from tpu_inference.layers.jax.quantization.compressed_tensors import \
@@ -290,6 +291,65 @@ class TestWNA16Load:
             y = layer(x)
         dequant = np.concatenate([d for _, d in shards], axis=0)
         expected = np.asarray(x, np.float32) @ dequant.T
+        assert y.shape == (4, sum(sizes))
+        assert _rel_err(y, expected) < 1e-2
+
+    @pytest.mark.parametrize("layer_kind", ["merged", "qkv"])
+    def test_merged_with_bias_matches_dequant(self, rngs, mesh, layer_kind):
+        """Per-projection biases arrive out of order through the merged bias
+        loader and are added after the fused output is un-interleaved."""
+        n_in = 128
+        config = CompressedTensorsConfig(_w4a16_config())
+        rng = np.random.default_rng(4)
+        with jax.set_mesh(mesh):
+            if layer_kind == "qkv":
+                layer = JaxQKVParallelLinear(hidden_size=n_in,
+                                             num_heads=2,
+                                             num_kv_heads=1,
+                                             head_dim=32,
+                                             use_bias=True,
+                                             dtype=jnp.bfloat16,
+                                             rngs=rngs,
+                                             quant_config=config,
+                                             prefix="self_attn.qkv_proj")
+                sizes = [64, 32, 32]
+            else:
+                sizes = [64, 96]
+                layer = JaxMergedColumnParallelLinear(n_in,
+                                                      sizes,
+                                                      rngs,
+                                                      use_bias=True,
+                                                      quant_config=config,
+                                                      prefix="mlp.gate_proj")
+            assert isinstance(layer.quant_method, WNA16MergedLinearMethod)
+            shards = [_random_w4a16(rng, size, n_in) for size in sizes]
+            biases = [
+                torch.from_numpy(
+                    rng.standard_normal((size, )).astype(np.float32))
+                for size in sizes
+            ]
+            order = list(reversed(range(len(sizes))))
+            for shard_id in order:
+                _load(layer, shards[shard_id][0], shard_id=shard_id)
+            for shard_id in order:
+                layer.bias.weight_loader(layer.bias, biases[shard_id],
+                                         shard_id)
+            assert layer.quant_method.process_weights_after_loading(layer)
+            bias = np.concatenate([b.numpy() for b in biases])
+            np.testing.assert_allclose(np.asarray(layer.bias[...], np.float32),
+                                       bias,
+                                       rtol=1e-2,
+                                       atol=1e-2)
+            # Compare the forward pass against the bias as stored (its dtype
+            # may round the float32 checkpoint values).
+            bias = np.asarray(layer.bias[...], np.float32)
+            x = jnp.asarray(rng.standard_normal((4, n_in)), dtype=jnp.bfloat16)
+            y = layer(x)
+            if layer_kind == "qkv":
+                y = jnp.concatenate([t.reshape(t.shape[0], -1) for t in y],
+                                    axis=-1)
+        dequant = np.concatenate([d for _, d in shards], axis=0)
+        expected = np.asarray(x, np.float32) @ dequant.T + bias
         assert y.shape == (4, sum(sizes))
         assert _rel_err(y, expected) < 1e-2
 

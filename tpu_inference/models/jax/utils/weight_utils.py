@@ -1161,6 +1161,25 @@ class LoadableWithIterator:
         return loader.load_weights(weights)
 
 
+def dummy_moe_staging_shape(param: nnx.Param) -> tuple[int, ...]:
+    """Shape dummy loaders generate for an MoE param with ``_weights_to_load``.
+
+    The normal loading flow reads PyTorch expert weights, which are transposed
+    (out_features, in_features) compared to JAX, and the post-loading fusion
+    expects that (E, F, D) layout instead of the param's (E, D, F) shape.
+    E = number of experts, D = input dimension, F = feed forward dimension.
+
+    Params flagged ``_staged_in_checkpoint_layout`` (e.g. W4A8 MoE packed
+    weights, scales and the 2D ``weight_shape``) are already shaped like the
+    checkpoint tensors, so only the expert axis is split.
+    """
+    param_shape = tuple(param.get_value().shape)
+    if getattr(param, "_staged_in_checkpoint_layout", False):
+        return param_shape
+    num_experts, input_dim, intermediate_dim = param_shape
+    return (num_experts, intermediate_dim, input_dim)
+
+
 @register_model_loader("jax_dummy")
 class JaxDummyModelLoader(DummyModelLoader):
     """A dummy weights loader for flax_nnx models.
@@ -1180,13 +1199,8 @@ class JaxDummyModelLoader(DummyModelLoader):
                 param_shape = param.get_value().shape
 
                 if is_moe:
-                    # For MoE parameters, the normal loading flow reads PyTorch
-                    # weights which are transposed (out_features, in_features)
-                    # compared to JAX. The downstream post-loading fusion methods
-                    # expect this transposed shape (E, F, D) instead of (E, D, F).
-                    # E = number of experts, D = input dimension, F = feed forward dimension
-                    num_experts, input_dim, intermediate_dim = param_shape
-                    param_shape = (num_experts, intermediate_dim, input_dim)
+                    param_shape = dummy_moe_staging_shape(param)
+                    num_experts = param_shape[0]
 
                 if jnp.issubdtype(param.get_value().dtype, jnp.integer):
                     dummy_weight = jax.random.randint(
