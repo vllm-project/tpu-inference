@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import inspect
 from typing import Any, Dict, Optional, Tuple
 
 import jax
@@ -65,10 +64,6 @@ _VLLM_PREFERRED_ARCHITECTURES: frozenset[str] = frozenset({
 # List of architectures that don't have pipeline parallelism support in jax yet.
 _PP_DISABLED_MODELS: frozenset[str] = frozenset(
     {"DeepseekV3ForCausalLM", "Eagle3LlamaForCausalLM", "GptOssForCausalLM"})
-
-_EVAL_SHAPE_KWARGS: dict[str, Any] = ({
-    "graph_updates": False
-} if "graph_updates" in inspect.signature(nnx.eval_shape).parameters else {})
 
 
 class UnsupportedArchitectureError(ValueError):
@@ -211,7 +206,7 @@ def _get_nnx_model(
                 mesh,
                 apply_to_abstract_model=True)
 
-            model = nnx.eval_shape(abstract_model_fn, **_EVAL_SHAPE_KWARGS)
+            model = nnx.eval_shape(abstract_model_fn, graph_updates=False)
             quantization_config = vllm_config.model_config.hf_config.quantization_config if hasattr(
                 vllm_config.model_config.hf_config,
                 "quantization_config") else {}
@@ -287,7 +282,7 @@ def _get_nnx_model(
                 mesh,
                 apply_to_abstract_model=True)
         with jax.set_mesh(mesh):
-            model = nnx.eval_shape(abstract_model_fn, **_EVAL_SHAPE_KWARGS)
+            model = nnx.eval_shape(abstract_model_fn, graph_updates=False)
         # Although the created model can already work, we still need to jit
         # the model creation again, otherwise the model forward will have
         # non-trivial overhead in PjitFunction.
