@@ -19,6 +19,11 @@ os.environ["XLA_FLAGS"] = "--xla_cpu_max_isa=AVX2 " + os.environ.get(
 os.environ[
     "LIBTPU_INIT_ARGS"] = "--xla_tpu_use_dynamic_smem_negotiation=true " + os.environ.get(
         "LIBTPU_INIT_ARGS", "")
+if "--xla_tpu_ragged_all_to_all_max_rdma_size_kib" not in os.environ[
+        "LIBTPU_INIT_ARGS"]:
+    os.environ[
+        "LIBTPU_INIT_ARGS"] = "--xla_tpu_ragged_all_to_all_max_rdma_size_kib=-1 " + os.environ[
+            "LIBTPU_INIT_ARGS"]
 
 # Monkeypatch vLLM to avoid ImportError: cannot import name 'SamplingParams' from 'vllm'
 # in vllm/v1/... submodules due to circular imports or lazy loading failures.

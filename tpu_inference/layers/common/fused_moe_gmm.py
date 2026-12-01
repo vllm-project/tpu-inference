@@ -37,6 +37,8 @@ from tpu_inference.kernels.sparse_core.ragged_gather_reduce_v3 import \
     ragged_gather_reduce as ragged_gather_reduce_v3
 from tpu_inference.kernels.sparse_core.ragged_gather_v2 import \
     ragged_gather_v2 as ragged_gather
+from tpu_inference.layers.common.fused_moe_ragged_a2a import \
+    fused_moe_ragged_a2a
 from tpu_inference.layers.common.linear import _safe_calculate_tiling
 from tpu_inference.layers.common.moe_router import select_experts
 from tpu_inference.layers.common.quantization import quantize_tensor
@@ -1502,6 +1504,37 @@ def fused_moe_func(
     dtype = hidden_states.dtype
 
     assert gating_output.shape == (num_tokens, global_num_experts)
+
+    if use_ep and envs.MOE_RAGGED_A2A:
+        ra2a_fp8 = envs.MOE_RAGGED_A2A_FP8
+        if (envs.FORCE_MOE_RANDOM_ROUTING or envs.MOE_HIERARCHICAL_DISPATCH
+                or envs.MOE_TC_PERMUTE or envs.MOE_FOLD_ROUTING_INTO_DISPATCH
+                or (all_gather_fp8 and not ra2a_fp8)):
+            logger.warning_once(
+                "MOE_RAGGED_A2A ignores FORCE_MOE_RANDOM_ROUTING, "
+                "MOE_HIERARCHICAL_DISPATCH, MOE_TC_PERMUTE, "
+                "MOE_FOLD_ROUTING_INTO_DISPATCH and the fp8 all-gather.")
+        return fused_moe_ragged_a2a(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            gating_output,
+            topk=topk,
+            renormalize=renormalize,
+            mesh=mesh,
+            activation=activation,
+            scoring_fn=scoring_fn,
+            capacity_factor=envs.MOE_RAGGED_A2A_CAPACITY_FACTOR,
+            defer_all_reduce=defer_all_reduce,
+            fp8=ra2a_fp8,
+            hash_based_topk_indices=hash_based_topk_indices,
+            expert_score_correction_bias=expert_score_correction_bias,
+            num_valid_tokens=num_valid_tokens,
+        )
 
     topk_weights, topk_indices = select_experts(
         gating_output,

@@ -93,6 +93,9 @@ if TYPE_CHECKING:
     RAGGED_GATHER_TRIM_ROWS: bool = True
     MOE_TC_PERMUTE: bool = False
     MOE_TC_PERMUTE_CAPACITY_FACTOR: float = 2.0
+    MOE_RAGGED_A2A: bool = False
+    MOE_RAGGED_A2A_CAPACITY_FACTOR: float = 0.0
+    MOE_RAGGED_A2A_FP8: bool = False
     USE_FUSED_EP_MOE_V2: bool = False
     FUSED_EP_MOE_V2_CAPACITY: int = 128
     FUSED_EP_MOE_V2_SHARDED_PLAN: bool = True
@@ -604,6 +607,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overflows in about 1 in 10 MoE layers on each device.
     "MOE_TC_PERMUTE_CAPACITY_FACTOR":
     lambda: float(os.getenv("MOE_TC_PERMUTE_CAPACITY_FACTOR") or "2.0"),
+    # Route EP MoE tokens with ragged all-to-all instead of replicating every
+    # token on every expert shard: each device takes its share of its
+    # attention-data rank's tokens and sends each shard only the rows routed
+    # to its experts. GMM_EP only; USE_GMM_FUSED_RS_KERNEL takes precedence.
+    # See fused_moe_ragged_a2a.py.
+    "MOE_RAGGED_A2A":
+    env_bool("MOE_RAGGED_A2A", default=False),
+    # Receive buffer rows per device as a multiple of the balanced load
+    # (tokens per device * topk). 0 sizes it for the worst case (dropless); a
+    # positive value drops the rows past it.
+    "MOE_RAGGED_A2A_CAPACITY_FACTOR":
+    lambda: float(os.getenv("MOE_RAGGED_A2A_CAPACITY_FACTOR") or "0"),
+    # Quantize the dispatch and return ragged all-to-all payloads to fp8
+    # (f8e4m3fn + per-row f32 scale).
+    "MOE_RAGGED_A2A_FP8":
+    env_bool("MOE_RAGGED_A2A_FP8", default=False),
     # Run EP MoE layers with tokamax's fused expert-parallel kernel
     # (MoEBackend.FUSED_EP_MOE_V2) instead of the GMM path. Supports fp8 weights
     # with per-channel scales and bf16 weights; any other layer raises an error.
