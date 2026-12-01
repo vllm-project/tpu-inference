@@ -32,17 +32,24 @@ from vllm.models.deepseek_v4.compressor import CompressorStateCache
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
-from vllm.v1.kv_cache_interface import (FullAttentionSpec, KVCacheConfig,
-                                        KVCacheSpec, MambaSpec,
-                                        MLAAttentionSpec, SlidingWindowSpec)
+from vllm.v1.core.single_type_kv_cache_manager import (FullAttentionManager,
+                                                       MambaManager,
+                                                       SlidingWindowManager)
+from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig,
+                                        KVCacheLayerConfig, KVCacheSpec,
+                                        MambaSpec, MLAAttentionSpec)
 
 from tpu_inference import envs as tpu_envs
 from tpu_inference import utils
 from tpu_inference import utils as common_utils
 from tpu_inference.core.hybrid_coordinator import (  # noqa: F401
-    DEFAULT_MAMBA_CACHE_MULTIPLIER, is_mamba_group, mamba_blocks_per_request,
-    mamba_pool_size, set_mamba_num_blocks)
-from tpu_inference.core.runner_slot_mamba import maybe_runner_slot_mamba_spec
+    DEFAULT_MAMBA_CACHE_MULTIPLIER, gdn_spec_scratch_num_blocks,
+    is_mamba_group, mamba_blocks_per_request, mamba_pool_size,
+    set_mamba_num_blocks, uses_gdn_spec_scratch)
+from tpu_inference.core.mamba_prefix_caching import \
+    mamba_prefix_caching_enabled
+from tpu_inference.core.runner_slot_mamba import \
+    maybe_runner_slot_mamba_layer_config
 from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.logger import init_logger
 from tpu_inference.models.common.kv_share import compute_kv_share_map
@@ -54,6 +61,7 @@ from tpu_inference.runner.kv_cache import (KVCacheMetadata,
                                            create_kv_caches,
                                            create_mamba_cache,
                                            get_attention_page_size_bytes)
+from tpu_inference.spec_decode.methods import uses_gemma4_mtp
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -113,12 +121,21 @@ class KVCacheManager:
         self._mamba_num_blocks: int | None = None
         self.actual_mamba_num_blocks: int | None = None
 
-    def _create_attention_spec(
-            self,
-            block_size: int,
-            num_kv_heads: int,
-            head_size: int,
-            sliding_window: bool | None = None) -> KVCacheSpec:
+    def scheduler_mamba_num_blocks(self, physical_num_blocks: int) -> int:
+        """Return scheduler-usable mamba blocks (excluding spec scratch rows)."""
+        return physical_num_blocks - gdn_spec_scratch_num_blocks(
+            self.runner.vllm_config, self.runner.max_num_reqs,
+            self.runner.dp_size)
+
+    def _create_attention_layer_config(
+        self,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        sliding_window: int | None = None,
+        *,
+        is_draft: bool = False,
+    ) -> KVCacheLayerConfig:
         if self.use_mla:
             page_size_bytes = get_attention_page_size_bytes(
                 self.runner.mesh, block_size, num_kv_heads, head_size,
@@ -127,13 +144,14 @@ class KVCacheManager:
             page_size_padded = (self._hybrid_uniform_page_size_bytes
                                 if self._hybrid_uniform_page_size_bytes
                                 is not None else int(page_size_bytes))
-            return MLAAttentionSpec(block_size=block_size,
-                                    num_kv_heads=1,
-                                    head_size=head_size,
-                                    dtype=self.runner.kv_cache_dtype,
-                                    cache_dtype_str=self.runner.vllm_config.
-                                    cache_config.cache_dtype,
-                                    page_size_padded=page_size_padded)
+            spec: KVCacheSpec = MLAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=head_size,
+                dtype=self.runner.kv_cache_dtype,
+                cache_dtype_str=self.runner.vllm_config.cache_config.
+                cache_dtype,
+                page_size_padded=page_size_padded)
         else:
             page_size_bytes = get_attention_page_size_bytes(
                 self.runner.mesh, block_size, num_kv_heads, head_size,
@@ -142,19 +160,19 @@ class KVCacheManager:
             page_size_padded = (self._hybrid_uniform_page_size_bytes
                                 if self._hybrid_uniform_page_size_bytes
                                 is not None else int(page_size_bytes))
-            if sliding_window is not None:
-                return SlidingWindowSpec(block_size=block_size,
-                                         num_kv_heads=num_kv_heads,
-                                         head_size=head_size,
-                                         dtype=self.runner.kv_cache_dtype,
-                                         sliding_window=sliding_window,
-                                         page_size_padded=page_size_padded)
-            else:
-                return FullAttentionSpec(block_size=block_size,
-                                         num_kv_heads=num_kv_heads,
-                                         head_size=head_size,
-                                         dtype=self.runner.kv_cache_dtype,
-                                         page_size_padded=page_size_padded)
+            spec = AttentionSpec(block_size=block_size,
+                                 num_kv_heads=num_kv_heads,
+                                 head_size=head_size,
+                                 dtype=self.runner.kv_cache_dtype,
+                                 page_size_padded=page_size_padded)
+        if sliding_window is not None:
+            layer_cfg = SlidingWindowManager.layer_config(
+                spec, sliding_window=sliding_window)
+        else:
+            layer_cfg = FullAttentionManager.layer_config(spec)
+        if is_draft:
+            layer_cfg = dataclasses.replace(layer_cfg, is_draft=True)
+        return layer_cfg
 
     def update_mamba_page_size_padded(
             self, layers: dict[str, AttentionLayerBase]) -> None:
@@ -237,11 +255,12 @@ class KVCacheManager:
 
         # Compute the unpadded mamba page size from an actual mamba module's
         # spec (shapes × dtype-size), ignoring any existing padding.
-        first_mamba_spec = mamba_modules[0].get_kv_cache_spec(
+        first_mamba_cfg = mamba_modules[0].get_kv_cache_config(
             self.runner.vllm_config)
-        assert isinstance(first_mamba_spec, MambaSpec)
+        assert first_mamba_cfg is not None and isinstance(
+            first_mamba_cfg.spec, MambaSpec)
         unpadded_mamba_page_size = dataclasses.replace(
-            first_mamba_spec, page_size_padded=None).page_size_bytes
+            first_mamba_cfg.spec, page_size_padded=None).page_size_bytes
 
         # Derive vLLM's kv-cache group layout. vLLM splits each type into
         # equal-sized groups of `group_size` layers, then allocates
@@ -312,7 +331,7 @@ class KVCacheManager:
             mamba_num_blocks = blocks_per_request * max_num_reqs + 1
             attn_num_blocks  = (HBM left over) / attn_page
 
-        with the `+1` covering the block pool's null block. 
+        with the `+1` covering the block pool's null block.
 
         Both pools have to fit in `gpu_memory_utilization x HBM` together.
         When they don't, the pool that can serve the most concurrent requests
@@ -327,7 +346,7 @@ class KVCacheManager:
                 layer (accounts for dtype packing like fp8).
             unpadded_mamba_page_size_bytes: bytes per slot per mamba layer
                 (`prod(shape) x dtype_size`, no padding).
-            num_attn_layers: total attention layers. 
+            num_attn_layers: total attention layers.
             num_mamba_layers: total mamba layers.
 
         Returns:
@@ -340,8 +359,7 @@ class KVCacheManager:
                 leaves too little HBM for even the minimum mamba pool.
         """
         cache_config = self.runner.cache_config
-        is_align_mode = (getattr(cache_config, "mamba_cache_mode",
-                                 "none") == "align")
+        is_align_mode = mamba_prefix_caching_enabled(cache_config)
         pinned_attn_blocks = cache_config.num_gpu_blocks_override
 
         devices = self.runner.mesh.devices.flatten()
@@ -385,6 +403,8 @@ class KVCacheManager:
         max_num_reqs = self.runner.max_num_reqs
         min_blocks_per_req, mamba_blocks_per_req = mamba_blocks_per_request(
             self.runner.vllm_config, is_align_mode)
+        scratch_num_blocks = gdn_spec_scratch_num_blocks(
+            self.runner.vllm_config, max_num_reqs, self.runner.dp_size)
         attn_blocks_per_req = max(
             1,
             cdiv(self.runner.model_config.max_model_len,
@@ -393,15 +413,18 @@ class KVCacheManager:
         mamba_bytes_per_block = (num_mamba_layers *
                                  unpadded_mamba_page_size_bytes)
         attn_bytes_per_block = num_attn_layers * attn_page_size_bytes
-        mamba_bytes_per_req = mamba_blocks_per_req * mamba_bytes_per_block
+        sched_mamba_bytes_per_req = (mamba_blocks_per_req *
+                                     mamba_bytes_per_block)
+        scratch_bytes = scratch_num_blocks * mamba_bytes_per_block
         attn_bytes_per_req = attn_blocks_per_req * attn_bytes_per_block
 
-        # Minimum mamba pool: every persistent-batch slot resident, plus the
-        # null block. Below this the runner cannot hold the active batch.
-        min_mamba_blocks = mamba_pool_size(max_num_reqs, min_blocks_per_req,
-                                           divisor)
-        mamba_num_blocks = mamba_pool_size(max_num_reqs, mamba_blocks_per_req,
-                                           divisor)
+        # Minimum mamba pool: resident slots + spec scratch rows + null block.
+        min_mamba_blocks = (
+            mamba_pool_size(max_num_reqs, min_blocks_per_req, divisor) +
+            scratch_num_blocks)
+        mamba_num_blocks = (
+            mamba_pool_size(max_num_reqs, mamba_blocks_per_req, divisor) +
+            scratch_num_blocks)
 
         if pinned_attn_blocks is not None:
             # The attention pool size is the user's explicit choice
@@ -419,8 +442,8 @@ class KVCacheManager:
                     f"HBM under gpu_memory_utilization={gpu_mem_util:.2f}: "
                     f"attention ({pinned_attn_blocks} blocks) requires "
                     f"{attn_gib:.2f} GiB and the minimum mamba pool "
-                    f"({min_mamba_blocks} blocks, {min_blocks_per_req} per "
-                    f"request) "
+                    f"({min_mamba_blocks} blocks: {min_blocks_per_req} per "
+                    f"request + {scratch_num_blocks} scratch) "
                     f"requires {mamba_gib:.2f} GiB, together more than the "
                     f"{avail / (2**30):.2f} GiB available. Decrease "
                     f"`num_gpu_blocks_override` or `max_num_seqs`, or raise "
@@ -430,17 +453,19 @@ class KVCacheManager:
             attn_num_blocks = round_down(
                 max(avail - mamba_num_blocks * mamba_bytes_per_block, 0) //
                 attn_bytes_per_block)
-            # Re-split the budget at the request count both can serve.
+            # Re-split remaining HBM (after fixed scratch rows) by servable reqs.
             if (mamba_num_blocks > min_mamba_blocks
                     and attn_num_blocks // attn_blocks_per_req
-                    < mamba_num_blocks // mamba_blocks_per_req):
+                    < (mamba_num_blocks - scratch_num_blocks) //
+                    mamba_blocks_per_req):
                 servable_reqs = min(
                     max_num_reqs,
-                    avail // (attn_bytes_per_req + mamba_bytes_per_req))
+                    max(avail - scratch_bytes, 0) //
+                    (attn_bytes_per_req + sched_mamba_bytes_per_req))
                 mamba_num_blocks = max(
                     min_mamba_blocks,
                     mamba_pool_size(servable_reqs, mamba_blocks_per_req,
-                                    divisor))
+                                    divisor) + scratch_num_blocks)
                 attn_num_blocks = round_down(
                     max(avail - mamba_num_blocks * mamba_bytes_per_block, 0) //
                     attn_bytes_per_block)
@@ -457,7 +482,8 @@ class KVCacheManager:
                     f"gpu_memory_utilization={gpu_mem_util:.2f}: the mamba "
                     f"pool needs {mamba_num_blocks} blocks "
                     f"({min_blocks_per_req} per request x "
-                    f"{max_num_reqs} requests) across {num_mamba_layers} "
+                    f"{max_num_reqs} requests + {scratch_num_blocks} scratch) "
+                    f"across {num_mamba_layers} "
                     f"layers at {unpadded_mamba_page_size_bytes} B/block, "
                     f"which leaves nothing of the {avail / (2**30):.2f} GiB "
                     f"available for attention. That is already the minimum "
@@ -467,29 +493,32 @@ class KVCacheManager:
             cache_config.num_gpu_blocks_override = int(attn_num_blocks)
 
         self._mamba_num_blocks = int(mamba_num_blocks)
-        cache_config.mamba_num_blocks = int(mamba_num_blocks)
-        set_mamba_num_blocks(int(mamba_num_blocks))
+        # Expose only non-scratch rows to the scheduler.
+        sched_mamba_num_blocks = int(mamba_num_blocks) - scratch_num_blocks
+        cache_config.mamba_num_blocks = sched_mamba_num_blocks
+        set_mamba_num_blocks(sched_mamba_num_blocks)
 
         attn_bytes = num_attn_layers * attn_num_blocks * attn_page_size_bytes
         mamba_bytes = (num_mamba_layers * mamba_num_blocks *
                        unpadded_mamba_page_size_bytes)
         attn_reqs = attn_num_blocks // attn_blocks_per_req
-        mamba_reqs = mamba_num_blocks // mamba_blocks_per_req
+        mamba_reqs = sched_mamba_num_blocks // mamba_blocks_per_req
         logger.info(
             "Compact-mamba KV cache%s: num_gpu_blocks_override=%d (attn%s), "
-            "_mamba_num_blocks=%d (%d blocks/request). HBM split: attn=%d "
-            "layers x %d blocks x %d B = %.2f GiB; mamba=%d layers x %d slots "
-            "x %d B = %.2f GiB; total=%.2f GiB / avail=%.2f GiB. At "
-            "max_model_len=%d that backs %d concurrent requests on the "
-            "attention side (%d blocks each) and %d on the mamba side, out of "
-            "max_num_reqs=%d.", " (align mode)" if is_align_mode else "",
-            attn_num_blocks,
+            "_mamba_num_blocks=%d (%d blocks/request + %d scratch). "
+            "HBM split: attn=%d layers x %d blocks x %d B = %.2f GiB; "
+            "mamba=%d layers x %d slots x %d B = %.2f GiB; "
+            "total=%.2f GiB / avail=%.2f GiB. At max_model_len=%d that backs "
+            "%d concurrent requests on the attention side (%d blocks each) "
+            "and %d on the mamba side, out of max_num_reqs=%d.",
+            " (align mode)" if is_align_mode else "", attn_num_blocks,
             ", user-pinned" if pinned_attn_blocks is not None else "",
-            mamba_num_blocks, mamba_blocks_per_req, num_attn_layers,
-            attn_num_blocks, attn_page_size_bytes, attn_bytes / (2**30),
-            num_mamba_layers, mamba_num_blocks, unpadded_mamba_page_size_bytes,
-            mamba_bytes / (2**30), (attn_bytes + mamba_bytes) / (2**30),
-            avail / (2**30), self.runner.model_config.max_model_len, attn_reqs,
+            mamba_num_blocks, mamba_blocks_per_req, scratch_num_blocks,
+            num_attn_layers, attn_num_blocks, attn_page_size_bytes,
+            attn_bytes / (2**30), num_mamba_layers, mamba_num_blocks,
+            unpadded_mamba_page_size_bytes, mamba_bytes / (2**30),
+            (attn_bytes + mamba_bytes) / (2**30), avail / (2**30),
+            self.runner.model_config.max_model_len, attn_reqs,
             attn_blocks_per_req, mamba_reqs, max_num_reqs)
 
     def _maybe_pad_pages_for_mixed_head_dims(
@@ -585,20 +614,20 @@ class KVCacheManager:
                       for (heads, dim), size in page_sizes.items()))
         return True
 
-    def get_kv_cache_spec(self):
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         # TODO(xiang): this hack tricks engine core to init successfully
 
         # NOTE(weiyu0824): Pass raw block_size (size before any parallelization).
         # vLLM applies dcp_size and pcp_size scaling internally; pre-multiplying block size causes a dcp_size * pcp_size miscalculation.
         block_size = self.runner.cache_config.block_size
-        kv_cache_spec: dict[str, KVCacheSpec] = {}
+        layer_configs: dict[str, KVCacheLayerConfig] = {}
 
         tp_axis_name = ShardingAxisName.ATTN_HEAD
         model_cnt = common_utils.get_mesh_shape_product(
             self.runner.mesh, tp_axis_name)
         # If use pure jax (MODEL_IMPL_TYPE=flax_nnx), we don't register
         # attention into compilation config.
-        # Use FullAttentionSpec for each layer
+        # Use FullAttentionManager + AttentionSpec for each layer
         # TODO(pooyam): Is it possible to merge the logic for vllm and non-vllm models?
         model_config = self.runner.model_config
         text_config = getattr(model_config, "hf_text_config",
@@ -639,8 +668,9 @@ class KVCacheManager:
                     continue
 
                 if self.use_mla:
-                    kv_cache_spec[f"layer.{i}"] = self._create_attention_spec(
-                        block_size, 1, mla_head_size)
+                    layer_configs[
+                        f"layer.{i}"] = self._create_attention_layer_config(
+                            block_size, 1, mla_head_size)
                 else:
                     # TODO(kwang3939): unify the hybrid kv cache of jax path and tochax path.
                     layer_type = "full_attention"
@@ -668,19 +698,21 @@ class KVCacheManager:
                     head_size = common_utils.get_padded_head_dim(head_size)
                     # TODO(kwang3939): Re-enable sliding_window once mixed dims with sliding_window is supported.
                     sliding_window = None
-                    kv_cache_spec[f"layer.{i}"] = self._create_attention_spec(
-                        block_size,
-                        num_kv_heads,
-                        head_size,
-                        sliding_window=sliding_window)
+                    layer_configs[
+                        f"layer.{i}"] = self._create_attention_layer_config(
+                            block_size,
+                            num_kv_heads,
+                            head_size,
+                            sliding_window=sliding_window)
 
             speculative_config = self.runner.speculative_config
-            if speculative_config:
+            if (speculative_config
+                    and speculative_config.draft_model_config is not None):
                 method = speculative_config.method
                 draft_model_config = speculative_config.draft_model_config
                 draft_hf_config = draft_model_config.hf_config
 
-                if speculative_config.use_gemma4_mtp():
+                if uses_gemma4_mtp(speculative_config):
                     from tpu_inference.models.common.kv_share import \
                         compute_mtp_kv_share_map
 
@@ -702,13 +734,19 @@ class KVCacheManager:
                         draft_hf_config.num_attention_heads)
                     for i in range(draft_num_layers):
                         if self.use_mla:
-                            kv_cache_spec[
-                                f"draft_layer.{i}"] = self._create_attention_spec(
-                                    block_size, 1, mla_head_size)
+                            layer_configs[
+                                f"draft_layer.{i}"] = self._create_attention_layer_config(
+                                    block_size,
+                                    1,
+                                    mla_head_size,
+                                    is_draft=True)
                         else:
-                            kv_cache_spec[
-                                f"draft_layer.{i}"] = self._create_attention_spec(
-                                    block_size, num_kv_heads, head_size)
+                            layer_configs[
+                                f"draft_layer.{i}"] = self._create_attention_layer_config(
+                                    block_size,
+                                    num_kv_heads,
+                                    head_size,
+                                    is_draft=True)
         else:
             # Else propagate attention modules from compilation config.
             layers = get_layers_from_vllm_config(
@@ -754,20 +792,39 @@ class KVCacheManager:
             logger.warning(f"Compilation num_layers = {len(layers)}")
 
             for layer_name, attn_module in layers.items():
+                is_draft = (getattr(attn_module, "is_draft_layer", False)
+                            is True)
                 if isinstance(attn_module, MambaBase):
-                    spec = attn_module.get_kv_cache_spec(
+                    layer_cfg = attn_module.get_kv_cache_config(
                         self.runner.vllm_config)
-                    if spec is not None:
-                        kv_cache_spec[
-                            layer_name] = maybe_runner_slot_mamba_spec(
-                                spec, self.runner.vllm_config)
+                    if layer_cfg is not None:
+                        params = layer_cfg.manager_config.params
+                        if (isinstance(params, MambaManager.Params) and
+                                uses_gdn_spec_scratch(self.runner.vllm_config)
+                                and params.num_speculative_blocks > 0):
+                            # Verify windows use runner scratch slots, so the
+                            # scheduler does not reserve spec mamba blocks.
+                            layer_cfg = dataclasses.replace(
+                                layer_cfg,
+                                manager_config=layer_cfg.manager_config.
+                                replace_params(num_speculative_blocks=0),
+                            )
+                        if is_draft:
+                            layer_cfg = dataclasses.replace(layer_cfg,
+                                                            is_draft=True)
+                        layer_configs[
+                            layer_name] = maybe_runner_slot_mamba_layer_config(
+                                layer_cfg, self.runner.vllm_config)
                     continue
 
                 if is_cache_for_ds_v4(attn_module):
-                    spec = attn_module.get_kv_cache_spec(
+                    layer_cfg = attn_module.get_kv_cache_config(
                         self.runner.vllm_config)
-                    if spec is not None:
-                        kv_cache_spec[layer_name] = spec
+                    if layer_cfg is not None:
+                        if is_draft:
+                            layer_cfg = dataclasses.replace(layer_cfg,
+                                                            is_draft=True)
+                        layer_configs[layer_name] = layer_cfg
                     continue
 
                 if disable_sliding_window:
@@ -776,7 +833,7 @@ class KVCacheManager:
                 if (kv_tgt_layer :=
                         attn_module.kv_sharing_target_layer_name) is not None:
                     # The layer doesn't need its own KV cache and will use that of
-                    # the target layer. We skip creating a KVCacheSpec for it, so
+                    # the target layer. We skip creating a KVCacheLayerConfig for it, so
                     # that KV cache management logic will act as this layer does
                     # not exist, and doesn't allocate KV cache for the layer. This
                     # enables the memory saving of cross-layer kv sharing, allowing
@@ -792,20 +849,27 @@ class KVCacheManager:
                         attn_module.head_size)
 
                     if attn_module.sliding_window is not None:
-                        kv_cache_spec[
-                            layer_name] = self._create_attention_spec(
+                        layer_configs[
+                            layer_name] = self._create_attention_layer_config(
                                 block_size,
                                 num_kv_heads,
                                 head_size,
-                                sliding_window=attn_module.sliding_window)
+                                sliding_window=attn_module.sliding_window,
+                                is_draft=is_draft)
                     elif self.use_mla:
-                        kv_cache_spec[
-                            layer_name] = self._create_attention_spec(
-                                block_size, 1, mla_head_size)
+                        layer_configs[
+                            layer_name] = self._create_attention_layer_config(
+                                block_size,
+                                1,
+                                mla_head_size,
+                                is_draft=is_draft)
                     else:
-                        kv_cache_spec[
-                            layer_name] = self._create_attention_spec(
-                                block_size, num_kv_heads, head_size)
+                        layer_configs[
+                            layer_name] = self._create_attention_layer_config(
+                                block_size,
+                                num_kv_heads,
+                                head_size,
+                                is_draft=is_draft)
                 elif attn_module.attn_type in (AttentionType.ENCODER,
                                                AttentionType.ENCODER_ONLY):
                     # encoder-only attention does not need KV cache.
@@ -816,7 +880,7 @@ class KVCacheManager:
                     raise ValueError(
                         f"Unknown attention type: {attn_module.attn_type}")
 
-        return kv_cache_spec
+        return layer_configs
 
     def get_kv_cache_layout(self):
         return DEFAULT_KV_CACHE_LAYOUT
@@ -830,7 +894,7 @@ class KVCacheManager:
         context_cnt = utils.get_mesh_shape_product(self.runner.mesh,
                                                    ShardingAxisName.KV_CONTEXT)
         block_sizes = [
-            kv_cache_group.kv_cache_spec.block_size *
+            kv_cache_group.block_size *
             (1 if is_mamba_group(kv_cache_group) else context_cnt)
             for kv_cache_group in kv_cache_config.kv_cache_groups
         ]
@@ -864,16 +928,9 @@ class KVCacheManager:
         if not kv_cache_config.kv_cache_groups:
             return
 
-        layer_name_to_spec = {}
+        layer_name_to_spec: dict[str, KVCacheSpec] = {}
         for group in kv_cache_config.kv_cache_groups:
-            group_spec = group.kv_cache_spec
-            if hasattr(group_spec, 'kv_cache_specs'):
-                for layer_name in group.layer_names:
-                    layer_name_to_spec[layer_name] = group_spec.kv_cache_specs[
-                        layer_name]
-            else:
-                for layer_name in group.layer_names:
-                    layer_name_to_spec[layer_name] = group.kv_cache_spec
+            layer_name_to_spec.update(group.kv_cache_specs)
 
         # set the kv cache layout which is needed by kv connectors
         # NOTE(jcgu): please update the default value when the order changes
@@ -994,18 +1051,16 @@ class KVCacheManager:
                         tensor_num_blocks = kv_cache_tensor.size // page_size_bytes
                     alloc_per_layer = False
 
-            # num_blocks must be a multiple of the sharding divisor
-            tensor_num_blocks = (tensor_num_blocks // divisor) * divisor
             if self.runner.cache_config.num_gpu_blocks_override is not None:
                 tensor_num_blocks = min(
                     tensor_num_blocks,
                     self.runner.cache_config.num_gpu_blocks_override)
+            # num_blocks must be a multiple of the sharding divisor
+            tensor_num_blocks = (tensor_num_blocks // divisor) * divisor
 
-            mamba_cache_mode = getattr(self.runner.cache_config,
-                                       "mamba_cache_mode", "none")
             if self._mamba_num_blocks is not None:
                 mamba_num_blocks = self._mamba_num_blocks
-            elif mamba_cache_mode == "align":
+            elif mamba_prefix_caching_enabled(self.runner.cache_config):
                 mamba_num_blocks = tensor_num_blocks
             else:
                 # Mamba state is recurrent: one slot per *active* request,
@@ -1023,9 +1078,15 @@ class KVCacheManager:
                     "mamba_num_blocks to %d (max_num_reqs=%d, "
                     "spec_stride=%d, divisor=%d).", mamba_num_blocks,
                     self.runner.max_num_reqs, mamba_slot_stride, divisor)
-            if self.actual_mamba_num_blocks is None:
-                self.actual_mamba_num_blocks = mamba_num_blocks
-            kv_cache_config.mamba_num_blocks = int(mamba_num_blocks)
+            if kv_cache_config.has_mamba_layers or duplicate_shared_layers:
+                if self.actual_mamba_num_blocks is None:
+                    self.actual_mamba_num_blocks = mamba_num_blocks
+                sched_mamba_num_blocks = self.scheduler_mamba_num_blocks(
+                    int(mamba_num_blocks))
+                kv_cache_config.mamba_num_blocks = sched_mamba_num_blocks
+                self.runner.cache_config.mamba_num_blocks = (
+                    sched_mamba_num_blocks)
+                set_mamba_num_blocks(sched_mamba_num_blocks)
 
             offset = getattr(kv_cache_tensor, 'offset', 0)
             layer_stride = getattr(kv_cache_tensor, 'layer_stride', 0)
@@ -1377,12 +1438,12 @@ class KVCacheManager:
             swa_layers_in_group: list[str] = []
             for layer_name in group.layer_names:
                 spec = layer_name_to_spec[layer_name]
-                if isinstance(spec, MLAAttentionSpec):
-                    mla_layer_names.append(layer_name)
-                elif layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
+                if layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
                     state_layer_names.append(layer_name)
                 elif "swa_cache" in layer_name:
                     swa_layers_in_group.append(layer_name)
+                elif isinstance(spec, MLAAttentionSpec):
+                    mla_layer_names.append(layer_name)
                 else:
                     raise ValueError(
                         "[kv-cache] DSv4 layer has no known role (expected an "
@@ -1827,6 +1888,7 @@ class KVCacheManager:
             sampling_params=request.sampling_params,
             block_ids=tuple(block_ids),
             num_computed_tokens=request.num_computed_tokens,
+            prefill_token_ids=request.prefill_token_ids,
             lora_request=request.lora_request,
             mm_features=getattr(request, "mm_features", []),
             pooling_params=getattr(request, "pooling_params", None),
