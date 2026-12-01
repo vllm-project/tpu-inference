@@ -122,33 +122,6 @@ class W4A8FusedMoEMethod(QuantizeMethodBase):
                 f"divisible by group_size ({gs_2}).")
         return gs_13, gs_2
 
-    @staticmethod
-    def _check_gmm_tp_divisibility(intermediate_size: int, gs_2: int,
-                                   tp_size: int) -> None:
-        """Reject shapes GMM_TP cannot shard before any expert is loaded.
-
-        GMM_TP shards ``w2`` and its ``[E, F // gs_2, 1, D]`` scale along F
-        across ``MLP_TENSOR``, so every shard must hold whole w2 groups.
-        Channelwise w2 (a single group) replicates its scale and only needs F
-        itself to split evenly.
-        """
-        if tp_size <= 1:
-            return
-        if intermediate_size % tp_size:
-            raise NotImplementedError(
-                f"W4A8 MoE on GMM_TP needs intermediate_size "
-                f"({intermediate_size}) divisible by the MLP tensor-parallel "
-                f"size ({tp_size}).")
-        num_groups = intermediate_size // gs_2
-        if num_groups > 1 and num_groups % tp_size:
-            raise NotImplementedError(
-                f"W4A8 MoE on GMM_TP needs intermediate_size // group_size "
-                f"({intermediate_size} // {gs_2} = {num_groups}) divisible by "
-                f"the MLP tensor-parallel size ({tp_size}) so each shard of "
-                f"down_proj holds whole quantization groups. Use expert "
-                f"parallelism (GMM_EP) or a tensor-parallel size that divides "
-                f"{num_groups}.")
-
     def create_weights_jax(self, layer: JaxRoutedExperts | JaxMoE,
                            *weight_args, rngs, **extra_weight_attrs) -> None:
         if layer.moe_backend not in W4A8_QUANT_METHOD_SUPPORTED_MOE_BACKENDS:
@@ -160,11 +133,6 @@ class W4A8FusedMoEMethod(QuantizeMethodBase):
         D = layer.hidden_size
         F = layer.intermediate_size_moe
         gs_13, gs_2 = self._resolve_group_sizes(D, F)
-        if layer.moe_backend == MoEBackend.GMM_TP:
-            self._check_gmm_tp_divisibility(
-                F, gs_2,
-                get_mesh_shape_product(layer.mesh,
-                                       ShardingAxisName.MLP_TENSOR))
         self._gs_13 = gs_13
         self._gs_2 = gs_2
 
@@ -192,14 +160,10 @@ class W4A8FusedMoEMethod(QuantizeMethodBase):
             ("w_down_weight_scale", (E, D, F // gs_2), jnp.bfloat16),
             ("w_down_weight_shape", (E, 2), jnp.int32),
         ]
-        # These staging buffers hold checkpoint-layout tensors (and the 2D
-        # weight_shape), not (E, D, F) kernels; the flag tells dummy loaders
-        # to split them per expert without transposing.
         for name, shape, dtype in specs:
             param = nnx.Param(jnp.zeros(shape, dtype=dtype),
                               eager_sharding=False,
-                              _weights_to_load=[None for _ in range(E)],
-                              _staged_in_checkpoint_layout=True)
+                              _weights_to_load=[None for _ in range(E)])
             param.set_metadata("mesh", cpu_mesh())
             setattr(layer, name, param)
 
