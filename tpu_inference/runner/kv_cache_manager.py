@@ -723,20 +723,14 @@ class KVCacheManager:
                     for draft_layer, target_layer in redirects.items():
                         self.shared_kv_cache_layers[draft_layer] = target_layer
                 elif method in ("eagle3", "dflash", "mtp"):
-                    draft_text_config = (
-                        getattr(draft_model_config, "hf_text_config", None)
-                        or getattr(draft_hf_config, "text_config", None)
-                        or draft_hf_config)
+                    draft_text_config = getattr(draft_model_config,
+                                                "hf_text_config",
+                                                draft_hf_config)
                     if method == "eagle3":
                         draft_num_layers = 1
                     elif method == "mtp":
-                        draft_num_layers = (
-                            getattr(draft_text_config,
-                                    "num_nextn_predict_layers", None)
-                            or getattr(draft_text_config,
-                                       "mtp_num_hidden_layers", None)
-                            or getattr(draft_text_config, "n_predict", None)
-                            or 1)
+                        draft_num_layers = getattr(draft_hf_config,
+                                                   "n_predict", None) or 1
                     else:
                         draft_num_layers = getattr(draft_text_config,
                                                    "num_hidden_layers", 1)

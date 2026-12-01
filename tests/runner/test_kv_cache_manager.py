@@ -1365,7 +1365,6 @@ class TestKVCacheManager:
         # hidden_size // num_attention_heads).
         self.runner.vllm_config.compilation_config.static_forward_context = {}
         mock_text_config = SimpleNamespace(
-            mtp_num_hidden_layers=1,
             num_key_value_heads=2,
             hidden_size=4096,
             num_attention_heads=32,  # 4096 // 32 == 128, but head_dim is 256
@@ -1373,6 +1372,7 @@ class TestKVCacheManager:
         )
         mock_hf_config = SimpleNamespace(
             model_type="qwen3_5_moe",
+            n_predict=1,
             text_config=mock_text_config,
         )
         mock_draft_model_config = SimpleNamespace(
