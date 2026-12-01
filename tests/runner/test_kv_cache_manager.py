@@ -1242,16 +1242,16 @@ class TestKVCacheManager:
     def test_get_kv_cache_spec_with_eagle3(self):
         # tests we create kv cache spec for eagle3 draft model
         self.runner.vllm_config.compilation_config.static_forward_context = {}
-        mock_speculative_config = MagicMock()
-        mock_speculative_config.method = "eagle3"
-        mock_draft_model_config = MagicMock()
-        mock_hf_config = MagicMock()
-        mock_hf_config.num_key_value_heads = 4
-        mock_hf_config.hidden_size = 1024
-        mock_hf_config.num_attention_heads = 8
-        mock_draft_model_config.hf_config = mock_hf_config
-        mock_speculative_config.draft_model_config = mock_draft_model_config
-        self.runner.speculative_config = mock_speculative_config
+        mock_hf_config = SimpleNamespace(
+            num_key_value_heads=4,
+            hidden_size=1024,
+            num_attention_heads=8,
+        )
+        mock_draft_model_config = SimpleNamespace(hf_config=mock_hf_config)
+        self.runner.speculative_config = SimpleNamespace(
+            method="eagle3",
+            draft_model_config=mock_draft_model_config,
+        )
 
         layer_configs = self.runner.get_kv_cache_layer_configs()
 
@@ -1272,14 +1272,12 @@ class TestKVCacheManager:
         self.runner.kv_cache_manager.use_mla = True
 
         self.runner.vllm_config.compilation_config.static_forward_context = {}
-        mock_speculative_config = MagicMock()
-        mock_speculative_config.method = "eagle3"
-        mock_draft_model_config = MagicMock()
-        mock_hf_config = MagicMock()
-        mock_hf_config.num_key_value_heads = 4
-        mock_hf_config.hidden_size = 1024
-        mock_hf_config.num_attention_heads = 8
-        mock_hf_config.num_layers = 16
+        mock_hf_config = SimpleNamespace(
+            num_key_value_heads=4,
+            hidden_size=1024,
+            num_attention_heads=8,
+            num_layers=16,
+        )
         model_layers = 1
         mock_hf_text_config = MagicMock()
         mock_hf_text_config.kv_lora_rank = 400
@@ -1290,9 +1288,11 @@ class TestKVCacheManager:
         mock_hf_text_config.num_kv_shared_layers = 0
         mock_hf_text_config.layer_types = []
         self.runner.model_config.hf_text_config = mock_hf_text_config
-        mock_draft_model_config.hf_config = mock_hf_config
-        mock_speculative_config.draft_model_config = mock_draft_model_config
-        self.runner.speculative_config = mock_speculative_config
+        mock_draft_model_config = SimpleNamespace(hf_config=mock_hf_config)
+        self.runner.speculative_config = SimpleNamespace(
+            method="eagle3",
+            draft_model_config=mock_draft_model_config,
+        )
 
         layer_configs = self.runner.get_kv_cache_layer_configs()
 
@@ -1364,22 +1364,25 @@ class TestKVCacheManager:
         # draft_hf_config.text_config (including explicit head_dim !=
         # hidden_size // num_attention_heads).
         self.runner.vllm_config.compilation_config.static_forward_context = {}
-        mock_speculative_config = MagicMock()
-        mock_speculative_config.method = "mtp"
-        mock_draft_model_config = MagicMock()
-        mock_hf_config = MagicMock()
-        mock_hf_config.model_type = "qwen3_5_moe"
-        mock_text_config = MagicMock()
-        mock_text_config.mtp_num_hidden_layers = 1
-        mock_text_config.num_key_value_heads = 2
-        mock_text_config.hidden_size = 4096
-        mock_text_config.num_attention_heads = 32  # 4096 // 32 == 128, but head_dim is 256
-        mock_text_config.head_dim = 256
-        mock_hf_config.text_config = mock_text_config
-        mock_draft_model_config.hf_config = mock_hf_config
-        mock_draft_model_config.hf_text_config = mock_text_config
-        mock_speculative_config.draft_model_config = mock_draft_model_config
-        self.runner.speculative_config = mock_speculative_config
+        mock_text_config = SimpleNamespace(
+            mtp_num_hidden_layers=1,
+            num_key_value_heads=2,
+            hidden_size=4096,
+            num_attention_heads=32,  # 4096 // 32 == 128, but head_dim is 256
+            head_dim=256,
+        )
+        mock_hf_config = SimpleNamespace(
+            model_type="qwen3_5_moe",
+            text_config=mock_text_config,
+        )
+        mock_draft_model_config = SimpleNamespace(
+            hf_config=mock_hf_config,
+            hf_text_config=mock_text_config,
+        )
+        self.runner.speculative_config = SimpleNamespace(
+            method="mtp",
+            draft_model_config=mock_draft_model_config,
+        )
 
         layer_configs = self.runner.get_kv_cache_layer_configs()
 
