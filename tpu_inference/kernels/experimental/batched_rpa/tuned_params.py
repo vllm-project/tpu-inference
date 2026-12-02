@@ -252,6 +252,7 @@ def calculate_block_sizes(
 
         # To maximize MXU, we want bkv_sz to be at least MXU size, and always a
         # multiple of page_size so k_idx * bkv_sz aligns with k_idx * bkv_p.
+        # TODO(kyuyeunk): Reduce SEQ_ALONG_LANE granularity to lane size.
         bkv_default = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         bkv_sz = bkv_stride = bkv_default
         if fixed_bq_sz is None:
