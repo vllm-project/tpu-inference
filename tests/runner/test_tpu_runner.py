@@ -2038,6 +2038,27 @@ class TestTPUJaxRunnerDisableMM:
         assert entry.block_ids == [7, 8]
         np.testing.assert_array_equal(entry.rows, expert_indices[:2, :, 0, :])
 
+    def test_refresh_state_leaves_updates_shared_drafter(self):
+        """refresh_state_leaves invokes drafter.refresh_shared_weights(state)
+        so target-shared draft weights stay in sync after RL weight updates."""
+        seen_states = []
+        drafter = SimpleNamespace(refresh_shared_weights=seen_states.append)
+        runner = SimpleNamespace(
+            state=("leaf_a", "leaf_b"),
+            state_leaves=None,
+            drafter=drafter,
+        )
+        TPUModelRunner.refresh_state_leaves(runner)
+        assert runner.state_leaves == ("leaf_a", "leaf_b")
+        assert seen_states == [("leaf_a", "leaf_b")]
+
+        # Drafters without refresh_shared_weights (e.g. NgramProposer) are ignored.
+        runner.drafter = SimpleNamespace()
+        runner.state = ("leaf_c", )
+        TPUModelRunner.refresh_state_leaves(runner)
+        assert runner.state_leaves == ("leaf_c", )
+        assert seen_states == [("leaf_a", "leaf_b")]
+
     def test_get_min_remaining_slots_mamba_align_mode(self):
         """In mamba align mode, _get_min_remaining_slots caps steps at block boundaries."""
         runner = MagicMock()

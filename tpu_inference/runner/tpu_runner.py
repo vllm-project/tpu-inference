@@ -639,6 +639,12 @@ def _subtract_num_rejected_tokens_fn(seq_lens: jax.Array, positions: jax.Array,
     return seq_lens, positions
 
 
+@jax.jit(out_shardings=PartitionSpec())
+def _replicate_tokens_for_host(tokens: jax.Array) -> jax.Array:
+    """Replicate DP-sharded token IDs across all hosts before async D2H copy."""
+    return tokens
+
+
 @jax.jit
 def _subtract_mamba_read_offsets_fn(mamba_read_offsets: jax.Array,
                                     num_rejected_tokens: jax.Array,
@@ -1389,6 +1395,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         """
         self.state_leaves = (tuple(jax.tree_util.tree_leaves(self.state)) if
                              isinstance(self.state, nnx.State) else self.state)
+        drafter = getattr(self, "drafter", None)
+        if drafter is not None and callable(
+                getattr(drafter, "refresh_shared_weights", None)):
+            drafter.refresh_shared_weights(self.state)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         runner_type = self.model_config.runner_type
@@ -2430,6 +2440,12 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     spec_decode_metadata)
 
             # Save the previous results
+            if (self.speculative_config
+                    and not getattr(next_tokens, "is_fully_addressable", True)
+                    and
+                    not getattr(next_tokens, "is_fully_replicated", False)):
+                with self.maybe_forbid_compile, jax.set_mesh(self.mesh):
+                    next_tokens = _replicate_tokens_for_host(next_tokens)
             next_tokens = jax.copy_to_host_async(next_tokens)
             # Async mode: assume all drafts accepted; `_prepare_inputs`
             # subtracts actual rejections on TPU (matching `seq_lens`).
@@ -3221,7 +3237,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                                                   dp_size),
                     max_num_reqs_per_dp_rank=max_num_reqs_per_dp_rank,
                 ))
-            logits_indices_view[:] = spec_decode_metadata.final_logits_indices
+            logits_indices_view[:] = (
+                spec_decode_metadata.final_logits_indices_cpu
+                if spec_decode_metadata.final_logits_indices_cpu is not None
+                else spec_decode_metadata.final_logits_indices)
 
         # Put to device
         sampling_metadata = TPUSupportedSamplingMetadata.from_input_batch(

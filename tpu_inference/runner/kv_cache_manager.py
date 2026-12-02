@@ -722,16 +722,35 @@ class KVCacheManager:
                         draft_hf_config, text_config)
                     for draft_layer, target_layer in redirects.items():
                         self.shared_kv_cache_layers[draft_layer] = target_layer
-                elif method in ("eagle3", "dflash"):
-                    draft_num_layers = getattr(draft_hf_config,
-                                               'num_hidden_layers', 1)
+                elif method in ("eagle3", "dflash", "mtp"):
+                    draft_text_config = getattr(draft_model_config,
+                                                "hf_text_config",
+                                                draft_hf_config)
                     if method == "eagle3":
                         draft_num_layers = 1
+                    elif method == "mtp":
+                        draft_num_layers = getattr(draft_hf_config,
+                                                   "n_predict", None) or 1
+                    else:
+                        draft_num_layers = getattr(draft_text_config,
+                                                   "num_hidden_layers", 1)
+
+                    draft_head_size, draft_num_kv_heads = (
+                        common_utils.get_layer_kv_params(
+                            draft_text_config, "full_attention"))
+                    if draft_head_size is None:
+                        hidden_size = getattr(draft_text_config, "hidden_size",
+                                              None)
+                        num_attn_heads = getattr(draft_text_config,
+                                                 "num_attention_heads", None)
+                        draft_head_size = (hidden_size // num_attn_heads if
+                                           (hidden_size and num_attn_heads)
+                                           else base_head_size)
+
                     num_kv_heads = common_utils.get_padded_num_heads(
-                        draft_hf_config.num_key_value_heads, model_cnt)
+                        draft_num_kv_heads or base_num_kv_heads, model_cnt)
                     head_size = common_utils.get_padded_head_dim(
-                        draft_hf_config.hidden_size //
-                        draft_hf_config.num_attention_heads)
+                        draft_head_size)
                     for i in range(draft_num_layers):
                         if self.use_mla:
                             layer_configs[
@@ -983,7 +1002,8 @@ class KVCacheManager:
                     duplicate_shared_layers = True
                     non_mtp_tensors = [
                         t for t in kv_cache_config.kv_cache_tensors
-                        if not any("mtp" in name for name in t.layers)
+                        if not any("mtp" in name or "draft_layer" in name
+                                   for name in t.layers)
                     ]
                     if non_mtp_tensors:
                         # assert that each kv_cache_tensor in kv_cache_config.kv_cache_tensors has the same number of shared layers

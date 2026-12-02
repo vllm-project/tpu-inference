@@ -598,8 +598,11 @@ class TestTpuPlatform:
         [
             ("ngram", True, 1, True),
             ("ngram", False, 1, False),
+            ("mtp", True, 1, True),
+            ("mtp", False, 1, False),
             ("eagle3", True, 1, False),
             ("ngram", True, 2, False),
+            ("mtp", True, 2, False),
         ],
     )
     @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
@@ -611,11 +614,12 @@ class TestTpuPlatform:
     @patch(
         "tpu_inference.core.hybrid_coordinator.install_hybrid_coordinator_hooks"
     )
-    def test_align_mode_kept_for_ngram_spec_decode_disabled_for_others(
+    def test_align_mode_kept_for_ngram_and_mtp_spec_decode_disabled_for_others(
             self, mock_install_hooks, mock_dp_update, mock_sharding,
             vllm_config, method, batched_rpa, pp_size, expect_align):
-        """Mamba prefix caching (align mode) is supported with n-gram spec
-        decode on PP=1 when USE_BATCHED_RPA_KERNEL=1, and disabled otherwise."""
+        """Mamba prefix caching (align mode) is supported with n-gram and MTP
+        spec decode on PP=1 when USE_BATCHED_RPA_KERNEL=1, and disabled
+        otherwise."""
         vllm_config.model_config.is_hybrid = True
         vllm_config.model_config.max_model_len = 2048
         vllm_config.parallel_config.pipeline_parallel_size = pp_size
