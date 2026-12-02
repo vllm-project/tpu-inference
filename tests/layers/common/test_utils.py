@@ -142,14 +142,57 @@ class UtilsTest(jtu.JaxTestCase):
                 mock_make_array.assert_called_once()
                 self.assertEqual(result.shape, ())
 
-        # Also verify sharded 1D PRNGKeyArray slicing and single np.asarray caching.
-        keys = jax.random.split(key, 4)
+        # Place keys on CPU so the TypeError fallback in _as_host_sliceable is
+        # exercised deterministically even when tests run on a TPU host.
+        cpu_dev = jax.local_devices(backend='cpu')[0]
+        keys = jax.device_put(jax.random.split(key, 4), cpu_dev)
+        shard_indices = [(slice(0, 2), ), (slice(2, 4), )]
+        real_asarray = np.asarray
         with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', ''):
-            with mock.patch('jax.make_array_from_callback') as mock_make_array:
-                mock_make_array.side_effect = (
-                    lambda shape, sharding, cb, **kwargs: cb((slice(0, 2), )))
-                result_sharded = general_device_put(keys, mock_sharding)
-                self.assertEqual(result_sharded.shape, (2, ))
+            with mock.patch(
+                    'tpu_inference.layers.common.utils.np.asarray',
+                    wraps=real_asarray) as mock_asarray:
+                with mock.patch(
+                        'jax.make_array_from_callback') as mock_make_array:
+                    mock_make_array.side_effect = (
+                        lambda shape, sharding, cb, **kwargs: [
+                            cb(idx) for idx in shard_indices
+                        ])
+                    shards = general_device_put(keys, mock_sharding)
+
+                    self.assertEqual(mock_asarray.call_count, 1)
+                    self.assertEqual(len(shards), 2)
+                    self.assertEqual(shards[0].shape, (2, ))
+                    self.assertEqual(shards[1].shape, (2, ))
+
+    def test_general_device_put_multihost_numpy_array(self):
+        arr = np.arange(16, dtype=np.float32).reshape(4, 4)
+        mock_sharding = mock.MagicMock(spec=NamedSharding)
+        mock_sharding.is_fully_addressable = False
+        mock_sharding.has_addressable_devices = True
+
+        shard_indices = [
+            (slice(0, 2), slice(None)),
+            (slice(2, 4), slice(None)),
+        ]
+        with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', ''):
+            with mock.patch(
+                    'tpu_inference.layers.common.utils.np.asarray'
+            ) as mock_asarray:
+                with mock.patch(
+                        'jax.make_array_from_callback') as mock_make_array:
+                    mock_make_array.side_effect = (
+                        lambda shape, sharding, cb, **kwargs: [
+                            cb(idx) for idx in shard_indices
+                        ])
+                    shards = general_device_put(arr, mock_sharding)
+
+                    mock_asarray.assert_not_called()
+                    _, kwargs = mock_make_array.call_args
+                    self.assertEqual(kwargs['dtype'], arr.dtype)
+                    self.assertEqual(len(shards), 2)
+                    for i, shard in enumerate(shards):
+                        self.assertAllClose(shard, arr[shard_indices[i]])
 
     def test_general_device_put_multihost_caches_host_numpy_view(self):
         cpu_dev = jax.local_devices(backend='cpu')[0]

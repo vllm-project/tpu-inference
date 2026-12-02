@@ -127,7 +127,27 @@ def truncate_sharded_tensor(sharded_tensor: jax.Array, truncate_size: int,
     return truncated_tensor.reshape(sharded_tensor.shape[:-2] + (-1, ))
 
 
-def general_device_put(tensor: jax.Array,
+def _as_host_sliceable(t):
+    """Return a zero-copy NumPy view for CPU-resident jax.Arrays.
+
+    Slicing a CPU jax.Array inside `make_array_from_callback` dispatches an XLA
+    CPU slice per shard, copying the tensor in host RAM before TPU DMA. Taking
+    one NumPy view lets all shard callbacks return zero-copy strided views.
+    """
+    if not isinstance(t, jax.Array):
+        return t
+    devices = t.devices()
+    if not devices or not all(d.platform == "cpu" for d in devices):
+        # Skip non-CPU arrays to avoid a costly device -> host -> device copy.
+        return t
+    try:
+        return np.asarray(t)
+    except TypeError:
+        # Extended JAX dtypes like PRNGKeyArray (key<fry>) cannot become NumPy arrays.
+        return t
+
+
+def general_device_put(tensor: jax.Array | np.ndarray,
                        sharding: Sharding,
                        *,
                        layout: Layout | None = None,
@@ -140,43 +160,34 @@ def general_device_put(tensor: jax.Array,
     """
 
     def _put(t):
-        multihost_backend = envs.TPU_MULTIHOST_BACKEND
-        is_multihost_sharding = (hasattr(sharding, "is_fully_addressable")
-                                 and not sharding.is_fully_addressable)
-        # If we are not in multi-host setup, or the tensor is not fully addressable,
-        # we can use jax.device_put directly.
-        if (not is_multihost_sharding and multihost_backend != "ray") or (
-                isinstance(t, jax.Array) and not t.is_fully_addressable):
-            if layout is not None:
-                return jax.device_put(t, Format(layout, sharding))
-            else:
-                return jax.device_put(t, sharding)
+        is_multihost = (envs.TPU_MULTIHOST_BACKEND == "ray"
+                        or not getattr(sharding, "is_fully_addressable", True))
+        already_sharded = (isinstance(t, jax.Array)
+                           and not t.is_fully_addressable)
+        # If we are not in multi-host setup, or the tensor is already sharded across
+        # hosts, we can use jax.device_put directly.
+        if not is_multihost or already_sharded:
+            target = (Format(layout, sharding)
+                      if layout is not None else sharding)
+            return jax.device_put(t, target)
 
         # NOTE: at here, num_global_devices != num_local_devices
         # meaning we are in multi-host setup. Each host will run the same process
         # and each process only need to handle the devices accessible to this host.
         ctx = nullcontext() if source_mesh is None else jax.set_mesh(
             source_mesh)
+        full_slice = (slice(None), ) * len(t.shape)
         sliceable_t = None
 
         def _slice_fn(index):
             nonlocal sliceable_t
-            if index == (slice(None), ) * len(t.shape):
+            # Short-circuit replicated placement (and 0-D arrays like PRNG keys).
+            if index == full_slice:
                 return t
             if sliceable_t is None:
-                is_cpu_array = (source_mesh is None
-                                and isinstance(t, jax.Array)
-                                and t.is_fully_addressable
-                                and hasattr(t, "devices") and all(
-                                    getattr(d, "platform", None) == "cpu"
-                                    for d in t.devices()))
-                if is_cpu_array:
-                    try:
-                        sliceable_t = np.asarray(t)
-                    except TypeError:
-                        sliceable_t = t
-                else:
-                    sliceable_t = t
+                # When source_mesh is set, slicing must run inside jax.set_mesh(source_mesh).
+                sliceable_t = (_as_host_sliceable(t)
+                               if source_mesh is None else t)
             return sliceable_t[index]
 
         # `t[i]` needs to be operated in the same mesh as `t`, which is provided as
@@ -188,7 +199,7 @@ def general_device_put(tensor: jax.Array,
                 t.shape,
                 sharding,
                 _slice_fn,
-                dtype=getattr(t, "dtype", None),
+                dtype=t.dtype,
             )
         if layout is not None:
             dst_mesh = sharding.mesh
