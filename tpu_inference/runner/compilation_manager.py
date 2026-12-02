@@ -28,6 +28,9 @@ from vllm.utils.math_utils import round_down
 
 import tpu_inference.envs as envs
 from tpu_inference.core.disagg_utils import is_disagg_enabled
+from tpu_inference.core.hybrid_coordinator import passes_mamba_state_indices
+from tpu_inference.core.mamba_prefix_caching import \
+    mamba_prefix_caching_enabled
 from tpu_inference.core.sched.utils import DEFAULT_MAX_DECODE_STEPS
 from tpu_inference.layers.common.attention_metadata import (
     AttentionMetadata, GroupedAttentionMetadata, MambaMetadata,
@@ -483,13 +486,10 @@ class CompilationManager:
                 has_cached_kv=pcp_has_cached_kv,
                 num_reqs=pcp_num_reqs,
             )
-        # Dummy mamba_state_indices for compile-cache pre-tracing. Only
-        # populate for hybrid attn+mamba models without align mode — for pure-attention models
-        # and mamba align mode we pass None at runtime (see `_prepare_inputs`), and the precompile
-        # primer must match that shape so the cached HLO is reused.
-        if (self.runner.kv_cache_config.has_mamba_layers
-                and getattr(self.runner.cache_config, "mamba_cache_mode",
-                            "none") != "align"):
+        # Dummy mamba_state_indices for precompilation; must match
+        # `_prepare_inputs` so the compiled HLO signature is reused.
+        if passes_mamba_state_indices(self.runner.vllm_config,
+                                      self.runner.kv_cache_config):
             mamba_state_indices = device_array(self.runner.mesh,
                                                np.zeros(
                                                    self.runner.max_num_reqs,
@@ -725,6 +725,22 @@ class CompilationManager:
                 seq_lens_subtract_indices,
                 positions_subtract_indices,
                 num_tokens=num_tokens,
+            )
+
+        if self.runner.kv_cache_config.has_mamba_layers:
+            from tpu_inference.runner.tpu_runner import \
+                _subtract_mamba_read_offsets_fn
+            metadata_sharding = NamedSharding(
+                self.runner.mesh, PartitionSpec(ShardingAxisName.BATCH))
+            self._run_compilation(
+                "_subtract_mamba_read_offsets_fn",
+                _subtract_mamba_read_offsets_fn,
+                self._create_dummy_tensor((self.runner.max_num_reqs, ),
+                                          jnp.int32, metadata_sharding),
+                self._create_dummy_tensor((self.runner.max_num_reqs, ),
+                                          jnp.int32, dp_sharding),
+                self._create_dummy_tensor((self.runner.max_num_reqs, ),
+                                          jnp.int32, replicated_sharding),
             )
 
     def _precompile_concat_last_sampled_tokens_and_draft_tokens(self) -> None:
@@ -1155,23 +1171,27 @@ class CompilationManager:
                         logprobs=logprobs)
                     allow_distributed_sampling = distributed_sampling_allowed(
                         logprobs, self.runner.model_config.logprobs_mode)
-                    self._run_compilation(
-                        f"worker{self.runner.rank} sample",
-                        sample,
-                        self.runner.rng_params_for_sampling,
-                        self.runner.mesh,
-                        logits,
-                        sampling_metadata,
-                        call_kwargs={
-                            "allow_distributed_sampling":
-                            allow_distributed_sampling
-                        },
-                        compile_only=False,
-                        num_reqs=num_reqs,
-                        do_sampling=do_sampling,
-                        logprobs=logprobs,
-                        allow_distributed_sampling=allow_distributed_sampling,
-                    )
+                    for meta in sampling_metadata.static_variants():
+                        self._run_compilation(
+                            f"worker{self.runner.rank} sample",
+                            sample,
+                            self.runner.rng_params_for_sampling,
+                            self.runner.mesh,
+                            logits,
+                            meta,
+                            call_kwargs={
+                                "allow_distributed_sampling":
+                                allow_distributed_sampling
+                            },
+                            compile_only=False,
+                            num_reqs=num_reqs,
+                            do_sampling=do_sampling,
+                            logprobs=logprobs,
+                            allow_distributed_sampling=
+                            allow_distributed_sampling,
+                            needs_top_k=meta.needs_top_k,
+                            needs_top_p=meta.needs_top_p,
+                        )
 
         self._sampling_precompiled = True
 
@@ -1359,17 +1379,20 @@ class CompilationManager:
                         (num_logits, ), jnp.int32, dp_sharding),
                 )
 
-                self._run_compilation(
-                    f"worker{self.runner.rank} _process_and_extend_logits",
-                    process_and_extend_logits,
-                    self.runner.mesh,
-                    target_logits,
-                    processed_bonus_logits,
-                    spec_decode_metadata,
-                    sampling_metadata,
-                    num_logits=num_logits,
-                    num_reqs=num_reqs,
-                )
+                for meta in sampling_metadata.static_variants():
+                    self._run_compilation(
+                        f"worker{self.runner.rank} _process_and_extend_logits",
+                        process_and_extend_logits,
+                        self.runner.mesh,
+                        target_logits,
+                        processed_bonus_logits,
+                        spec_decode_metadata,
+                        meta,
+                        num_logits=num_logits,
+                        num_reqs=num_reqs,
+                        needs_top_k=meta.needs_top_k,
+                        needs_top_p=meta.needs_top_p,
+                    )
 
     def _precompile_extend_logits_simple(self) -> None:
         logger.info(
@@ -1601,20 +1624,23 @@ class CompilationManager:
                             _cache_collision_dummy=_cache_collision_dummy,
                             do_sampling=do_sampling)
 
-                    self._run_compilation(
-                        f"worker{self.runner.rank} {compilation_name}",
-                        self.runner.rejection_sampler,
-                        draft_token_ids,
-                        num_draft_tokens,
-                        draft_probs,
-                        target_probs,
-                        bonus_token_ids,
-                        sampling_metadata,
-                        self.runner.rng_params_for_sampling,
-                        num_logits=num_logits,
-                        num_reqs=num_reqs,
-                        do_sampling=do_sampling,
-                    )
+                    for meta in sampling_metadata.static_variants():
+                        self._run_compilation(
+                            f"worker{self.runner.rank} {compilation_name}",
+                            self.runner.rejection_sampler,
+                            draft_token_ids,
+                            num_draft_tokens,
+                            draft_probs,
+                            target_probs,
+                            bonus_token_ids,
+                            meta,
+                            self.runner.rng_params_for_sampling,
+                            num_logits=num_logits,
+                            num_reqs=num_reqs,
+                            do_sampling=do_sampling,
+                            needs_top_k=meta.needs_top_k,
+                            needs_top_p=meta.needs_top_p,
+                        )
 
     def _precompile_eagle3_helpers(self) -> None:
         logger.info(
@@ -2165,8 +2191,8 @@ class CompilationManager:
                                                 sharding=dp_sharding)
 
             if (self.runner.kv_cache_config.has_mamba_layers
-                    and getattr(self.runner.cache_config, "mamba_cache_mode",
-                                "none") != "align"):
+                    and not mamba_prefix_caching_enabled(
+                        self.runner.cache_config)):
                 mamba_state_indices = device_array(
                     self.runner.mesh,
                     np.zeros(self.runner.max_num_reqs, dtype=np.int32),
