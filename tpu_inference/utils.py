@@ -197,6 +197,9 @@ def _local_memory_stats(device: Any) -> Optional[Tuple[int, int]]:
         return None
 
 
+_DEFAULT_HBM_LIMIT_BYTES = 32 * GBYTES
+
+
 def hbm_usage_bytes(devices: Any) -> List[Tuple[int, int]]:
     """Returns (bytes_in_use, bytes_limit) for each device in `devices`.
 
@@ -237,15 +240,17 @@ def hbm_usage_bytes(devices: Any) -> List[Tuple[int, int]]:
             "usage from live arrays and the device-kind HBM limit.", devices)
         try:
             estimate = pathways_hbm_usage_gb(devices)
-        except Exception as e:
+        except (RuntimeError, ValueError) as e:
             logger.warning(
                 "Failed to estimate HBM usage from live arrays: %s; "
-                "falling back to default 32GB limit.", e)
-            return [(0, 32 * GBYTES)] * len(devices)
+                "falling back to default %dGB limit.", e,
+                _DEFAULT_HBM_LIMIT_BYTES // GBYTES)
+            return [(0, _DEFAULT_HBM_LIMIT_BYTES)] * len(devices)
         if not any(is_local):
-            return estimate or [(0, 32 * GBYTES)] * len(devices)
+            return estimate
         usage = [e if local else None for e, local in zip(estimate, is_local)]
-    sample = next((u for u in usage if u is not None), (0, 32 * GBYTES))
+    sample = next((u for u in usage if u is not None),
+                  (0, _DEFAULT_HBM_LIMIT_BYTES))
     # TODO(ranlihao): find a proper way to get the memory usage of each device.
     if any(u is None for u in usage):
         logger.info(
@@ -305,6 +310,15 @@ def get_device_hbm_limit() -> int:
         raise ValueError(f"Unknown device kind: {device_kind}")
 
 
+def _resolve_buffer_device(buffer_data: Any, device_set: set[Any]) -> Any:
+    """Resolve `buffer.data.device` whether exposed as a property or method."""
+    dev_attr = getattr(buffer_data, "device", None)
+    # Check membership before callable(): MagicMock devices in tests are callable.
+    if dev_attr in device_set or not callable(dev_attr):
+        return dev_attr
+    return dev_attr()
+
+
 def pathways_hbm_usage_gb(devices: Any) -> List[Tuple[float, float]]:
     live_arrays = jax.live_arrays()
     hbm_used = defaultdict(int)
@@ -320,9 +334,7 @@ def pathways_hbm_usage_gb(devices: Any) -> List[Tuple[float, float]]:
             buffer_id = id(buffer.data)
             if buffer_id not in seen_buffers:
                 seen_buffers.add(buffer_id)
-                dev_attr = getattr(buffer.data, "device", None)
-                dev = (dev_attr if dev_attr in device_set
-                       or not callable(dev_attr) else dev_attr())
+                dev = _resolve_buffer_device(buffer.data, device_set)
                 hbm_used[dev] += buffer.data.nbytes
 
     return [(hbm_used[device], hbm_limit) for device in devices]

@@ -191,34 +191,58 @@ def test_hbm_usage_bytes_non_addressable_devices(_):
 
 
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", False)
-def test_hbm_usage_bytes_multihost_non_addressable_device():
-    """Tests hbm_usage_bytes when remote devices raise on memory_stats()."""
-    mock_remote_device = MagicMock()
-    mock_remote_device.memory_stats.side_effect = RuntimeError(
-        "MemoryStats is only supported for addressable PjRt devices"
+@patch("jax.process_count", return_value=2)
+@patch("jax.process_index", return_value=0)
+def test_hbm_usage_bytes_multihost_device_without_process_index(_pi, _pc):
+    """Handles custom device objects lacking process_index in multi-host mode."""
+
+    class _FakeDevice:
+
+        def __init__(self, stats=None, err=None):
+            self._stats = stats
+            self._err = err
+            self.calls = 0
+
+        def memory_stats(self):
+            self.calls += 1
+            if self._err is not None:
+                raise self._err
+            return self._stats
+
+    remote_like = _FakeDevice(
+        err=RuntimeError("MemoryStats is only supported for addressable PjRt devices")
     )
-    mock_local_device1 = MagicMock()
-    mock_local_device1.memory_stats.return_value = {
+    local1 = _FakeDevice(stats={
         "bytes_in_use": 90 * GBYTES,
         "bytes_limit": 128 * GBYTES
-    }
-    mock_local_device2 = MagicMock()
-    mock_local_device2.memory_stats.return_value = {
+    })
+    local2 = _FakeDevice(stats={
         "bytes_in_use": 110 * GBYTES,
         "bytes_limit": 128 * GBYTES
-    }
+    })
 
-    devices = [mock_remote_device, mock_local_device1, mock_local_device2]
-    usage = hbm_usage_bytes(devices)
+    usage = hbm_usage_bytes([remote_like, local1, local2])
 
-    expected_usage = [
+    assert usage == [
         (90 * GBYTES, 128 * GBYTES),
         (90 * GBYTES, 128 * GBYTES),
         (110 * GBYTES, 128 * GBYTES),
     ]
-    assert usage == expected_usage
-    mock_local_device1.memory_stats.assert_called_once()
-    mock_local_device2.memory_stats.assert_called_once()
+    assert local1.calls == 1
+    assert local2.calls == 1
+
+
+@patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", False)
+@patch("tpu_inference.utils.pathways_hbm_usage_gb",
+       side_effect=RuntimeError("Expected TPU devices"))
+def test_hbm_usage_bytes_fallback_when_estimation_fails(_):
+    """Falls back to default 32GB limit when memory_stats and estimation both fail."""
+    dev1 = MagicMock()
+    dev1.memory_stats.side_effect = RuntimeError("unsupported")
+    dev2 = MagicMock()
+    dev2.memory_stats.side_effect = RuntimeError("unsupported")
+
+    assert hbm_usage_bytes([dev1, dev2]) == [(0, 32 * GBYTES)] * 2
 
 
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", True)
