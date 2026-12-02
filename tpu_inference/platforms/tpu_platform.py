@@ -586,6 +586,11 @@ class TpuPlatform(Platform):
         # TODO: TPU still sets block_size in check_and_update_config.
         # Move that logic here so block_size is chosen by the backend.
         cache_config = vllm_config.cache_config
+        # Runs in the engine-core process for the uniproc executor; the other
+        # executors install the guard from `_init_executor`.
+        from tpu_inference.core.same_step_prefix_hits import \
+            maybe_install_same_step_prefix_hit_guard
+        maybe_install_same_step_prefix_hit_guard(vllm_config)
         logger.info(f"Using cache_config.block_size: "
                     f"{cache_config.block_size} "
                     f"instead of overriding with _align_hybrid_block_size() "
