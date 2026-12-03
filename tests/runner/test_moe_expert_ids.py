@@ -293,8 +293,9 @@ class TestMoEExpertIds:
             f"Expected routed_experts token dim P + G - 1 ({expected_len}), "
             f"got {re_arr.shape[0]} (un-reconciled spec-decode token_start "
             f"shifts emit_cursor on draft rejections)")
-        assert np.all(re_arr >= 0), (
-            "routed_experts contains negative/uninitialized slot values")
+        assert np.all(re_arr < 8), (
+            f"routed_experts contains out-of-range expert IDs (max={re_arr.max()})"
+        )
         assert not (re_arr[P:] == 0).all(), (
             "decode routed_experts slice is all zero after spec-decode steps")
 
