@@ -26,7 +26,6 @@ from tpu_inference.layers.common.attention_metadata import (
 from tpu_inference.models.common.compiler_options import (
     get_sampling_compiler_options, get_step_fn_compiler_options)
 
-
 # How often the fused decode loop tests whether every row has finished when
 # CONTINUE_DECODE_EOS_CHECK_INTERVAL <= 0 (no per-step any-EOS exit).
 _ALL_DONE_CHECK_EVERY = 8
@@ -443,11 +442,10 @@ def _decode_core_impl(
             lp_val_buf = lp_val_buf.at[i].set(lp_val_step)
             lp_ranks_buf = lp_ranks_buf.at[i].set(lp_ranks_step)
         if continue_decode_eos_check_interval <= 0:
-            # cond_fn never reads the EOS flag in this mode. Carrying it
-            # unchanged lets the compiler drop the per-step `any_hit_eos`
-            # reduction, which is a cross-DP all-reduce over every device
-            # on each decode iteration.
-            # Only the periodic all-done test below is kept.
+            # No per-step any-EOS exit in this mode, so the compiler can drop
+            # the per-step `any_hit_eos` reduction, a cross-DP all-reduce over
+            # every device on each decode iteration. The flag carries the
+            # periodic all-done test instead.
             new_eos_flag = _all_done(i, new_mask)
         else:
             new_eos_flag = jnp.logical_or(eos_flag, hit)
