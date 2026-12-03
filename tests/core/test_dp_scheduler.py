@@ -99,13 +99,15 @@ class _FakeRanks:
     requests in `waiting`, as vLLM's Scheduler.add_request does with a new
     request (checked against vLLM by TestLocalLoadUpdateMatchesVllm). Like the
     worker loop, a rank answers its commands in the order they were sent.
-    `log` records every command sent and every result read.
+    `log` records every command sent and every result read, and `errors`
+    maps (rank, command) to the worker error that rank answers it with.
     """
 
     def __init__(self, running, waiting):
         self.running = running
         self.waiting = waiting
         self.log = []
+        self.errors = {}
         self._replies = [deque() for _ in running]
 
     def attach(self, scheduler):
@@ -123,7 +125,9 @@ class _FakeRanks:
         self.log.append(("send", rank, command))
         running, waiting = self.running[rank], self.waiting[rank]
         reply = None
-        if command == SchedulerCommand.GET_PENDING_PREFILL_TOKENS:
+        if (rank, command) in self.errors:
+            reply = self.errors[(rank, command)]
+        elif command == SchedulerCommand.GET_PENDING_PREFILL_TOKENS:
             reply = sum(
                 max(0, r.num_prompt_tokens - r.num_computed_tokens)
                 for r in running) + sum(r.num_prompt_tokens for r in waiting)
@@ -147,6 +151,8 @@ class _FakeRanks:
         self.log.append(("get", rank, command))
         sent, reply = self._replies[rank].popleft()
         assert sent == command, (rank, sent, command)
+        if isinstance(reply, Exception):
+            raise reply  # as _get_result does for a worker error
         return reply
 
     def sent(self):
@@ -863,8 +869,9 @@ class TestDPScheduler:
                                           mock_kv_cache_config,
                                           mock_structured_output_manager):
         """A flush sends one round of the 3 load queries to every rank, reads
-        it, and then adds the requests. Routed one at a time, the same
-        requests cost that round each."""
+        it, and then sends each rank its requests as one ADD_REQUESTS before
+        reading the acks. Routed one at a time, the same requests cost a
+        query round and an ADD_REQUEST round trip each."""
         dp_size = 4
         mock_vllm_config.kv_transfer_config = None
         mock_vllm_config.sharding_config.total_dp_size = dp_size
@@ -885,16 +892,17 @@ class TestDPScheduler:
         assert ranks.log == []
         scheduler.add_request(requests[-1])
 
-        add = SchedulerCommand.ADD_REQUEST
+        add = SchedulerCommand.ADD_REQUESTS
         queries = [("send", rank, q) for rank in range(dp_size)
                    for q in _LOAD_QUERIES]
         answers = [("get", rank, q) for rank in range(dp_size)
                    for q in _LOAD_QUERIES]
-        # Idle ranks and equal requests: one request per rank.
-        adds = [(kind, rank, add) for rank in range(dp_size)
-                for kind in ("send", "get")]
+        adds = [(kind, rank, add) for kind in ("send", "get")
+                for rank in range(dp_size)]
         assert ranks.log == queries + answers + adds
+        # Idle ranks and equal requests: one request per rank.
         assert ranks.queued() == [[r.request_id] for r in requests]
+        assert not scheduler._unsent_requests
 
         stock_ranks = _FakeRanks([[] for _ in range(dp_size)],
                                  [[] for _ in range(dp_size)])
@@ -906,6 +914,34 @@ class TestDPScheduler:
             stock._route_and_forward_request(request)
         assert sum(1 for _, cmd in stock_ranks.sent()
                    if cmd in _LOAD_QUERIES) == 3 * dp_size * len(requests)
+        assert stock_ranks.sent().count((0, SchedulerCommand.ADD_REQUEST)) == 1
+        assert stock_ranks.queued() == ranks.queued()
+
+    def test_flush_add_failure_raises_after_every_ack(
+            self, mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager):
+        """If a rank fails to add its requests, every rank's ack is still
+        read before the error is raised, so no reply is left unread in a
+        pipe, and no request is left held."""
+        mock_vllm_config.kv_transfer_config = None
+        ranks = _FakeRanks([[], []], [[], []])
+        error = SchedulerWorkerError(0, "add failed")
+        ranks.errors[(0, SchedulerCommand.ADD_REQUESTS)] = error
+        scheduler = self._create_routing_scheduler(
+            mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager, ranks)
+
+        scheduler._pending_new_requests = [
+            _vllm_request(f"req-{i}", 10) for i in range(4)
+        ]
+        with pytest.raises(SchedulerWorkerError):
+            scheduler._flush_pending()
+
+        add = SchedulerCommand.ADD_REQUESTS
+        assert ranks.log[-4:] == [("send", 0, add), ("send", 1, add),
+                                  ("get", 0, add), ("get", 1, add)]
+        assert not any(ranks._replies)
+        assert not scheduler._unsent_requests
 
     @pytest.mark.parametrize("case", [
         "prefix_caching", "kv_connector", "round_robin", "resumable",

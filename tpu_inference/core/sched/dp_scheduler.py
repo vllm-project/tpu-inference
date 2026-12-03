@@ -583,10 +583,12 @@ class DPScheduler(SchedulerInterface):
         self._routing_policy = self.RoutingPolicy(
             envs.DP_SCHED_ROUTING.lower())
         self._round_robin_next_rank: int = 0
-        # Round-robin requests that are routed (in assigned_dp_rank) but
-        # not sent yet. _send_command() sends them first, one ADD_REQUESTS
-        # per rank, so each rank gets the same commands in the same order
-        # as with one ADD_REQUEST round trip per request.
+        # Requests that are routed (in assigned_dp_rank) but not sent yet:
+        # round-robin requests until the next command (_send_command() sends
+        # them first), and a flush routed by _route_flush_locally() until it
+        # ends. They go out as one ADD_REQUESTS per rank, so each rank gets
+        # the same requests in the same order as with one ADD_REQUEST round
+        # trip per request.
         self._unsent_requests: Dict[int, List[Request]] = defaultdict(list)
         self._last_dp_balance_log_time: float = 0.0
 
@@ -1002,7 +1004,7 @@ class DPScheduler(SchedulerInterface):
         self._get_result(rank, SchedulerCommand.ADD_REQUEST)
 
     def _send_unsent_requests(self) -> None:
-        """Send held round-robin requests as one ADD_REQUESTS message per rank.
+        """Send held requests as one ADD_REQUESTS message per rank.
 
         Sends to all ranks before reading acks so workers unpickle in parallel.
         """
@@ -1089,23 +1091,32 @@ class DPScheduler(SchedulerInterface):
 
     def _route_flush_locally(self, requests: List[Request]) -> None:
         """Route a flush with one query of every rank instead of one per
-        request.
+        request, and add its requests with one ADD_REQUESTS per rank.
 
         Each request gets the rank the per-request picker would choose: the
         loads read once are updated after each request exactly as its rank's
         Scheduler.add_request changes them (see _can_route_flush_locally),
         and the decision is the picker's own (_least_loaded_rank).
+
+        No rank state is read after the query, so the adds need not wait for
+        each other: every rank gets its requests in flush order as one
+        ADD_REQUESTS, which the worker adds one by one as it would separate
+        ADD_REQUESTs, and every ack is read before returning. If a rank
+        fails to add a request, its later requests are not added and the
+        error is raised once every rank's ack is read; one at a time, the
+        flush would instead stop at that request. Either way the error
+        propagates to the caller.
         """
         cached, pending, inflight, min_remaining = self._query_rank_loads()
         for request in requests:
             rank = self._least_loaded_rank(request.num_tokens, cached, pending,
                                            inflight, min_remaining)
             self.assigned_dp_rank[request.request_id] = rank
-            self._send_command(rank, SchedulerCommand.ADD_REQUEST, request)
-            self._get_result(rank, SchedulerCommand.ADD_REQUEST)
-            # The rank queued the request in `waiting`.
+            self._unsent_requests[rank].append(request)
+            # The rank will queue the request in `waiting`.
             pending[rank] += request.num_prompt_tokens
             inflight[rank] += 1
+        self._send_unsent_requests()
 
     def _count_idle_ranks(self) -> int:
         """Number of idle ranks reported in most recent schedule"""
