@@ -1578,6 +1578,7 @@ def get_default_block_sizes(
         "p_block_sizes",
         "m_block_sizes",
         "vmem_limit_bytes",
+        "decode_only",
         "debug_mode",
         "disable_bounds_checks",
         "disable_semaphore_checks",
@@ -1620,6 +1621,8 @@ def ragged_paged_attention(
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
     vmem_limit_bytes: int | None = None,
+    # Batch shape params.
+    decode_only: bool = False,
     # Debug params.
     debug_mode: bool = False,
     disable_bounds_checks: bool = True,
@@ -1657,6 +1660,9 @@ def ragged_paged_attention(
     p_block_sizes: the block sizes for the prefill case.
     m_block_sizes: the block sizes for the mixed case.
     vmem_limit_bytes: the vmem limit for the pallas kernel.
+    decode_only: set only when every sequence is decode-only (distribution
+      is (k, k, k)), as in the fused decode loop: the prefill and mixed
+      launches, which would iterate over no sequence, are not emitted.
     debug_mode: if true, RPA does not issue any DMAs or run flash attention but
       print debug info. Need to compile with `--xla_tpu_enable_log_recorder`.
     disable_bounds_checks: if true, disable bounds checks.
@@ -1910,7 +1916,7 @@ def ragged_paged_attention(
         static_q_len=1,
         case=RpaCase.DECODE,
     )
-    if chunk_prefill_size is not None:
+    if chunk_prefill_size is not None and not decode_only:
         # Prefill-only
         q, kv_cache = run_rpa_kernel(
             q,
@@ -1919,14 +1925,15 @@ def ragged_paged_attention(
             static_q_len=chunk_prefill_size,
             case=RpaCase.PREFILL,
         )
-    # Mixed
-    q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-        static_q_len=None,
-        case=RpaCase.MIXED,
-    )
+    if not decode_only:
+        # Mixed
+        q, kv_cache = run_rpa_kernel(
+            q,
+            kv_cache,
+            **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+            static_q_len=None,
+            case=RpaCase.MIXED,
+        )
 
     return (
         prepare_outputs(q, actual_num_q_heads_per_kv_head, actual_head_dim),
