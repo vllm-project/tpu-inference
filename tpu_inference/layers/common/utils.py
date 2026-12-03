@@ -170,6 +170,11 @@ def general_device_put(tensor: jax.Array,
                                               Format(layout, sharding))
         return global_array
 
+    if envs.TPU_MULTIHOST_BACKEND != "ray" and layout is None:
+        # Every leaf takes the jax.device_put path of _put. One call for the
+        # whole pytree batches the transfers of all leaves instead of
+        # dispatching one transfer per leaf; values and shardings are the same.
+        return jax.device_put(tensor, sharding)
     return jax.tree_util.tree_map(_put, tensor)
 
 

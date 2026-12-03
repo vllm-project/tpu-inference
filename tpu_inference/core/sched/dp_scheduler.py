@@ -1429,6 +1429,14 @@ class DPScheduler(SchedulerInterface):
         if not self.cached_schedulers_output:
             return None
 
+        # A rank's scheduler returns None from get_grammar_bitmask when its
+        # own SchedulerOutput has no structured-output requests, so when no
+        # rank has any, the combined answer is None: skip the 2 x dp_size
+        # IPC round trips.
+        if not any(rank_output.has_structured_output_requests
+                   for rank_output in self.cached_schedulers_output[-1]):
+            return None
+
         combined_structured_output_request_ids = []
         combined_bitmasks = []
 
