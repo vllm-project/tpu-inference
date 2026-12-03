@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import atexit
+import copy
+import random
 import threading
 import types
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -23,9 +27,13 @@ import pytest
 from vllm.config import VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata, AuxRequestOutput)
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core import kv_cache_utils
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.request_queue import (SchedulingPolicy,
+                                              create_request_queue)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.stats import (PrefixCacheStats, SchedulerIterationDetails,
@@ -59,6 +67,116 @@ def _make_mock_mp_context():
     mock_ctx.Pipe = MagicMock(return_value=(MagicMock(), MagicMock()))
     mock_ctx.Process = MagicMock(return_value=mock_process)
     return mock_ctx
+
+
+_LOAD_QUERIES = (SchedulerCommand.GET_PENDING_PREFILL_TOKENS,
+                 SchedulerCommand.GET_REQUEST_COUNTS,
+                 SchedulerCommand.GET_MIN_REMAINING_OUTPUT)
+
+
+def _vllm_request(request_id,
+                  num_prompt_tokens,
+                  max_tokens=16,
+                  structured=False,
+                  resumable=False):
+    """A new vLLM Request, as the engine hands it to the scheduler."""
+    structured_outputs = (StructuredOutputsParams(
+        json_object=True) if structured else None)
+    return Request(request_id=request_id,
+                   prompt_token_ids=list(range(num_prompt_tokens)),
+                   sampling_params=SamplingParams(
+                       max_tokens=max_tokens,
+                       structured_outputs=structured_outputs),
+                   pooling_params=None,
+                   resumable=resumable)
+
+
+class _FakeRanks:
+    """DP rank workers as the routing sees them.
+
+    Each rank answers the load queries from its `running` and `waiting`
+    requests with the worker's expressions, and ADD_REQUEST(S) queue the
+    requests in `waiting`, as vLLM's Scheduler.add_request does with a new
+    request (checked against vLLM by TestLocalLoadUpdateMatchesVllm). Like the
+    worker loop, a rank answers its commands in the order they were sent.
+    `log` records every command sent and every result read.
+    """
+
+    def __init__(self, running, waiting):
+        self.running = running
+        self.waiting = waiting
+        self.log = []
+        self._replies = [deque() for _ in running]
+
+    def attach(self, scheduler):
+
+        def conn(rank):
+            c = MagicMock()
+            c.send_bytes.side_effect = lambda payload: self._receive(
+                rank, *cloudpickle.loads(payload))
+            return c
+
+        scheduler.input_conns = [conn(r) for r in range(len(self.running))]
+        scheduler._get_result = MagicMock(side_effect=self._reply)
+
+    def _receive(self, rank, command, data):
+        self.log.append(("send", rank, command))
+        running, waiting = self.running[rank], self.waiting[rank]
+        reply = None
+        if command == SchedulerCommand.GET_PENDING_PREFILL_TOKENS:
+            reply = sum(
+                max(0, r.num_prompt_tokens - r.num_computed_tokens)
+                for r in running) + sum(r.num_prompt_tokens for r in waiting)
+        elif command == SchedulerCommand.GET_REQUEST_COUNTS:
+            reply = (len(running), len(waiting))
+        elif command == SchedulerCommand.GET_MIN_REMAINING_OUTPUT:
+            reply = min(
+                (r.max_tokens - len(r.output_token_ids) for r in running),
+                default=2**31 - 1)
+        elif command == SchedulerCommand.PROBE_COMPUTED_BLOCKS:
+            reply = 0
+        elif command == SchedulerCommand.ADD_REQUEST:
+            waiting.append(data)
+        elif command == SchedulerCommand.ADD_REQUESTS:
+            waiting.extend(data)
+        else:
+            raise AssertionError(f"unexpected command {command}")
+        self._replies[rank].append((command, reply))
+
+    def _reply(self, rank, command=None):
+        self.log.append(("get", rank, command))
+        sent, reply = self._replies[rank].popleft()
+        assert sent == command, (rank, sent, command)
+        return reply
+
+    def sent(self):
+        return [(rank, cmd) for kind, rank, cmd in self.log if kind == "send"]
+
+    def queued(self):
+        return [[r.request_id for r in waiting] for waiting in self.waiting]
+
+
+def _random_rank_loads(rng, dp_size, scale):
+    """Random running and waiting requests on each rank (small scales tie)."""
+    running, waiting = [], []
+    for rank in range(dp_size):
+        rank_running = []
+        for _ in range(rng.randint(0, 3)):
+            num_prompt_tokens = rng.randint(1, scale)
+            max_tokens = rng.randint(1, scale)
+            rank_running.append(
+                SimpleNamespace(
+                    num_prompt_tokens=num_prompt_tokens,
+                    num_computed_tokens=rng.randint(0, num_prompt_tokens),
+                    max_tokens=max_tokens,
+                    output_token_ids=[0] * rng.randint(0, max_tokens - 1)))
+        running.append(rank_running)
+        waiting.append([
+            SimpleNamespace(request_id=f"queued-{rank}-{i}",
+                            num_prompt_tokens=rng.randint(1, scale))
+            for i in range(rng.randint(0, 3))
+        ])
+    return running, waiting
 
 
 class TestDPScheduler:
@@ -666,6 +784,175 @@ class TestDPScheduler:
         add = SchedulerCommand.ADD_REQUEST
         assert log == [("send", 1, add, req), ("get", 1, add)]
         assert not scheduler._unsent_requests
+
+    def _create_routing_scheduler(self, mock_vllm_config, mock_kv_cache_config,
+                                  mock_structured_output_manager, ranks):
+        """A DPScheduler whose ranks are `ranks` (a _FakeRanks)."""
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager)
+        atexit.unregister(scheduler._atexit_cleanup)  # no workers to kill
+        ranks.attach(scheduler)
+        return scheduler
+
+    def test_flush_routes_like_per_request_picker(
+            self, mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager):
+        """On random rank loads and flushes, routing a flush from one query
+        of each rank picks the same rank for every request as the
+        per-request picker, and each rank queues the same requests in the
+        same order."""
+        mock_vllm_config.kv_transfer_config = None
+        for seed in range(150):
+            rng = random.Random(seed)
+            dp_size = rng.choice([2, 3, 4, 8])
+            scale = rng.choice([2, 8, 1000])  # small scales tie often
+            mock_vllm_config.sharding_config.total_dp_size = dp_size
+            running, waiting = _random_rank_loads(rng, dp_size, scale)
+            stock_ranks = _FakeRanks(copy.deepcopy(running),
+                                     copy.deepcopy(waiting))
+            stock = self._create_routing_scheduler(
+                mock_vllm_config, mock_kv_cache_config,
+                mock_structured_output_manager, stock_ranks)
+            local_ranks = _FakeRanks(copy.deepcopy(running),
+                                     copy.deepcopy(waiting))
+            local = self._create_routing_scheduler(
+                mock_vllm_config, mock_kv_cache_config,
+                mock_structured_output_manager, local_ranks)
+
+            for flush in range(rng.randint(1, 3)):
+                requests = [
+                    _vllm_request(f"req-{flush}-{i}",
+                                  rng.randint(1, scale),
+                                  max_tokens=rng.randint(1, 64),
+                                  structured=rng.random() < 0.2)
+                    for i in range(rng.randint(2, 3 * dp_size))
+                ]
+                for request in requests:
+                    stock._route_and_forward_request(request)
+                local._pending_new_requests = list(requests)
+                local._flush_pending()
+
+                assert local.assigned_dp_rank == stock.assigned_dp_rank, seed
+                assert local_ranks.queued() == stock_ranks.queued(), seed
+                assert sum(
+                    1 for _, cmd in local_ranks.sent()
+                    if cmd in _LOAD_QUERIES) == 3 * dp_size * (flush + 1), seed
+
+    def test_flush_spreads_equal_requests_over_idle_ranks(
+            self, mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager):
+        """Idle ranks tie, and ties go to the lowest rank. Each queued
+        request makes its rank the busiest, so equal requests cycle through
+        the ranks, as when routed one at a time."""
+        mock_vllm_config.kv_transfer_config = None
+        mock_vllm_config.sharding_config.total_dp_size = 4
+        ranks = _FakeRanks([[] for _ in range(4)], [[] for _ in range(4)])
+        scheduler = self._create_routing_scheduler(
+            mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager, ranks)
+
+        requests = [_vllm_request(f"req-{i}", 10) for i in range(6)]
+        scheduler._pending_new_requests = list(requests)
+        scheduler._flush_pending()
+
+        assert [scheduler.assigned_dp_rank[r.request_id]
+                for r in requests] == [0, 1, 2, 3, 0, 1]
+
+    def test_flush_queries_each_rank_once(self, mock_vllm_config,
+                                          mock_kv_cache_config,
+                                          mock_structured_output_manager):
+        """A flush sends one round of the 3 load queries to every rank, reads
+        it, and then adds the requests. Routed one at a time, the same
+        requests cost that round each."""
+        dp_size = 4
+        mock_vllm_config.kv_transfer_config = None
+        mock_vllm_config.sharding_config.total_dp_size = dp_size
+        ranks = _FakeRanks([[] for _ in range(dp_size)],
+                           [[] for _ in range(dp_size)])
+        scheduler = self._create_routing_scheduler(
+            mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager, ranks)
+        scheduler._batch_prefills = True
+        # Every rank scheduled tokens in the last step, so new requests are
+        # held until dp_size of them are pending.
+        scheduler.cached_schedulers_output.append(
+            [SimpleNamespace(total_num_scheduled_tokens=1)] * dp_size)
+
+        requests = [_vllm_request(f"req-{i}", 10) for i in range(dp_size)]
+        for request in requests[:-1]:
+            scheduler.add_request(request)
+        assert ranks.log == []
+        scheduler.add_request(requests[-1])
+
+        add = SchedulerCommand.ADD_REQUEST
+        queries = [("send", rank, q) for rank in range(dp_size)
+                   for q in _LOAD_QUERIES]
+        answers = [("get", rank, q) for rank in range(dp_size)
+                   for q in _LOAD_QUERIES]
+        # Idle ranks and equal requests: one request per rank.
+        adds = [(kind, rank, add) for rank in range(dp_size)
+                for kind in ("send", "get")]
+        assert ranks.log == queries + answers + adds
+        assert ranks.queued() == [[r.request_id] for r in requests]
+
+        stock_ranks = _FakeRanks([[] for _ in range(dp_size)],
+                                 [[] for _ in range(dp_size)])
+        stock = self._create_routing_scheduler(mock_vllm_config,
+                                               mock_kv_cache_config,
+                                               mock_structured_output_manager,
+                                               stock_ranks)
+        for request in requests:
+            stock._route_and_forward_request(request)
+        assert sum(1 for _, cmd in stock_ranks.sent()
+                   if cmd in _LOAD_QUERIES) == 3 * dp_size * len(requests)
+
+    @pytest.mark.parametrize("case", [
+        "prefix_caching", "kv_connector", "round_robin", "resumable",
+        "computed_tokens", "remote_kvs", "single_request"
+    ])
+    def test_flush_falls_back_to_per_request_picker(
+            self, case, mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager):
+        """Where a rank's load could change other than by the local update,
+        the flush routes one request at a time with the per-request
+        picker."""
+        mock_vllm_config.kv_transfer_config = None
+        requests = [_vllm_request(f"req-{i}", 10 + i) for i in range(3)]
+        if case == "prefix_caching":
+            mock_vllm_config.cache_config.enable_prefix_caching = True
+        elif case == "kv_connector":
+            mock_vllm_config.kv_transfer_config = MagicMock()
+        elif case == "resumable":
+            requests[1] = _vllm_request("req-1", 11, resumable=True)
+        elif case == "computed_tokens":
+            requests[1].num_computed_tokens = 4
+        elif case == "remote_kvs":
+            requests[1].status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        elif case == "single_request":
+            requests = requests[:1]
+        ranks = _FakeRanks([[], []], [[], []])
+        scheduler = self._create_routing_scheduler(
+            mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager, ranks)
+        if case == "round_robin":
+            scheduler._routing_policy = DPScheduler.RoutingPolicy.ROUND_ROBIN
+
+        scheduler._pending_new_requests = list(requests)
+        with patch.object(scheduler,
+                          "_route_and_forward_request",
+                          wraps=scheduler._route_and_forward_request
+                          ) as per_request, patch.object(
+                              scheduler, "_route_flush_locally") as local:
+            scheduler._flush_pending()
+
+        assert per_request.call_args_list == [call(r) for r in requests]
+        local.assert_not_called()
+        if case != "round_robin":  # round robin reads no rank state
+            counts = [(rank, SchedulerCommand.GET_REQUEST_COUNTS)
+                      for rank in range(scheduler.dp_size)]
+            assert ranks.sent().count(counts[0]) == len(requests)
+            assert ranks.sent().count(counts[1]) == len(requests)
 
     def test_shutdown_drops_held_requests(self, mock_vllm_config,
                                           mock_kv_cache_config,
@@ -2185,6 +2472,143 @@ class TestGetMaxCacheHitLength:
         assert _get_max_cache_hit_length(legacy) == 9
         legacy.skip_reading_prefix_cache = True
         assert _get_max_cache_hit_length(legacy) == 0
+
+
+def _rank_scheduler_cls(base, running=(), connector=None):
+    """vLLM's `base` scheduler class, holding only the state that
+    add_request and the DP worker's load queries use, and the given running
+    requests. If add_request starts to use other state, the worker answers
+    the ADD with an error and the tests below fail: re-check what
+    DPScheduler._route_flush_locally() assumes about it."""
+
+    class _RankScheduler(base):
+
+        def __init__(self, **kwargs):
+            self.requests = {r.request_id: r for r in running}
+            self.running = list(running)
+            self.waiting = create_request_queue(SchedulingPolicy.FCFS)
+            self.kv_holding_waiting = create_request_queue(
+                SchedulingPolicy.FCFS)
+            self.async_kv_waiting = create_request_queue(SchedulingPolicy.FCFS)
+            self.deferred_waiting = set()
+            self.connector = connector
+            self.ec_connector = None
+            self.scheduler_config = SimpleNamespace(
+                max_num_inflight_kv_loads=1, max_async_kv_loads_per_step=None)
+            self.spec_decode_metrics_level = "none"
+            self.log_stats = False
+
+    return _RankScheduler
+
+
+def _run_rank_worker(scheduler_cls, commands):
+    """Run the DP worker loop on `commands`; return its replies in order."""
+    vllm_config = MagicMock()
+    vllm_config.additional_config = {}
+    set_mamba_prefix_caching(vllm_config.cache_config, False)
+    input_conn = MagicMock()
+    input_conn.recv_bytes.side_effect = [
+        cloudpickle.dumps(c) for c in commands
+    ] + [KeyboardInterrupt()]  # ends the worker loop
+    output_conn = MagicMock()
+    with patch("atexit._clear"), patch("os._exit", side_effect=SystemExit):
+        with pytest.raises(SystemExit):
+            _scheduler_worker_process(0, input_conn, output_conn, vllm_config,
+                                      None, None, 16, 16, None, False, False,
+                                      scheduler_cls)
+    return [
+        cloudpickle.loads(c.args[0])
+        for c in output_conn.send_bytes.call_args_list
+    ]
+
+
+def _loads_after_each_add(scheduler_cls, requests):
+    """The worker's load query answers first, then after each request is
+    added."""
+    commands = [(q, None) for q in _LOAD_QUERIES]
+    for request in requests:
+        commands += [(SchedulerCommand.ADD_REQUEST, request)]
+        commands += [(q, None) for q in _LOAD_QUERIES]
+    replies = _run_rank_worker(scheduler_cls, commands)
+    loads = [tuple(replies[:3])]
+    for i in range(len(requests)):
+        ack = replies[3 + 4 * i]
+        assert ack is None, ack  # not a SchedulerWorkerError
+        loads.append(tuple(replies[4 + 4 * i:7 + 4 * i]))
+    return loads
+
+
+def _running_request(request_id, num_prompt_tokens, num_computed_tokens,
+                     max_tokens, num_output_tokens):
+    request = _vllm_request(request_id, num_prompt_tokens, max_tokens)
+    request.status = RequestStatus.RUNNING
+    request.num_computed_tokens = num_computed_tokens
+    request.append_output_token_ids([1] * num_output_tokens)
+    return request
+
+
+class TestLocalLoadUpdateMatchesVllm:
+    """What DPScheduler._route_flush_locally() assumes about the installed
+    vLLM: the worker's load query answers change, with each new request
+    added, only by the request's prompt tokens and one waiting request, and
+    the requests it leaves to the per-request picker change them otherwise.
+    """
+
+    @pytest.mark.parametrize("base", [Scheduler, AsyncScheduler])
+    def test_add_request_changes_loads_as_modelled(self, base):
+        # One running request still prefilling, one decoding.
+        running = (_running_request("prefilling", 300, 256, 50, 0),
+                   _running_request("decoding", 20, 25, 30, 6))
+        requests = [
+            _vllm_request("short", 7, max_tokens=3),
+            _vllm_request("json", 40, max_tokens=900, structured=True),
+            _vllm_request("long", 129, max_tokens=1),
+        ]
+        assert requests[1].status == (
+            RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR)
+        assert all(DPScheduler._queued_in_waiting(r) for r in requests)
+
+        loads = _loads_after_each_add(_rank_scheduler_cls(base, running),
+                                      requests)
+
+        assert loads[0] == (300 - 256, (2, 0), 30 - 6)
+        for request, before, after in zip(requests, loads, loads[1:]):
+            pending, (num_running, num_waiting), min_remaining = before
+            assert after == (pending + request.num_prompt_tokens,
+                             (num_running, num_waiting + 1), min_remaining)
+
+    @pytest.mark.parametrize(
+        "case", ["computed_tokens", "remote_kvs", "resumable", "kv_connector"])
+    def test_loads_change_otherwise_where_flush_falls_back(self, case):
+        """The requests and configs the flush leaves to the per-request
+        picker are those the rank's add_request does not queue in
+        `waiting`."""
+        connector = None
+        request = _vllm_request("req", 12)
+        requests = [request]
+        if case == "computed_tokens":
+            request.num_computed_tokens = 4
+        elif case == "remote_kvs":
+            request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        elif case == "resumable":
+            # The next input chunk of a session started in the same flush.
+            first = _vllm_request("req", 12, resumable=True)
+            request = _vllm_request("req", 5, resumable=True)
+            requests = [first, request]
+        elif case == "kv_connector":
+            connector = MagicMock()  # may_load_async(): truthy
+        if case == "kv_connector":
+            # Excluded by config (kv_transfer_config), not per request.
+            assert DPScheduler._queued_in_waiting(request)
+        else:
+            assert not DPScheduler._queued_in_waiting(request)
+
+        loads = _loads_after_each_add(
+            _rank_scheduler_cls(Scheduler, connector=connector), requests)
+
+        # Adding `request` leaves every answer unchanged, while the local
+        # update would add its prompt and one waiting request.
+        assert loads[-1] == loads[-2]
 
 
 if __name__ == "__main__":
