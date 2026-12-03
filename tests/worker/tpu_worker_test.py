@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,10 +33,15 @@ def mock_vllm_config():
     # Create mocks for the nested config objects first
     mock_cache_conf = MagicMock()
     mock_cache_conf.gpu_memory_utilization = 0.9
+    mock_cache_conf.resolved_gpu_memory_utilization = 0.9
     mock_cache_conf.num_gpu_blocks = 0
     mock_cache_conf.num_cpu_blocks = 0
 
     mock_parallel_conf = MagicMock()
+    # init_device() initializes vLLM's world group under this config, which
+    # reads the distributed timeouts; MagicMock values are not timedeltas.
+    mock_parallel_conf.distributed_timeout_seconds = None
+    mock_parallel_conf.effective_cpu_distributed_timeout = None
     mock_parallel_conf.tensor_parallel_size = 2
     mock_parallel_conf.data_parallel_size = 1
     mock_parallel_conf.pipeline_parallel_size = 1
@@ -82,8 +88,10 @@ class TestPPConfig:
         assert pp_config.default_tpu_chips_per_process_bounds == "1,1,1"
         assert pp_config.default_tpu_visible_chips == "0"
 
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids', return_value=[])
     @patch('tpu_inference.tpu_info.get_num_cores_per_chip')
-    def test_pp_config_with_pp(self, mock_get_cores, mock_vllm_config):
+    def test_pp_config_with_pp(self, mock_get_cores, mock_ordered_chips,
+                               mock_vllm_config):
         """Tests PPConfig initialization when pipeline parallelism is enabled."""
         mock_get_cores.return_value = 2
         mock_vllm_config.sharding_config.total_devices = 4
@@ -108,8 +116,10 @@ class TestPPConfig:
         assert pp_config_rank1.default_tpu_chips_per_process_bounds == "1,2,1"
         assert pp_config_rank1.default_tpu_visible_chips == "2,3"
 
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids', return_value=[])
     @patch('tpu_inference.tpu_info.get_num_cores_per_chip')
     def test_pp_config_single_core_per_chip(self, mock_get_cores,
+                                            mock_ordered_chips,
                                             mock_vllm_config):
         """Tests PPConfig with 1 core per chip (e.g., v5litepod, v6e)."""
         mock_get_cores.return_value = 1
@@ -126,9 +136,35 @@ class TestPPConfig:
         assert pp_config.default_tpu_chips_per_process_bounds == "1,1,1"
         assert pp_config.default_tpu_visible_chips == "2"
 
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids',
+           return_value=[1, 2, 6, 3, 4, 0, 7, 5])
+    @patch('tpu_inference.tpu_info.get_num_cores_per_chip', return_value=1)
+    def test_pp_config_four_chips_per_stage_tray_ordered(
+            self, mock_get_cores, mock_ordered_chips, mock_vllm_config):
+        """Tests PPConfig selects tray-ordered chips and 2,2,1 bounds for 4 chips."""
+        mock_vllm_config.sharding_config.total_devices = 4
+
+        stage0 = PPConfig(vllm_config=mock_vllm_config,
+                          rank=0,
+                          ip="127.0.0.1",
+                          prev_worker_ip="127.0.0.1",
+                          pp_world_size=2)
+        stage1 = PPConfig(vllm_config=mock_vllm_config,
+                          rank=1,
+                          ip="127.0.0.1",
+                          prev_worker_ip="127.0.0.1",
+                          pp_world_size=2)
+
+        assert stage0.default_tpu_chips_per_process_bounds == "2,2,1"
+        assert stage0.default_tpu_visible_chips == "1,2,6,3"
+        assert stage1.default_tpu_chips_per_process_bounds == "2,2,1"
+        assert stage1.default_tpu_visible_chips == "4,0,7,5"
+
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids', return_value=[])
     @patch('tpu_inference.tpu_info.get_num_cores_per_chip')
     @patch.dict('os.environ', {"TPU_MULTIHOST_BACKEND": "ray"})
-    def test_pp_config_with_ray(self, mock_get_cores, mock_vllm_config):
+    def test_pp_config_with_ray(self, mock_get_cores, mock_ordered_chips,
+                                mock_vllm_config):
         """Tests PPConfig when using Ray multi-host backend."""
         mock_get_cores.return_value = 2
         mock_vllm_config.sharding_config.total_devices = 4
@@ -146,6 +182,69 @@ class TestPPConfig:
 
 class TestTPUWorker:
     """Test suite for the TPUWorker class."""
+
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids',
+           return_value=[1, 2, 6, 3, 4, 0, 7, 5])
+    @patch('tpu_inference.tpu_info.get_num_chips', return_value=8)
+    @patch('tpu_inference.tpu_info.get_num_cores_per_chip', return_value=1)
+    def test_setup_dp_chip_isolation_tray_ordered(self, mock_get_cores,
+                                                  mock_get_chips,
+                                                  mock_ordered_chips,
+                                                  mock_vllm_config):
+        """Tests multi-process DP chip isolation uses tray-ordered chips."""
+        mock_vllm_config.sharding_config.total_devices = 4
+        mock_vllm_config.parallel_config.data_parallel_index = 1
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=['tpu:0'])
+
+        with patch.dict('os.environ', {}, clear=False):
+            os.environ.pop("ALLOW_MULTIPLE_LIBTPU_LOAD", None)
+            worker._setup_dp_chip_isolation()
+            assert os.environ["TPU_VISIBLE_CHIPS"] == "4,0,7,5"
+            assert os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] == "2,2,1"
+            assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "true"
+
+    @patch('tpu_inference.worker.tpu_worker.jax_parallel_state')
+    @patch('tpu_inference.worker.tpu_worker.ensure_model_parallel_initialized')
+    @patch('tpu_inference.worker.tpu_worker.init_distributed_environment')
+    @patch('tpu_inference.worker.tpu_worker.TPUModelRunner')
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids',
+           return_value=[1, 2, 6, 3, 4, 0, 7, 5])
+    @patch('tpu_inference.tpu_info.get_num_cores_per_chip', return_value=1)
+    def test_init_device_pp_sets_allow_multiple_libtpu_load(
+            self, mock_get_cores, mock_ordered_chips, mock_jax, mock_utils,
+            mock_runner_cls, mock_init_dist, mock_ensure_mp,
+            mock_jax_parallel_state, mock_vllm_config):
+        """Tests PP init_device sets ALLOW_MULTIPLE_LIBTPU_LOAD for 2,2,1 trays."""
+        mock_jax_parallel_state.BASE_TPU_PROCESS_PORT = 8476
+        mock_vllm_config.parallel_config.pipeline_parallel_size = 2
+        mock_vllm_config.sharding_config.total_devices = 4
+        mock_devices = ['tpu:0', 'tpu:1', 'tpu:2', 'tpu:3']
+
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=1,
+                           rank=1,
+                           distributed_init_method="test_method",
+                           devices=mock_devices)
+
+        with patch.dict('os.environ', {}, clear=False):
+            os.environ.pop("TPU_VISIBLE_CHIPS", None)
+            os.environ.pop("ALLOW_MULTIPLE_LIBTPU_LOAD", None)
+            worker.init_device()
+            assert os.environ["TPU_VISIBLE_CHIPS"] == "4,0,7,5"
+            assert os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] == "2,2,1"
+            assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "true"
+
+        with patch.dict('os.environ', {"TPU_MULTIHOST_BACKEND": "ray"},
+                        clear=False):
+            os.environ.pop("ALLOW_MULTIPLE_LIBTPU_LOAD", None)
+            worker.init_device()
+            assert "ALLOW_MULTIPLE_LIBTPU_LOAD" not in os.environ
 
     #
     # --- Initialization Tests ---
@@ -352,6 +451,30 @@ class TestTPUWorker:
         # Total used: 100 + 200 = 300 GiB
         # Total free = 1800 - 300 = 1500 GiB
         expected_mem = 1500 * 1024**3
+        assert available_mem == expected_mem
+
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    def test_determine_available_memory_none_utilization(
+            self, mock_utils, mock_vllm_config):
+        """Tests available HBM memory calculation when gpu_memory_utilization is None (vLLM >= 0.33.0)."""
+        mock_utils.hbm_usage_bytes.return_value = [
+            (100 * 1024**3, 1000 * 1024**3), (200 * 1024**3, 1000 * 1024**3)
+        ]
+        mock_devices = ['tpu:0', 'tpu:1']
+        mock_vllm_config.cache_config.gpu_memory_utilization = None
+        mock_vllm_config.cache_config.resolved_gpu_memory_utilization = 0.92
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=mock_devices)
+
+        available_mem = worker.determine_available_memory()
+        # Total limit: 2000 GiB
+        # Total cap: 2000 * 0.92 = 1840 GiB
+        # Total used: 300 GiB
+        # Total free = 1840 - 300 = 1540 GiB
+        expected_mem = int(2000 * 1024**3 * 0.92 - 300 * 1024**3)
         assert available_mem == expected_mem
 
     #
@@ -564,7 +687,7 @@ class TestTPUWorker:
         "worker_method_name, runner_method_name, method_args", [
             ("load_model", "load_model", []),
             ("get_model", "get_model", []),
-            ("get_kv_cache_spec", "get_kv_cache_spec", []),
+            ("get_kv_cache_layer_configs", "get_kv_cache_layer_configs", []),
         ])
     def test_runner_passthrough_methods(self, worker_method_name,
                                         runner_method_name, method_args,
@@ -811,3 +934,36 @@ class TestTPUWorker:
             worker.bind_raiden_sync(worker_index=0)
             mock_sync_cls.assert_called_once()
             assert mock_sync_cls.call_args.kwargs["worker_index"] == 3
+
+    def test_get_mamba_num_blocks_excludes_spec_scratch_in_align_mode(
+            self, mock_vllm_config):
+        """TPUWorker.get_mamba_num_blocks returns scheduler-usable blocks
+        (excluding runner-owned speculative verify-window scratch slots)."""
+        from types import SimpleNamespace
+
+        from tpu_inference.core.mamba_prefix_caching import \
+            set_mamba_prefix_caching
+        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test")
+        runner = MagicMock()
+        runner.vllm_config = mock_vllm_config
+        runner.max_num_reqs = 16
+        runner.dp_size = 2
+        set_mamba_prefix_caching(mock_vllm_config.cache_config, True)
+        mock_vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", num_speculative_tokens=3)
+        runner.kv_cache_manager = KVCacheManager(runner)
+        worker.model_runner = runner
+
+        assert worker.get_mamba_num_blocks() is None
+
+        runner.kv_cache_manager.actual_mamba_num_blocks = 200
+        # 8 reqs/rank * (3 + 1) = 32 scratch slots/rank -> 64 across 2 DP ranks.
+        assert worker.get_mamba_num_blocks() == 136
+
+        set_mamba_prefix_caching(mock_vllm_config.cache_config, False)
+        assert worker.get_mamba_num_blocks() == 200
