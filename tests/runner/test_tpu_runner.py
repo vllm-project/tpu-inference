@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -2038,6 +2040,27 @@ class TestTPUJaxRunnerDisableMM:
         assert entry.block_ids == [7, 8]
         np.testing.assert_array_equal(entry.rows, expert_indices[:2, :, 0, :])
 
+    def test_refresh_state_leaves_updates_shared_drafter(self):
+        """refresh_state_leaves invokes drafter.refresh_shared_weights(state)
+        so target-shared draft weights stay in sync after RL weight updates."""
+        seen_states = []
+        drafter = SimpleNamespace(refresh_shared_weights=seen_states.append)
+        runner = SimpleNamespace(
+            state=("leaf_a", "leaf_b"),
+            state_leaves=None,
+            drafter=drafter,
+        )
+        TPUModelRunner.refresh_state_leaves(runner)
+        assert runner.state_leaves == ("leaf_a", "leaf_b")
+        assert seen_states == [("leaf_a", "leaf_b")]
+
+        # Drafters without refresh_shared_weights (e.g. NgramProposer) are ignored.
+        runner.drafter = SimpleNamespace()
+        runner.state = ("leaf_c", )
+        TPUModelRunner.refresh_state_leaves(runner)
+        assert runner.state_leaves == ("leaf_c", )
+        assert seen_states == [("leaf_a", "leaf_b")]
+
     def test_get_min_remaining_slots_mamba_align_mode(self):
         """In mamba align mode, _get_min_remaining_slots caps steps at block boundaries."""
         runner = MagicMock()
@@ -2238,3 +2261,87 @@ def test_modify_prev_results_skips_finished_request():
                       return_value=[[42]]):
         TPUModelRunner._modify_prev_results(runner)
     assert req_state.output_token_ids == [7, 0]
+
+
+def test_init_phased_profiling_uses_additional_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("PHASED_PROFILING_DIR", str(tmp_path / "env_profiles"))
+    prof_dir = str(tmp_path / "profiles")
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            additional_config={
+                "phased_profiler_options": {
+                    "enable": True,
+                    "dir": prof_dir,
+                    "num_steps_to_profile_for": 5,
+                    "num_decode_steps_to_skip": 2,
+                    "decode_kv_len_threshold": 128,
+                    "track_concurrency": True,
+                }
+            }),
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+    )
+    TPUModelRunner._init_phased_profiling(runner)
+    assert runner.phased_profiling_dir == prof_dir
+    assert runner.phase_based_profiler is not None
+    assert runner.phase_based_profiler.num_steps_to_profile_for == 5
+    assert runner.phase_based_profiler.num_decode_steps_to_skip == 2
+    assert runner.phase_based_profiler.decode_kv_len_threshold == 128
+    assert runner.phase_based_profiler.track_concurrency is True
+
+
+def test_init_phased_profiling_disabled_in_additional_config(
+        monkeypatch, tmp_path):
+    monkeypatch.setenv("PHASED_PROFILING_DIR", str(tmp_path / "env_profiles"))
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            additional_config={
+                "phased_profiler_options": {
+                    "enable": False,
+                    "dir": str(tmp_path / "profiles"),
+                }
+            }),
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+    )
+    TPUModelRunner._init_phased_profiling(runner)
+    assert runner.phased_profiling_dir == ""
+    assert runner.phase_based_profiler is None
+
+
+def test_init_phased_profiling_none_options_falls_back_to_env(
+        monkeypatch, tmp_path):
+    env_dir = str(tmp_path / "env_profiles")
+    monkeypatch.setenv("PHASED_PROFILING_DIR", env_dir)
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            additional_config={"phased_profiler_options": None}),
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+    )
+    TPUModelRunner._init_phased_profiling(runner)
+    assert runner.phased_profiling_dir == env_dir
+    assert runner.phase_based_profiler is not None
+
+
+def test_init_phased_profiling_enabled_without_dir_warns(monkeypatch):
+    monkeypatch.delenv("PHASED_PROFILING_DIR", raising=False)
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            additional_config={"phased_profiler_options": {
+                "enable": True
+            }}),
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+    )
+    tpu_runner_logger = logging.getLogger(
+        "vllm.tpu_inference.runner.tpu_runner")
+    original_level = tpu_runner_logger.level
+    log_stream = io.StringIO()
+    handler = logging.StreamHandler(log_stream)
+    try:
+        tpu_runner_logger.setLevel(logging.WARNING)
+        tpu_runner_logger.addHandler(handler)
+        TPUModelRunner._init_phased_profiling(runner)
+    finally:
+        tpu_runner_logger.removeHandler(handler)
+        tpu_runner_logger.setLevel(original_level)
+    assert runner.phased_profiling_dir == ""
+    assert runner.phase_based_profiler is None
+    assert "no profile directory was specified" in log_stream.getvalue()
