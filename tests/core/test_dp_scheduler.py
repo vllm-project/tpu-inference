@@ -20,12 +20,14 @@ from unittest.mock import MagicMock, call, patch
 import cloudpickle
 import numpy as np
 import pytest
+import torch
 from vllm.config import VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata, AuxRequestOutput)
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import (CachedRequestData, GrammarOutput,
+                                       SchedulerOutput)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.stats import (PrefixCacheStats, SchedulerIterationDetails,
@@ -1721,6 +1723,80 @@ class TestDPScheduler:
         # Verify processes were joined
         mock_process_0.join.assert_called()
         mock_process_1.join.assert_called()
+
+    def test_get_grammar_bitmask_skips_fan_out_without_structured_output(
+        self,
+        mock_vllm_config,
+        mock_kv_cache_config,
+        mock_structured_output_manager,
+    ):
+        """No rank has structured-output requests: None without rank IPC."""
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager)
+        scheduler.cached_schedulers_output.append([
+            SimpleNamespace(has_structured_output_requests=False)
+            for _ in range(2)
+        ])
+        scheduler._send_command = MagicMock()
+        scheduler._get_result = MagicMock()
+
+        assert scheduler.get_grammar_bitmask(MagicMock()) is None
+        scheduler._send_command.assert_not_called()
+        scheduler._get_result.assert_not_called()
+
+    def test_get_grammar_bitmask_fans_out_with_structured_output(
+        self,
+        mock_vllm_config,
+        mock_kv_cache_config,
+        mock_structured_output_manager,
+    ):
+        """One rank has structured-output requests: every rank is asked and
+        the bitmasks are concatenated in rank order."""
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager)
+        # An older step without structured output must not matter: only the
+        # most recent cached outputs are checked, as the ranks do.
+        scheduler.cached_schedulers_output.append([
+            SimpleNamespace(has_structured_output_requests=False)
+            for _ in range(2)
+        ])
+        scheduler.cached_schedulers_output.append([
+            SimpleNamespace(has_structured_output_requests=False),
+            SimpleNamespace(has_structured_output_requests=True),
+        ])
+        bitmask0 = torch.ones((1, 4), dtype=torch.int32)
+        bitmask1 = torch.zeros((2, 4), dtype=torch.int32)
+        scheduler._send_command = MagicMock()
+        scheduler._get_result = MagicMock(side_effect=[
+            GrammarOutput(["a"], bitmask0),
+            GrammarOutput(["b", "c"], bitmask1),
+        ])
+
+        result = scheduler.get_grammar_bitmask(MagicMock())
+
+        assert scheduler._send_command.call_args_list == [
+            call(0, SchedulerCommand.GET_GRAMMAR_BITMASK),
+            call(1, SchedulerCommand.GET_GRAMMAR_BITMASK),
+        ]
+        assert result.structured_output_request_ids == ["a", "b", "c"]
+        assert torch.equal(result.grammar_bitmask,
+                           torch.cat([bitmask0, bitmask1], dim=0))
+
+    def test_get_grammar_bitmask_without_cached_outputs(
+        self,
+        mock_vllm_config,
+        mock_kv_cache_config,
+        mock_structured_output_manager,
+    ):
+        """Before the first schedule() there is nothing to ask the ranks."""
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager)
+        scheduler._send_command = MagicMock()
+        assert scheduler.get_grammar_bitmask(MagicMock()) is None
+        scheduler._send_command.assert_not_called()
 
     def test_update_from_output_num_scheduled_tokens_not_overwritten_for_prefill(
         self,
