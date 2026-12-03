@@ -54,6 +54,9 @@ if TYPE_CHECKING:
     RPA_V3_DECODE_BLOCK_SIZES: list[int] = []
     RPA_V3_PREFILL_BLOCK_SIZES: list[int] = []
     RPA_V3_MIXED_BLOCK_SIZES: list[int] = []
+    # Optional operator override: static compute extents for the RPA v3
+    # decode case, comma-separated multiples of 128. Empty (default) = off.
+    RPA_V3_DECODE_COMPUTE_BUCKETS: list[int] = []
     FORCE_MOE_RANDOM_ROUTING: bool = False
     JITTED_MM_MODULE_KEYS: list[str] = []
     REGISTER_MM_MODULE_CUSTOM_PYTREE_CLASSES: list[str] = []
@@ -418,6 +421,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     env_int_list("RPA_V3_PREFILL_BLOCK_SIZES"),
     "RPA_V3_MIXED_BLOCK_SIZES":
     env_int_list("RPA_V3_MIXED_BLOCK_SIZES"),
+    # Static compute extents for the RPA v3 decode case (e.g. "256,512,1024"),
+    # each a positive multiple of 128. When a decode KV block is one compute
+    # iteration (bkv_csz == bkv_sz), the iteration runs over the smallest
+    # extent that covers the block's valid rows instead of the whole block.
+    # Empty = off.
+    "RPA_V3_DECODE_COMPUTE_BUCKETS":
+    env_int_list("RPA_V3_DECODE_COMPUTE_BUCKETS"),
     # Force random expert routing in MoE layers (for testing purposes only)
     "FORCE_MOE_RANDOM_ROUTING":
     env_bool("FORCE_MOE_RANDOM_ROUTING", default=False),

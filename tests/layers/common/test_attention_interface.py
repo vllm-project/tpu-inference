@@ -655,10 +655,19 @@ def test_rpa_block_sizes_absent_when_env_unset(monkeypatch, mesh):
     monkeypatch.delenv("RPA_V3_DECODE_BLOCK_SIZES", raising=False)
     monkeypatch.delenv("RPA_V3_PREFILL_BLOCK_SIZES", raising=False)
     monkeypatch.delenv("RPA_V3_MIXED_BLOCK_SIZES", raising=False)
+    monkeypatch.delenv("RPA_V3_DECODE_COMPUTE_BUCKETS", raising=False)
     kwargs = _capture_rpa_kwargs(monkeypatch, mesh)
     assert "d_block_sizes" not in kwargs
     assert "p_block_sizes" not in kwargs
     assert "m_block_sizes" not in kwargs
+    assert "d_compute_buckets" not in kwargs
+
+
+def test_rpa_decode_compute_buckets_forwarded_from_env(monkeypatch, mesh):
+    """RPA_V3_DECODE_COMPUTE_BUCKETS reaches the kernel as d_compute_buckets."""
+    monkeypatch.setenv("RPA_V3_DECODE_COMPUTE_BUCKETS", "256,512,1024")
+    kwargs = _capture_rpa_kwargs(monkeypatch, mesh)
+    assert kwargs["d_compute_buckets"] == (256, 512, 1024)
 
 
 def test_rpa_block_sizes_forwarded_from_env(monkeypatch, mesh):
@@ -687,6 +696,8 @@ def test_rpa_block_sizes_not_forwarded_to_batched_kernel(monkeypatch, mesh):
     """
     monkeypatch.setenv("USE_BATCHED_RPA_KERNEL", "1")
     monkeypatch.setenv("RPA_V3_DECODE_BLOCK_SIZES", "1,16384,1,4096")
+    monkeypatch.setenv("RPA_V3_DECODE_COMPUTE_BUCKETS", "256,512")
     kwargs = _capture_rpa_kwargs(monkeypatch, mesh)
     assert "d_block_sizes" not in kwargs
+    assert "d_compute_buckets" not in kwargs
     assert "decode_query_size" in kwargs
