@@ -537,13 +537,34 @@ def sample(
             )
         else:
             ret_tokens, ret_logits = sample_full_vocab(None)
-    # Replicate the result so that in multi-controller jax setup
-    # (i.e. Ray based multi-host setup), we won't hit error like
-    # RuntimeError: Fetching value for `jax.Array` that spans non-addressable
-    # (non process local) devices is not possible.
-    next_tokens = jax.lax.with_sharding_constraint(ret_tokens,
-                                                   NamedSharding(mesh, P()))
+    out_spec = _sampled_tokens_spec(mesh, batch_data_axes, ret_tokens.shape[0],
+                                    tpu_sampling_metadata.do_sampling)
+    next_tokens = jax.lax.with_sharding_constraint(
+        ret_tokens, NamedSharding(mesh, out_spec))
     return next_tokens, ret_logits
+
+
+def _sampled_tokens_spec(mesh: Mesh, batch_data_axes: tuple[str, ...],
+                         batch_size: int, do_sampling: bool) -> P:
+    """Partition spec of the tokens returned by `sample`.
+
+    Replicated by default, so that in a multi-controller jax setup (i.e. Ray
+    based multi-host setup) we don't hit errors like
+    RuntimeError: Fetching value for `jax.Array` that spans non-addressable
+    (non process local) devices is not possible.
+
+    On a mesh whose devices all belong to this process, fetching a fully
+    addressable sharded array is legal. There, when sampling (that branch
+    shards the logits' batch dim over the data axes) and the batch splits
+    evenly, the tokens keep the batch sharding instead of being replicated
+    every step.
+    """
+    if not do_sampling or mesh.is_multi_process or not batch_data_axes:
+        return P()
+    data_size = math.prod(mesh.shape[axis] for axis in batch_data_axes)
+    if batch_size % data_size:
+        return P()
+    return P(batch_data_axes)
 
 
 def compute_logprobs(logits: jax.Array) -> jax.Array:
