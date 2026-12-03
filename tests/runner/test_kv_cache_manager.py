@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import jax
@@ -38,7 +39,8 @@ from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig,
 from vllm.v1.request import Request
 
 from tpu_inference import utils as common_utils
-from tpu_inference.core.mamba_prefix_caching import set_mamba_prefix_caching
+from tpu_inference.core.mamba_prefix_caching import (mamba_manager_params,
+                                                     set_mamba_prefix_caching)
 from tpu_inference.core.runner_slot_mamba import RunnerSlotMambaManager
 from tpu_inference.runner.input_batch import CachedRequestState
 from tpu_inference.runner.kv_cache import (_get_mamba_cache_allocator,
@@ -1240,16 +1242,16 @@ class TestKVCacheManager:
     def test_get_kv_cache_spec_with_eagle3(self):
         # tests we create kv cache spec for eagle3 draft model
         self.runner.vllm_config.compilation_config.static_forward_context = {}
-        mock_speculative_config = MagicMock()
-        mock_speculative_config.method = "eagle3"
-        mock_draft_model_config = MagicMock()
-        mock_hf_config = MagicMock()
-        mock_hf_config.num_key_value_heads = 4
-        mock_hf_config.hidden_size = 1024
-        mock_hf_config.num_attention_heads = 8
-        mock_draft_model_config.hf_config = mock_hf_config
-        mock_speculative_config.draft_model_config = mock_draft_model_config
-        self.runner.speculative_config = mock_speculative_config
+        mock_hf_config = SimpleNamespace(
+            num_key_value_heads=4,
+            hidden_size=1024,
+            num_attention_heads=8,
+        )
+        mock_draft_model_config = SimpleNamespace(hf_config=mock_hf_config)
+        self.runner.speculative_config = SimpleNamespace(
+            method="eagle3",
+            draft_model_config=mock_draft_model_config,
+        )
 
         layer_configs = self.runner.get_kv_cache_layer_configs()
 
@@ -1270,14 +1272,12 @@ class TestKVCacheManager:
         self.runner.kv_cache_manager.use_mla = True
 
         self.runner.vllm_config.compilation_config.static_forward_context = {}
-        mock_speculative_config = MagicMock()
-        mock_speculative_config.method = "eagle3"
-        mock_draft_model_config = MagicMock()
-        mock_hf_config = MagicMock()
-        mock_hf_config.num_key_value_heads = 4
-        mock_hf_config.hidden_size = 1024
-        mock_hf_config.num_attention_heads = 8
-        mock_hf_config.num_layers = 16
+        mock_hf_config = SimpleNamespace(
+            num_key_value_heads=4,
+            hidden_size=1024,
+            num_attention_heads=8,
+            num_layers=16,
+        )
         model_layers = 1
         mock_hf_text_config = MagicMock()
         mock_hf_text_config.kv_lora_rank = 400
@@ -1288,9 +1288,11 @@ class TestKVCacheManager:
         mock_hf_text_config.num_kv_shared_layers = 0
         mock_hf_text_config.layer_types = []
         self.runner.model_config.hf_text_config = mock_hf_text_config
-        mock_draft_model_config.hf_config = mock_hf_config
-        mock_speculative_config.draft_model_config = mock_draft_model_config
-        self.runner.speculative_config = mock_speculative_config
+        mock_draft_model_config = SimpleNamespace(hf_config=mock_hf_config)
+        self.runner.speculative_config = SimpleNamespace(
+            method="eagle3",
+            draft_model_config=mock_draft_model_config,
+        )
 
         layer_configs = self.runner.get_kv_cache_layer_configs()
 
@@ -1356,6 +1358,116 @@ class TestKVCacheManager:
         shared_layers = self.runner.kv_cache_manager.shared_kv_cache_layers
         assert shared_layers["draft_layer.0"] == "layer.2"
         assert shared_layers["draft_layer.1"] == "layer.5"
+
+    def test_get_kv_cache_spec_with_mtp_qwen35_text_config(self):
+        # Non-Gemma4 MTP (e.g. Qwen3.5) registers draft_layer.0 using
+        # draft_hf_config.text_config (including explicit head_dim !=
+        # hidden_size // num_attention_heads).
+        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        mock_text_config = SimpleNamespace(
+            num_key_value_heads=2,
+            hidden_size=4096,
+            num_attention_heads=32,  # 4096 // 32 == 128, but head_dim is 256
+            head_dim=256,
+        )
+        mock_hf_config = SimpleNamespace(
+            model_type="qwen3_5_moe",
+            n_predict=2,
+            text_config=mock_text_config,
+        )
+        mock_draft_model_config = SimpleNamespace(
+            hf_config=mock_hf_config,
+            hf_text_config=mock_text_config,
+        )
+        self.runner.speculative_config = SimpleNamespace(
+            method="mtp",
+            draft_model_config=mock_draft_model_config,
+        )
+
+        layer_configs = self.runner.get_kv_cache_layer_configs()
+
+        for layer_name in ("draft_layer.0", "draft_layer.1"):
+            assert layer_name in layer_configs
+            assert layer_configs[layer_name].is_draft is True
+            draft_spec = layer_configs[layer_name].spec
+            assert isinstance(draft_spec, AttentionSpec)
+            assert draft_spec.block_size == self.runner.vllm_config.cache_config.block_size
+            assert draft_spec.num_kv_heads == common_utils.get_padded_num_heads(
+                2, self.runner.mesh.shape["model"])
+            assert draft_spec.head_size == common_utils.get_padded_head_dim(
+                256)
+            assert draft_spec.dtype == torch.bfloat16
+        assert "draft_layer.2" not in layer_configs
+
+    def test_initialize_kv_cache_hybrid_mamba_with_draft_layer_tensor(self):
+        # When draft_layer.0 is added to a hybrid model (e.g. Qwen3.5 with 10
+        # target full-attn + 1 draft full-attn and 30 mamba layers), vLLM's
+        # grouping puts draft_layer.0 in a trailing 1-layer KVCacheTensor.
+        # initialize_kv_cache must exclude draft_layer tensors from the
+        # non_mtp_tensors shared-layer-count assertion and allocate a KV cache
+        # for draft_layer.0.
+        num_blocks = 8
+        block_size = self.runner.vllm_config.cache_config.block_size
+        num_kv_heads = 8
+        head_size = 128
+        attn_dtype = torch.bfloat16
+        attn_page_size = get_attention_page_size_bytes(self.runner.mesh,
+                                                       block_size,
+                                                       num_kv_heads, head_size,
+                                                       attn_dtype, False)
+        mamba_shapes = ((4, 128), (8, 32, 32))
+        mamba_dtypes = (torch.bfloat16, torch.float32)
+        mamba_unpadded = sum(
+            int(np.prod(shape)) * torch.tensor([], dtype=dtype).element_size()
+            for shape, dtype in zip(mamba_shapes, mamba_dtypes))
+        uniform_page_size = attn_page_size + mamba_unpadded
+        tensor_size = uniform_page_size * num_blocks
+
+        mamba_spec = MambaSpec(
+            block_size=block_size,
+            shapes=mamba_shapes,
+            dtypes=mamba_dtypes,
+            page_size_padded=uniform_page_size,
+        )
+        attn_spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=attn_dtype,
+            page_size_padded=uniform_page_size,
+        )
+        kv_cache_groups = [
+            self._make_group(["layer.0"], mamba_spec),
+            self._make_group(["layer.1", "draft_layer.0"], attn_spec),
+        ]
+        kv_cache_tensors = [
+            KVCacheTensor(
+                size=tensor_size,
+                layers=["layer.0", "layer.1"],
+                layer_stride=tensor_size,
+                block_stride=uniform_page_size,
+            ),
+            KVCacheTensor(
+                size=tensor_size,
+                layers=["draft_layer.0"],
+                layer_stride=tensor_size,
+                block_stride=uniform_page_size,
+            ),
+        ]
+        kv_cache_config = KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=kv_cache_groups,
+        )
+
+        with patch("tpu_inference.runner.kv_cache_manager.utils.hbm_usage_gb",
+                   return_value=[(0, 0)]):
+            self.runner.initialize_kv_cache(kv_cache_config)
+
+        assert len(self.runner.kv_caches) == 3
+        assert "draft_layer.0" in self.runner.layer_name_to_kvcache_index
+        draft_idx = self.runner.layer_name_to_kvcache_index["draft_layer.0"]
+        assert self.runner.kv_caches[draft_idx].shape[0] == num_blocks
 
     def test_delete_kv_cache(self):
         """Test that delete_kv_cache deletes JAX arrays and clears state."""
@@ -1549,6 +1661,69 @@ class TestKVCacheManager:
         assert layer_configs['layer.0'].manager_cls is expected_cls
         assert layer_configs['layer.0'].spec == gdn_spec
 
+    def test_get_kv_cache_layer_configs_align_spec_decode_zeroes_num_speculative_blocks(
+            self):
+        """Align mode + spec decode forces MambaManager num_speculative_blocks=0."""
+        gdn_spec = MambaSpec(shapes=((3, 64), (8, 64, 16)),
+                             dtypes=(torch.bfloat16, torch.float32),
+                             block_size=16,
+                             mamba_type=MambaAttentionBackendEnum.GDN_ATTN)
+        mock_gdn = MagicMock(spec=MambaBase)
+        mock_gdn.get_kv_cache_config.side_effect = lambda _: MambaManager.layer_config(
+            gdn_spec,
+            **mamba_manager_params(MambaManager, True),
+            num_speculative_blocks=3)
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            'layer.0': mock_gdn
+        }
+        set_mamba_prefix_caching(self.runner.vllm_config.cache_config, True)
+        self.runner.vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", num_speculative_tokens=3)
+
+        with patch(
+                'tpu_inference.runner.kv_cache_manager.get_layers_from_vllm_config',
+                side_effect=lambda _, cls: {'layer.0': mock_gdn}
+                if MambaBase in cls else {}):
+            cfg = self.runner.get_kv_cache_layer_configs()['layer.0']
+            assert cfg.manager_config.params.num_speculative_blocks == 0
+            self.runner.vllm_config.speculative_config = None
+            cfg_no_spec = self.runner.get_kv_cache_layer_configs()['layer.0']
+            assert cfg_no_spec.manager_config.params.num_speculative_blocks == 3
+
+    def test_initialize_kv_cache_align_spec_decode_publishes_scheduler_mamba_blocks(
+            self):
+        """initialize_kv_cache allocates physical rows while publishing
+        physical - scratch to scheduler targets and wiring InputBatch scratch."""
+        from tpu_inference.core.hybrid_coordinator import get_mamba_num_blocks
+        num_blocks, page_size_bytes = 120, 16 * 1024
+        kv_cache_config = self._create_mamba_kv_cache_config(
+            num_blocks, page_size_bytes, ['layer.0', 'layer.1'])
+        self.runner.vllm_config.sharding_config = MagicMock(total_dp_size=1)
+        set_mamba_prefix_caching(self.runner.cache_config, True)
+        self.runner.cache_config.mamba_block_size = 16
+        self.runner.speculative_config = SimpleNamespace(
+            method="ngram", num_speculative_tokens=3)
+        self.runner.vllm_config.speculative_config = (
+            self.runner.speculative_config)
+        self.runner.input_batch.is_spec_decode = True
+        self.runner.input_batch.num_speculative_tokens = 3
+
+        with patch(
+                'dataclasses.replace',
+                return_value=MagicMock(page_size_bytes=page_size_bytes)
+        ), patch(
+                'tpu_inference.runner.input_batch.envs.USE_BATCHED_RPA_KERNEL',
+                True):
+            self.runner.initialize_kv_cache(kv_cache_config)
+
+        expected_sched = num_blocks - self.runner.max_num_reqs * 4  # 56
+        assert self.runner.kv_caches[0][0].shape[0] == num_blocks
+        assert self.runner.kv_cache_manager.actual_mamba_num_blocks == num_blocks
+        assert kv_cache_config.mamba_num_blocks == expected_sched
+        assert self.runner.cache_config.mamba_num_blocks == expected_sched
+        assert get_mamba_num_blocks() == expected_sched
+        assert self.runner.input_batch._mamba_first_group_local == expected_sched
+
     def test_initialize_kv_cache_mamba(self):
         # Mamba prefix caching off (vLLM HEAD keys it on enable_prefix_caching).
         set_mamba_prefix_caching(self.runner.cache_config, False)
@@ -1707,6 +1882,7 @@ class TestKVCacheManager:
         # Ensure all layer indices map to the same underlying KV cache (0)
         for i in range(4):
             assert self.runner.layer_name_to_kvcache_index[f'layer.{i}'] == 0
+        assert self.runner.kv_cache_manager.actual_mamba_num_blocks is None
 
     def test_initialize_kv_cache_mamba_duplicate_fallback(self):
         num_blocks = 100
@@ -2102,6 +2278,65 @@ class TestKVCacheManager:
         # Both pools now back roughly the same number of concurrent requests.
         assert abs(expected_attn // attn_blocks_per_req -
                    expected_mamba // DEFAULT_MAMBA_CACHE_MULTIPLIER) <= 1
+
+    def test_compact_mamba_override_align_spec_decode_deducts_fixed_scratch(
+            self):
+        """In align mode with speculative decoding, runner-owned scratch rows
+        (`max_num_reqs_per_rank * (num_spec + 1) * dp_size`) are fixed overhead
+        for the active batch, so tight-HBM re-splitting deducts scratch bytes
+        first and balances attention against scheduler-usable mamba blocks."""
+        from types import SimpleNamespace
+
+        from tpu_inference.runner.kv_cache_manager import (
+            DEFAULT_MAMBA_CACHE_MULTIPLIER, KVCacheManager)
+        manager = KVCacheManager(self.runner)
+        manager.use_mla = False
+
+        total_hbm = 304 * (2**30)
+        attn_page = 2**20
+        unpadded_mamba = 2 * (2**20)
+        max_num_reqs = 256
+        max_model_len = 2048
+        num_spec = 3
+        scratch_per_req = num_spec + 1  # 4
+        block_size = self.runner.cache_config.block_size  # 16
+
+        self.runner.cache_config.gpu_memory_utilization = 1.0
+        self.runner.cache_config.num_gpu_blocks_override = None
+        set_mamba_prefix_caching(self.runner.cache_config, True)
+        self.runner.model_config.max_model_len = max_model_len
+        self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
+        self.runner.max_num_reqs = max_num_reqs
+        self.runner.vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", num_speculative_tokens=num_spec)
+
+        with patch(
+                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                return_value=[(0, total_hbm // 4)] * 4):
+            self._run_compact_mamba_override(manager,
+                                             attn_page=attn_page,
+                                             unpadded_mamba=unpadded_mamba)
+
+        avail_per_tensor = total_hbm // 15
+        attn_blocks_per_req = max_model_len // block_size
+        scratch_num_blocks = max_num_reqs * scratch_per_req
+        scratch_bytes_per_tensor = scratch_num_blocks * 3 * unpadded_mamba
+        servable_reqs = (avail_per_tensor - scratch_bytes_per_tensor) // (
+            attn_blocks_per_req * attn_page +
+            DEFAULT_MAMBA_CACHE_MULTIPLIER * 3 * unpadded_mamba)
+        expected_sched_mamba = (
+            servable_reqs * DEFAULT_MAMBA_CACHE_MULTIPLIER + 1)
+        expected_physical_mamba = expected_sched_mamba + scratch_num_blocks
+        expected_attn = (avail_per_tensor - 3 * expected_physical_mamba *
+                         unpadded_mamba) // attn_page
+
+        assert servable_reqs < max_num_reqs
+        assert manager._mamba_num_blocks == expected_physical_mamba
+        assert self.runner.cache_config.mamba_num_blocks == expected_sched_mamba
+        assert (
+            self.runner.cache_config.num_gpu_blocks_override == expected_attn)
+        assert abs(expected_attn // attn_blocks_per_req -
+                   expected_sched_mamba // DEFAULT_MAMBA_CACHE_MULTIPLIER) <= 1
 
     def test_compact_mamba_override_raises_when_mamba_floor_eats_the_budget(
             self):
