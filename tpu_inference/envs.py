@@ -682,9 +682,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Distributed candidate sampling: before the per-shard top-k, constrain
     # the logits layout so the vocabulary dimension is major and the batch
     # dimension is minor (across TPU vector lanes). On by default. Set to 0 to
-    # let XLA pick the layout: on TPU v7x (Gemma 4 31B, TP=2 x DP=4, ~128 rows
-    # and ~131K logits per row per shard) that is ~3 ms faster per decode step.
-    # Read at trace time.
+    # let XLA pick the layout, which can be faster depending on the chip and
+    # the rows per shard. Read at trace time; TpuPlatform.additional_env_vars
+    # carries it to Ray workers on other hosts.
     "DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT":
     env_bool("DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT", default=True),
     # RL weight sync: wait for the async Raiden H2D DMA to settle before

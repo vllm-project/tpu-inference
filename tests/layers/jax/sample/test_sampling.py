@@ -336,9 +336,12 @@ class TestSampling:
                         "with_layout_constraint",
                         wraps=sampling.with_layout_constraint) as constraint:
                 # A fresh jit per setting, since the flag is read at trace time.
-                run_fn = jax.jit(lambda l, t, k, p: _distributed_topk_sample(
-                    jax.random.key(0), mesh, l, t, k, p))
-                sampled, _ = run_fn(logits, temperature, top_k, top_p)
+                def run(logits_in, temp_in, top_k_in, top_p_in):
+                    return _distributed_topk_sample(jax.random.key(0), mesh,
+                                                    logits_in, temp_in,
+                                                    top_k_in, top_p_in)
+
+                sampled, _ = jax.jit(run)(logits, temperature, top_k, top_p)
             assert constraint.called == vocab_major_layout
             tokens[vocab_major_layout] = np.asarray(sampled)
 
