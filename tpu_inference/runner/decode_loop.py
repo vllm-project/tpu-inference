@@ -51,6 +51,7 @@ def _build_attn_metadata(
     mamba_state_indices: jax.Array | None,
     padded_num_reqs: int,
     layer_names_per_group: tuple[tuple[str, ...], ...] | None,
+    is_decode: bool = False,
 ) -> AttentionMetadata | GroupedAttentionMetadata:
     mamba = (MambaMetadata(state_indices=mamba_state_indices)
              if mamba_state_indices is not None else None)
@@ -63,6 +64,7 @@ def _build_attn_metadata(
             request_distribution=request_distribution,
             mamba=mamba,
             padded_num_reqs=padded_num_reqs,
+            is_decode=is_decode,
         )
     return GroupedAttentionMetadata(
         groups=tuple(
@@ -74,9 +76,22 @@ def _build_attn_metadata(
                 request_distribution=request_distribution,
                 mamba=mamba,
                 padded_num_reqs=padded_num_reqs,
+                is_decode=is_decode,
             ) for bt in block_tables),
         layer_names_per_group=layer_names_per_group,
     )
+
+
+def _loop_is_decode(mesh: Any) -> bool:
+    """Static is_decode for the fused loop's attention metadata.
+
+    Every step of the loop is decode-only (one token per request), so the
+    attention kernels can skip their prefill and mixed launches. Decode
+    context parallelism (a 'dcp' mesh axis above 1) has its own decode path
+    behind is_decode, which the loop does not use, so it stays False there.
+    """
+    mesh_shape = dict(getattr(mesh, "shape", None) or {})
+    return mesh_shape.get("dcp", 1) <= 1
 
 
 @functools.partial(
@@ -273,6 +288,8 @@ def _decode_core_impl(
             expert_shape = tuple(expert_struct.shape)
             expert_dtype = expert_struct.dtype
 
+    is_decode = _loop_is_decode(mesh)
+
     def _run_one_step(step_idx, ct, am, pos, sl, kvc):
         step_rng = step_rngs[step_idx]
         attn_metadata = _build_attn_metadata(
@@ -284,6 +301,7 @@ def _decode_core_impl(
             mamba_state_indices=mamba_state_indices,
             padded_num_reqs=padded_num_reqs,
             layer_names_per_group=layer_names_per_group,
+            is_decode=is_decode,
         )
         shared_attn_metadata = SharedAttentionMetadata(
             input_positions=pos,
@@ -291,6 +309,7 @@ def _decode_core_impl(
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             padded_num_reqs=padded_num_reqs,
+            is_decode=is_decode,
         )
         kvc, hidden_states, _, expert_indices_step = model_fn(
             state,
