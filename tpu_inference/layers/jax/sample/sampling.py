@@ -107,6 +107,12 @@ def _can_sample_distributed(
     return jnp.all(is_greedy | supported)
 
 
+def _vocab_major_layout_enabled() -> bool:
+    """Whether distributed sampling constrains logits to a vocab-major layout
+    before the per-shard top-k (on by default)."""
+    return envs.DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT
+
+
 def _topk_prefilter_enabled() -> bool:
     """Whether distributed sampling uses the top-k prefilter (opt-in)."""
     return envs.ENABLE_TOPK_PREFILTER
@@ -410,8 +416,11 @@ def _distributed_topk_sample(
         )
         # Constrain local_logits so the vocabulary reduction dimension is major
         # and the batch dimension is minor across TPU vector lanes for top_k.
-        local_logits = with_layout_constraint(local_logits,
-                                              Layout(major_to_minor=(1, 0)))
+        # Whether this helps depends on the chip and the rows per shard, so it
+        # can be turned off (DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT=0).
+        if _vocab_major_layout_enabled():
+            local_logits = with_layout_constraint(
+                local_logits, Layout(major_to_minor=(1, 0)))
         # Division by a positive float32 is monotone non-decreasing, so scaling
         # only the selected per-shard candidates preserves the top-k value
         # multiset (ties introduced by rounding are handled on scaled values in
