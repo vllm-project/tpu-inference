@@ -539,6 +539,57 @@ class TestProcessedLogprobs:
         )
 
     @staticmethod
+    def _dp_tp_mesh():
+        devices = jax.devices()
+        if len(devices) < 4 or len(devices) % 2:
+            pytest.skip("Requires >= 4 devices (even) for DP > 1 with TP = 2")
+        return Mesh(
+            np.array(devices).reshape(len(devices) // 2, 2), ("data", "model"))
+
+    def test_sampled_tokens_spec(self):
+        mesh = self._dp_tp_mesh()
+        dp = mesh.shape["data"]
+        spec = sampling._sampled_tokens_spec
+        assert spec(mesh, ("data", ), 4 * dp, True) == P(("data", ))
+        # Greedy steps, no data axis and an uneven batch stay replicated.
+        assert spec(mesh, ("data", ), 4 * dp, False) == P()
+        assert spec(mesh, (), 4 * dp, True) == P()
+        assert spec(mesh, ("data", ), 4 * dp + 1, True) == P()
+        # A mesh with other processes' devices stays replicated, so that the
+        # host can fetch the tokens.
+        with mock.patch.object(type(mesh),
+                               "is_multi_process",
+                               new_callable=mock.PropertyMock,
+                               return_value=True):
+            assert spec(mesh, ("data", ), 4 * dp, True) == P()
+
+    @pytest.mark.parametrize("do_sampling", [True, False])
+    def test_sample_keeps_tokens_data_sharded_on_a_local_mesh(
+            self, do_sampling):
+        mesh = self._dp_tp_mesh()
+        batch_size = mesh.shape["data"] * 4
+        logits = jax.random.normal(jax.random.key(3), (batch_size, 512),
+                                   dtype=jnp.float32)
+        metadata = self._make_sampling_metadata(
+            batch_size,
+            temperature=0.7 if do_sampling else 0.0,
+            do_sampling=do_sampling)
+        tokens, _ = sample(jax.random.key(5), mesh, logits, metadata)
+
+        if do_sampling:
+            expected = NamedSharding(mesh, P(("data", )))
+        else:
+            expected = NamedSharding(mesh, P())
+        assert tokens.sharding.is_equivalent_to(expected, tokens.ndim)
+        assert tokens.is_fully_addressable
+        # The layout does not change the values: the same draw on one device.
+        single = Mesh(
+            np.array(jax.devices()[:1]).reshape(1, 1), ("data", "model"))
+        reference, _ = sample(jax.random.key(5), single, logits, metadata)
+        np.testing.assert_array_equal(np.asarray(tokens),
+                                      np.asarray(reference))
+
+    @staticmethod
     def _get_fake_mesh():
         """Create a fake mesh for testing purposes."""
         devices = jax.devices()
