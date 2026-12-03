@@ -423,10 +423,6 @@ class DPScheduler(SchedulerInterface):
         # Cycle through the ranks with no per-request rank queries.
         ROUND_ROBIN = "round_robin"
 
-    # DP_SCHED_SKIP_GRAMMAR_FANOUT counters: [skipped, fanned_out]
-    # get_grammar_bitmask calls, process-wide.
-    skip_grammar_stats: List[int] = [0, 0]
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1226,19 +1222,13 @@ class DPScheduler(SchedulerInterface):
         if not self.cached_schedulers_output:
             return None
 
-        if envs.DP_SCHED_SKIP_GRAMMAR_FANOUT:
-            # Every rank's scheduler returns None from
-            # get_grammar_bitmask when its own SchedulerOutput has no
-            # structured-output requests, so when no cached rank output has
-            # any, the combined answer is None: skip the 2 x dp_size IPC
-            # round trips. Otherwise fall through to the stock fan-out.
-            stats = DPScheduler.skip_grammar_stats
-            if not any(
-                    getattr(o, "has_structured_output_requests", False)
-                    for o in self.cached_schedulers_output[-1]):
-                stats[0] += 1
-                return None
-            stats[1] += 1
+        # A rank's scheduler returns None from get_grammar_bitmask when its
+        # own SchedulerOutput has no structured-output requests, so when no
+        # rank has any, the combined answer is None: skip the 2 x dp_size
+        # IPC round trips.
+        if not any(rank_output.has_structured_output_requests
+                   for rank_output in self.cached_schedulers_output[-1]):
+            return None
 
         combined_structured_output_request_ids = []
         combined_bitmasks = []
