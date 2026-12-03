@@ -18,8 +18,9 @@ from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig,
                                         KVCacheGroup)
 from vllm.v1.request import Request
 
+from tpu_inference.core.hybrid_coordinator import TPUKVCacheManager
 from tpu_inference.core.same_step_prefix_hits import (
-    _UNWRITTEN, install_same_step_prefix_hit_guard)
+    _UNWRITTEN, install_same_step_prefix_hit_guard, unwritten_blocks_visible)
 
 BLOCK_SIZE = 16
 # One full block plus a partial one: the most a hit can cover is one block.
@@ -31,13 +32,20 @@ _PATCHED = [
     (KVCacheManager, "new_step_starts"),
     (AuxOutputSchedulerConnector, "_gpu_cached"),
 ]
+# Taken at import, before any test (here or in another module) installs the
+# guard in this process.
+_ORIGINALS = [(owner, name, owner.__dict__[name]) for owner, name in _PATCHED]
+
+
+def _unpatch_vllm(monkeypatch):
+    for owner, name, original in _ORIGINALS:
+        monkeypatch.setattr(owner, name, original)
 
 
 @pytest.fixture(autouse=True)
 def guard(monkeypatch):
     """Install the guard and restore vLLM's methods after the test."""
-    for owner, name in _PATCHED:
-        monkeypatch.setattr(owner, name, owner.__dict__[name])
+    _unpatch_vllm(monkeypatch)
     install_same_step_prefix_hit_guard()
 
 
@@ -90,7 +98,7 @@ def test_same_step_misses_and_next_step_hits(manager):
 
 
 def test_unpatched_vllm_hits_unwritten_block(manager, monkeypatch):
-    monkeypatch.undo()
+    _unpatch_vllm(monkeypatch)
     manager.new_step_starts()
     _admit(manager, _request("filler"))
     assert _admit(manager, _request("same_step")) == BLOCK_SIZE
@@ -106,6 +114,35 @@ def test_connector_still_sees_this_steps_blocks(manager):
 
     assert connector._gpu_cached(filler.block_hashes[0]) is not None
     assert _admit(manager, _request("same_step")) == 0
+
+
+def test_unwritten_blocks_visible_restores_the_guard(manager):
+    manager.new_step_starts()
+    filler = _request("filler")
+    _admit(manager, filler)
+    block_hash = filler.block_hashes[0]
+    pool = manager.block_pool
+
+    assert pool.get_cached_block(block_hash, [0]) is None
+    with unwritten_blocks_visible(pool):
+        assert pool.get_cached_block(block_hash, [0]) is not None
+    assert pool.get_cached_block(block_hash, [0]) is None
+
+
+def test_install_after_hybrid_hooks_patches_base_manager(manager, monkeypatch):
+    """The hybrid hooks may swap `TPUKVCacheManager` into vLLM's module before
+    the guard installs. Both classes must still clear the unwritten set."""
+    import vllm.v1.core.kv_cache_manager as mgr_mod
+    _unpatch_vllm(monkeypatch)
+    monkeypatch.setattr(mgr_mod, "KVCacheManager", TPUKVCacheManager)
+    install_same_step_prefix_hit_guard()
+
+    manager.new_step_starts()
+    _admit(manager, _request("filler"))
+    assert _admit(manager, _request("same_step")) == 0
+    manager.new_step_starts()
+    assert _admit(manager, _request("next_step")) == BLOCK_SIZE
+    assert "new_step_starts" not in TPUKVCacheManager.__dict__
 
 
 def test_new_step_clears_dual_pool_children():

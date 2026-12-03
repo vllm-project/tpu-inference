@@ -32,6 +32,7 @@ step before any lookup or allocation.
 Same approach as vllm-project/vllm-torchtpu#1160 and #2943.
 """
 
+import contextlib
 import functools
 from typing import Any, Iterator
 
@@ -56,6 +57,24 @@ def _pools(pool: Any) -> Iterator[Any]:
             yield inner
 
 
+@contextlib.contextmanager
+def unwritten_blocks_visible(block_pool: Any) -> Iterator[None]:
+    """Let `block_pool` report this step's blocks as cached.
+
+    For callers that ask whether a block is cached rather than whether it may
+    be hit now: the routed-experts connector, and DP routing, whose request
+    is scheduled after this step's blocks are written.
+    """
+    pools = list(_pools(block_pool))
+    taken = [pool.__dict__.pop(_UNWRITTEN, None) for pool in pools]
+    try:
+        yield
+    finally:
+        for pool, unwritten in zip(pools, taken):
+            if unwritten is not None:
+                pool.__dict__[_UNWRITTEN] = unwritten
+
+
 def install_same_step_prefix_hit_guard() -> None:
     """Patch vLLM's `BlockPool` and `KVCacheManager` in this process.
 
@@ -68,9 +87,14 @@ def install_same_step_prefix_hit_guard() -> None:
     if getattr(BlockPool.get_cached_block, _PATCH_FLAG, False):
         return
 
+    # The hybrid coordinator hooks may have already replaced vLLM's
+    # KVCacheManager with a subclass. Patch the class that defines
+    # new_step_starts, so the base class and its subclasses both get it.
+    step_owner = next(cls for cls in KVCacheManager.__mro__
+                      if "new_step_starts" in cls.__dict__)
     original_insert_block_hash = BlockPool._insert_block_hash
     original_get_cached_block = BlockPool.get_cached_block
-    original_new_step_starts = KVCacheManager.new_step_starts
+    original_new_step_starts = step_owner.new_step_starts
 
     # Every path that makes a block hittable (full blocks, partial blocks,
     # re-pointed hashes) goes through here.
@@ -99,7 +123,7 @@ def install_same_step_prefix_hit_guard() -> None:
     wrappers = [_insert_block_hash, get_cached_block, new_step_starts]
     BlockPool._insert_block_hash = _insert_block_hash
     BlockPool.get_cached_block = get_cached_block
-    KVCacheManager.new_step_starts = new_step_starts
+    step_owner.new_step_starts = new_step_starts
 
     try:
         from vllm.distributed.aux_output_connector.connector import \
@@ -114,14 +138,8 @@ def install_same_step_prefix_hit_guard() -> None:
         # Otherwise their routing could be evicted while their KV stays cached.
         @functools.wraps(original_gpu_cached)
         def _gpu_cached(self, block_hash):
-            pools = list(_pools(self._manager.block_pool))
-            taken = [pool.__dict__.pop(_UNWRITTEN, None) for pool in pools]
-            try:
+            with unwritten_blocks_visible(self._manager.block_pool):
                 return original_gpu_cached(self, block_hash)
-            finally:
-                for pool, unwritten in zip(pools, taken):
-                    if unwritten is not None:
-                        pool.__dict__[_UNWRITTEN] = unwritten
 
         wrappers.append(_gpu_cached)
         AuxOutputSchedulerConnector._gpu_cached = _gpu_cached
@@ -134,7 +152,8 @@ def install_same_step_prefix_hit_guard() -> None:
 
 def maybe_install_same_step_prefix_hit_guard(vllm_config: Any) -> None:
     """Install the guard when prefix caching is on. Called where the
-    scheduler's process is known: the executors' `_init_executor` and, for
-    the uniproc executor, `update_block_size_for_backend`."""
+    scheduler's process is known: the executors' `_init_executor`, the DP
+    scheduler's rank workers and, for the uniproc executor,
+    `update_block_size_for_backend`."""
     if vllm_config.cache_config.enable_prefix_caching:
         install_same_step_prefix_hit_guard()

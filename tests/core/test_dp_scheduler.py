@@ -35,12 +35,16 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
 from tpu_inference.core.mamba_prefix_caching import set_mamba_prefix_caching
+from tpu_inference.core.same_step_prefix_hits import _UNWRITTEN
 from tpu_inference.core.sched import dp_scheduler as dp_scheduler_module
 from tpu_inference.core.sched.dp_scheduler import (
     DPScheduler, DPSchedulerOutput, SchedulerCommand, SchedulerWorkerError,
     _get_max_cache_hit_length, _resolve_start_method,
     _scheduler_worker_process, _scheduler_worker_trampoline,
     update_vllm_config_for_dp_scheduler)
+
+_GUARD_INSTALL = ("tpu_inference.core.same_step_prefix_hits."
+                  "maybe_install_same_step_prefix_hit_guard")
 
 
 @pytest.fixture(autouse=True)
@@ -748,16 +752,68 @@ class TestDPScheduler:
         ]
         output_conn = MagicMock()
 
-        with patch("atexit._clear"), patch("os._exit", side_effect=SystemExit):
+        with patch("atexit._clear"), patch("os._exit", side_effect=SystemExit), \
+                patch(_GUARD_INSTALL) as install_guard:
             with pytest.raises(SystemExit):
                 _scheduler_worker_process(0, input_conn, output_conn,
                                           vllm_config, None, None, 16, 16,
                                           None, False, False, _RankScheduler)
 
+        # A spawned worker does not inherit the engine core's patches.
+        install_guard.assert_called_once_with(vllm_config)
         assert added == ["a", "b", "c"]
         output_conn.send_bytes.assert_called_once()
         assert cloudpickle.loads(
             output_conn.send_bytes.call_args.args[0]) is None
+
+    def test_worker_probe_counts_this_steps_blocks(self):
+        """DP routing probes between steps. The probed request runs after this
+        step's blocks are written, so the probe must see them; the guard
+        must be back in place afterwards."""
+        block_pool = SimpleNamespace(**{_UNWRITTEN: {7}})
+        seen = []
+
+        def find_longest_cache_hit(block_hashes, max_cache_hit_length):
+            seen.append(block_pool.__dict__.get(_UNWRITTEN))
+            return None, 32
+
+        class _RankScheduler:
+
+            def __init__(self, **kwargs):
+                self.kv_cache_manager = SimpleNamespace(
+                    enable_caching=True,
+                    block_pool=block_pool,
+                    coordinator=SimpleNamespace(
+                        find_longest_cache_hit=find_longest_cache_hit))
+
+            def shutdown(self):
+                pass
+
+        vllm_config = MagicMock()
+        vllm_config.additional_config = {}
+        set_mamba_prefix_caching(vllm_config.cache_config, False)
+        request = SimpleNamespace(num_tokens=40,
+                                  skip_reading_prefix_cache=False,
+                                  block_hashes=["h0", "h1"])
+        input_conn = MagicMock()
+        input_conn.recv_bytes.side_effect = [
+            cloudpickle.dumps(
+                (SchedulerCommand.PROBE_COMPUTED_BLOCKS, request)),
+            KeyboardInterrupt(),  # ends the worker loop
+        ]
+        output_conn = MagicMock()
+
+        with patch("atexit._clear"), patch("os._exit", side_effect=SystemExit), \
+                patch(_GUARD_INSTALL):
+            with pytest.raises(SystemExit):
+                _scheduler_worker_process(0, input_conn, output_conn,
+                                          vllm_config, None, None, 16, 16,
+                                          None, False, False, _RankScheduler)
+
+        assert seen == [None]
+        assert block_pool.__dict__[_UNWRITTEN] == {7}
+        assert cloudpickle.loads(
+            output_conn.send_bytes.call_args.args[0]) == 32
 
     def test_schedule_sends_commands_and_combines_output(
             self, mock_vllm_config, mock_kv_cache_config,

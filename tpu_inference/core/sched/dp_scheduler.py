@@ -304,6 +304,10 @@ def _scheduler_worker_process(
         from tpu_inference.core.sched.utils import \
             patch_vllm_scheduler_for_continue_decode
         patch_vllm_scheduler_for_continue_decode()
+    # A spawned worker does not inherit the engine core's class patches.
+    from tpu_inference.core.same_step_prefix_hits import (
+        maybe_install_same_step_prefix_hit_guard, unwritten_blocks_visible)
+    maybe_install_same_step_prefix_hit_guard(vllm_config)
     scheduler = original_scheduler_cls(**scheduler_kwargs)
 
     _cached_scheduler_outputs: deque[SchedulerOutput] = deque()
@@ -442,9 +446,13 @@ def _scheduler_worker_process(
                     if max_cache_hit_length <= 0:
                         _send_result(0)
                     else:
-                        _, num_cached_tokens, *_ = (
-                            kv_cache_mgr.coordinator.find_longest_cache_hit(
-                                request.block_hashes, max_cache_hit_length))
+                        # The request is scheduled after this step's blocks
+                        # are written, so they count for routing.
+                        with unwritten_blocks_visible(kv_cache_mgr.block_pool):
+                            _, num_cached_tokens, *_ = (
+                                kv_cache_mgr.coordinator.
+                                find_longest_cache_hit(request.block_hashes,
+                                                       max_cache_hit_length))
                         _send_result(num_cached_tokens)
 
                 case SchedulerCommand.SET_PAUSE_STATE:
