@@ -584,17 +584,31 @@ class TestTPUAuxOutputWorker:
         assert worker._requests["r0"].in_decode is True
 
         # Preempted and resumed with partial prefix hit (recomputing from token 4..7):
-        # is_resumed=True resets in_decode so token_start=4 is respected.
+        # Since vllm#63373 the resumed request arrives via scheduled_new_reqs
+        # (with no resumed_req_ids on scheduled_cached_reqs). Build the entry
+        # through _routed_experts_step_entries to verify the full handoff.
         req.num_computed_tokens = 4
+        runner = SimpleNamespace(block_size=16, dp_size=1)
+        resumed_sched = SimpleNamespace(
+            scheduled_new_reqs=[_new_req_sched("r0", 4)],
+            scheduled_cached_reqs=_empty_cached(),
+            num_scheduled_tokens={"r0": 3},
+            scheduled_spec_decode_tokens={},
+        )
+        resumed_expert_indices = _rows(4, 7).transpose(1, 0, 2)
         worker.begin_step(_schedule(connector, [req], {"r0": 3}))
-        out = worker.process_step(["r0"], [
-            RoutedExpertsStepEntry(req_id="r0",
-                                   rows=_rows(4, 7),
-                                   token_start=4,
-                                   num_accepted=3,
-                                   block_ids=blocks,
-                                   is_resumed=True)
-        ])
+        entries = _routed_experts_step_entries(
+            runner=runner,
+            scheduler_output=resumed_sched,
+            expert_indices_cpu=resumed_expert_indices,
+            req_ids=["r0"],
+            sampled_token_ids=[[0]],
+            req_ids_dp={0: ["r0"]},
+            padded_num_scheduled_tokens_per_dp_rank=3,
+            block_ids_by_req={"r0": blocks},
+        )
+        assert entries[0].is_resumed is True
+        out = worker.process_step(["r0"], entries)
         req.append_token()
         np.testing.assert_array_equal(connector.take_output(req, out),
                                       _rows(6, 7))

@@ -2042,7 +2042,8 @@ class TestTPUJaxRunnerDisableMM:
 
     def test_routed_experts_step_entries_marks_resumed_reqs(self):
         """_routed_experts_step_entries sets is_resumed=True for requests in
-        scheduled_cached_reqs.resumed_req_ids."""
+        scheduled_new_reqs (how preempted requests resume since vllm#63373) as
+        well as legacy scheduled_cached_reqs.resumed_req_ids."""
         from tpu_inference.runner.tpu_runner import \
             _routed_experts_step_entries
 
@@ -2057,35 +2058,44 @@ class TestTPUJaxRunnerDisableMM:
             requests={},
         )
         scheduler_output = SimpleNamespace(
-            scheduled_new_reqs=[],
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id="req_resumed_as_new",
+                                num_computed_tokens=4),
+            ],
             scheduled_cached_reqs=SimpleNamespace(
-                req_ids=["req_resumed", "req_normal"],
+                req_ids=["req_resumed_cached", "req_normal"],
                 num_computed_tokens=[10, 20],
-                resumed_req_ids={"req_resumed"},
+                resumed_req_ids={"req_resumed_cached"},
             ),
             num_scheduled_tokens={
-                "req_resumed": 4,
-                "req_normal": 4
+                "req_resumed_as_new": 4,
+                "req_resumed_cached": 4,
+                "req_normal": 4,
             },
             scheduled_spec_decode_tokens={},
         )
-        expert_indices_cpu = np.zeros((2, 8, 3), dtype=np.int32)
+        expert_indices_cpu = np.zeros((2, 12, 3), dtype=np.int32)
         entries = _routed_experts_step_entries(
             runner=runner,
             scheduler_output=scheduler_output,
             expert_indices_cpu=expert_indices_cpu,
-            req_ids=["req_resumed", "req_normal"],
-            sampled_token_ids=[[1, 2], [3]],
-            req_ids_dp={0: ["req_resumed", "req_normal"]},
-            padded_num_scheduled_tokens_per_dp_rank=8,
+            req_ids=["req_resumed_as_new", "req_resumed_cached", "req_normal"],
+            sampled_token_ids=[[1], [1, 2], [3]],
+            req_ids_dp={
+                0: ["req_resumed_as_new", "req_resumed_cached", "req_normal"]
+            },
+            padded_num_scheduled_tokens_per_dp_rank=12,
             block_ids_by_req={
-                "req_resumed": [1],
-                "req_normal": [2]
+                "req_resumed_as_new": [0],
+                "req_resumed_cached": [1],
+                "req_normal": [2],
             },
         )
-        assert len(entries) == 2
+        assert len(entries) == 3
         by_id = {e.req_id: e for e in entries}
-        assert by_id["req_resumed"].is_resumed is True
+        assert by_id["req_resumed_as_new"].is_resumed is True
+        assert by_id["req_resumed_as_new"].token_start == 4
+        assert by_id["req_resumed_cached"].is_resumed is True
         assert by_id["req_normal"].is_resumed is False
 
     def test_refresh_state_leaves_updates_shared_drafter(self):

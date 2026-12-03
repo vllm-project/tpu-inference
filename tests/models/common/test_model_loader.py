@@ -706,7 +706,7 @@ class TestGetModel:
         """get_flax_model must specify replicated NamedSharding(mesh, PartitionSpec())
         for the 4th output (expert_indices) of run_model_impl."""
         from flax import nnx
-        from jax.sharding import PartitionSpec
+        from jax.sharding import NamedSharding, PartitionSpec
 
         class DummyMoETarget(nnx.Module):
             _self_manages_sharding = True
@@ -727,6 +727,14 @@ class TestGetModel:
         vllm_config.load_config.load_format = "dummy"
         vllm_config.model_config.runner_type = "generate"
 
+        real_jit = jax.jit
+        captured_out_shardings = []
+
+        def spy_jit(fn, *args, **kwargs):
+            if getattr(fn, "__name__", None) == "run_model_impl":
+                captured_out_shardings.append(kwargs.get("out_shardings"))
+            return real_jit(fn, *args, **kwargs)
+
         with jax.set_mesh(mesh), patch(
                 "tpu_inference.models.common.model_loader._get_model_architecture",
                 return_value=DummyMoETarget
@@ -735,7 +743,9 @@ class TestGetModel:
                 return_value=None
         ), patch(
                 "tpu_inference.models.common.model_loader.get_step_fn_compiler_options",
-                return_value={}):
+                return_value={}), patch(
+                    "tpu_inference.models.common.model_loader.jax.jit",
+                    side_effect=spy_jit):
             iface = model_loader.get_flax_model(vllm_config,
                                                 rng,
                                                 mesh,
@@ -756,5 +766,9 @@ class TestGetModel:
                 True,
             )
 
+        assert len(captured_out_shardings) == 1
+        assert captured_out_shardings[0] is not None
+        assert captured_out_shardings[0][3] == NamedSharding(
+            mesh, PartitionSpec())
         assert expert_ids is not None
         assert expert_ids.sharding.spec == PartitionSpec()
