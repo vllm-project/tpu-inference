@@ -203,6 +203,20 @@ def test_dp_sched_routing(monkeypatch: pytest.MonkeyPatch):
         _ = envs.DP_SCHED_ROUTING
 
 
+def test_distributed_sampling_vocab_major_layout(
+        monkeypatch: pytest.MonkeyPatch):
+    """On by default; 0 turns the layout constraint off."""
+    monkeypatch.delenv("DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT",
+                       raising=False)
+    assert envs.DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT is True
+
+    monkeypatch.setenv("DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT", "0")
+    assert envs.DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT is False
+
+    monkeypatch.setenv("DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT", "1")
+    assert envs.DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT is True
+
+
 def test_boolean_env_vars_string_values(monkeypatch: pytest.MonkeyPatch):
     """Test that boolean env vars accept string values like 'True' and 'False'"""
 
