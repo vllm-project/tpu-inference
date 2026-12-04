@@ -377,6 +377,54 @@ class TestMMEncoderJITManagerInit:
             for ax in (70, 140):
                 assert (b, (ax, )) in mgr.budget_templates
 
+    def test_maybe_create_disabled_warns_for_supported_model(self):
+        """cudagraph_mm_encoder off + supported model: no manager, warn."""
+        from tpu_inference.runner import mm_encoder_jit_manager as mod
+
+        vllm_config = _make_vllm_config()
+        assert not vllm_config.compilation_config.cudagraph_mm_encoder
+        with mock_patch.object(mod.logger, "warning_once") as warn:
+            mgr = mod.maybe_create_mm_encoder_jit_manager(
+                vllm_config=vllm_config,
+                vllm_model=_DummyModel(),
+                vllm_runner=MagicMock(spec=torch.nn.Module),
+                params_and_buffers={},
+            )
+        assert mgr is None
+        warn.assert_called_once()
+        assert "cudagraph_mm_encoder" in warn.call_args.args[0]
+
+    def test_maybe_create_disabled_no_warning_for_unsupported_model(self):
+        """Models without encoder budget support are not warned about."""
+        from tpu_inference.runner import mm_encoder_jit_manager as mod
+
+        with mock_patch.object(mod.logger, "warning_once") as warn:
+            mgr = mod.maybe_create_mm_encoder_jit_manager(
+                vllm_config=_make_vllm_config(),
+                vllm_model=object(),
+                vllm_runner=None,
+                params_and_buffers=None,
+            )
+        assert mgr is None
+        warn.assert_not_called()
+
+    def test_maybe_create_disabled_no_warning_language_model_only(self):
+        """No warning when the encoder never runs (language_model_only)."""
+        from tpu_inference.runner import mm_encoder_jit_manager as mod
+
+        vllm_config = MagicMock()
+        vllm_config.compilation_config.cudagraph_mm_encoder = False
+        vllm_config.model_config.multimodal_config.language_model_only = True
+        with mock_patch.object(mod.logger, "warning_once") as warn:
+            mgr = mod.maybe_create_mm_encoder_jit_manager(
+                vllm_config=vllm_config,
+                vllm_model=_DummyModel(),
+                vllm_runner=None,
+                params_and_buffers=None,
+            )
+        assert mgr is None
+        warn.assert_not_called()
+
 
 def _image_mm_kwargs(t=1, h=4, w=4):
     """Build minimal image mm_kwargs for a t×h×w grid.

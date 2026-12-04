@@ -615,15 +615,40 @@ class MMEncoderJITManager(EncoderCudaGraphManager):
             )
 
 
+def _warn_mm_encoder_jit_disabled(vllm_config: "VllmConfig",
+                                  vllm_model: Any) -> None:
+    """Warn that the multimodal encoder will compile per input layout.
+
+    Without the token-budget path, the encoder's XLA programs are keyed on
+    the exact multimodal input shapes (e.g. each ``image_grid_thw``
+    combination), so every new image size or number of items per batch
+    triggers a fresh compilation while the request is being served.
+    """
+    mm_config = getattr(vllm_config.model_config, "multimodal_config", None)
+    if mm_config is None or getattr(mm_config, "language_model_only", False):
+        # The encoder never runs, so there is nothing to compile.
+        return
+    logger.warning_once(
+        "%s supports token-budget padding for its multimodal encoder, but "
+        "compilation_config.cudagraph_mm_encoder is disabled. The encoder "
+        "will be compiled at request time for every new input layout (image "
+        "size / number of items per batch), which can stall requests for "
+        "minutes on TPU. Enable budget padding with --compilation-config "
+        "'{\"cudagraph_mm_encoder\": true}' (optionally also set "
+        "encoder_cudagraph_token_budgets).",
+        type(vllm_model).__name__)
+
+
 def maybe_create_mm_encoder_jit_manager(
     vllm_config: "VllmConfig",
     vllm_model: Any,
     vllm_runner: "torch.nn.Module | None",
     params_and_buffers: Any,
 ) -> "MMEncoderJITManager | None":
-    if not vllm_config.compilation_config.cudagraph_mm_encoder:
-        return None
     if not supports_encoder_cudagraph(vllm_model):
+        return None
+    if not vllm_config.compilation_config.cudagraph_mm_encoder:
+        _warn_mm_encoder_jit_disabled(vllm_config, vllm_model)
         return None
     return MMEncoderJITManager(
         vllm_config=vllm_config,
