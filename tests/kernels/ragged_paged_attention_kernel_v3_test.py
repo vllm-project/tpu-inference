@@ -22,7 +22,7 @@ from jax._src import dtypes
 from jax._src import test_util as jtu
 
 from tpu_inference.kernels.ragged_paged_attention.v3.kernel import (
-    ragged_paged_attention, ref_ragged_paged_attention)
+    get_kv_cache_shape, ragged_paged_attention, ref_ragged_paged_attention)
 from tpu_inference.kernels.ragged_paged_attention.v3.util import (
     align_to, cdiv, get_dtype_packing)
 
@@ -737,6 +737,71 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         mask = ~np.isnan(cache_before)
         np.testing.assert_array_equal(
             np.asarray(cache_after_1)[mask], cache_before[mask])
+
+    def test_ragged_paged_attention_fp32_softmax_row_max_no_overflow(self):
+        """Large finite fp32 logits whose bf16 cast rounds down must not overflow."""
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+        num_q_heads, num_kv_heads, head_dim = 4, 2, 128
+        page_size, num_pages, max_num_seqs = 16, 8, 8
+        q_len = kv_len = 32
+        max_num_tokens = 128
+
+        # q @ k.T yields s = 256 * 128 + 122 = 32890.0 in fp32; bf16 rounds the
+        # row max down to 32768.0, overflowing exp(32890.0 - 32768.0) to inf/NaN.
+        q = jnp.zeros((max_num_tokens, num_q_heads, head_dim),
+                      dtype=jnp.bfloat16)
+        q = q.at[:q_len, :, 0].set(256.0).at[:q_len, :, 1].set(1.0)
+        k = jnp.zeros((max_num_tokens, num_kv_heads, head_dim),
+                      dtype=jnp.bfloat16)
+        k = k.at[0, :, 0].set(128.0).at[0, :, 1].set(122.0)
+        k = k.at[16, :, 0].set(64.0)
+        rng = np.random.default_rng(7)
+        v = jnp.array(
+            rng.uniform(-1.0, 1.0, (max_num_tokens, num_kv_heads, head_dim)),
+            dtype=jnp.bfloat16,
+        )
+
+        kv_cache = jnp.zeros(
+            get_kv_cache_shape(num_pages, page_size, num_kv_heads, head_dim,
+                               jnp.bfloat16),
+            dtype=jnp.bfloat16,
+        )
+        pages_per_seq = cdiv(kv_len, page_size)
+        page_indices = jnp.zeros((max_num_seqs * pages_per_seq, ),
+                                 dtype=jnp.int32).at[:pages_per_seq].set(
+                                     jnp.arange(pages_per_seq, dtype=jnp.int32))
+        kv_lens = jnp.zeros((max_num_seqs, ), dtype=jnp.int32).at[0].set(kv_len)
+        cu_q_lens = jnp.zeros((max_num_seqs + 1, ),
+                              dtype=jnp.int32).at[1].set(q_len)
+        distribution = jnp.array([0, 0, 1], dtype=jnp.int32)
+
+        expected, _ = ref_ragged_paged_attention(
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=1.0,
+        )
+        out, _ = ragged_paged_attention(
+            q,
+            k,
+            v,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=1.0,
+            m_block_sizes=(16, 16, 16, 16),
+        )
+        out = out[:q_len]
+        self.assertTrue(np.all(np.isfinite(np.asarray(out, np.float32))))
+        self.assertAllClose(out, expected[:q_len], atol=0.2, rtol=0.2)
 
 
 class GetDefaultBlockSizesTest(parameterized.TestCase):
