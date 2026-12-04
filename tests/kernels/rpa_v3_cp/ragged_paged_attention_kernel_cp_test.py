@@ -1181,6 +1181,68 @@ class RaggedPagedAttentionPcpTest(jtu.JaxTestCase):
                                 rtol=tol,
                                 err_msg=f"seq {i}")
 
+    @parameterized.product(return_lse=[False, True])
+    def test_pcp_fp32_softmax_row_max_no_overflow(self, return_lse):
+        """Large finite fp32 logits whose bf16 cast rounds down must not overflow."""
+        self.PAGE = 16
+        nq, nkv, hd = 4, 2, 128
+        q_len = kv_len = 32
+        max_num_tokens = 128
+        pps = cdiv(kv_len, self.PAGE)
+
+        # q @ k.T yields s = 256 * 128 + 122 = 32890.0 in fp32; bf16 rounds the
+        # row max down to 32768.0, overflowing exp(32890.0 - 32768.0) to inf/NaN.
+        q = jnp.zeros((max_num_tokens, nq, hd), dtype=jnp.bfloat16)
+        q = q.at[:q_len, :, 0].set(256.0).at[:q_len, :, 1].set(1.0)
+        k = jnp.zeros((max_num_tokens, nkv, hd), dtype=jnp.bfloat16)
+        k = k.at[0, :, 0].set(128.0).at[0, :, 1].set(122.0)
+        k = k.at[16, :, 0].set(64.0)
+        rng = np.random.default_rng(7)
+        v = jnp.array(
+            rng.uniform(-1.0, 1.0, (max_num_tokens, nkv, hd)),
+            dtype=jnp.bfloat16,
+        )
+
+        kv_lens = self._pad1([kv_len])
+        pi = self._pi(pps)
+        cu = self._padcu([0, q_len])
+        dist = jnp.array([0, 0, 1], jnp.int32)
+
+        expected, _ = ref_ragged_paged_attention(
+            q,
+            k,
+            v,
+            self._empty_cache(jnp.bfloat16),
+            kv_lens,
+            pi,
+            cu,
+            dist,
+            sm_scale=1.0,
+        )
+        result = ragged_paged_attention(
+            q,
+            k,
+            v,
+            self._empty_cache(jnp.bfloat16),
+            kv_lens,
+            pi,
+            cu,
+            dist,
+            sm_scale=1.0,
+            return_lse=return_lse,
+            m_block_sizes=(16, 16, 16, 16),
+        )
+        out = result[0][:q_len]
+        self.assertTrue(np.all(np.isfinite(np.asarray(out, np.float32))))
+        self.assertAllClose(out,
+                            expected[:q_len],
+                            atol=self._tol(jnp.bfloat16),
+                            rtol=self._tol(jnp.bfloat16))
+        if return_lse:
+            lse = np.asarray(result[2][:q_len], np.float32)
+            self.assertTrue(np.all(np.isfinite(lse)))
+            self.assertAllClose(lse, np.full_like(lse, 32890.0), atol=1.0)
+
 
 if __name__ == "__main__":
     absltest.main(testLoader=jtu.JaxTestLoader())
