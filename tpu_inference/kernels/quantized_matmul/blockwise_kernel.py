@@ -72,8 +72,26 @@ def quantized_matmul_kernel(
     out_block_size = tuned_value.out_block_size
     in_block_size = tuned_value.in_block_size
     n_lane_multiplier = tuned_value.n_lane_multiplier
-    # The num_blocks should become 1 in case of channelwise.
-    block_size = tuned_value.in_block_size if block_size == orig_n_in else block_size
+    if block_size <= 0 or in_block_size <= 0:
+        raise ValueError(
+            f"{block_size=} and {in_block_size=} must be positive."
+        )
+    # Channelwise quantization fits in a single scale block when
+    # orig_n_in <= in_block_size.
+    if block_size == orig_n_in and orig_n_in <= in_block_size:
+        block_size = in_block_size
+    if in_block_size % block_size != 0:
+        raise ValueError(
+            f"{in_block_size=} must be a positive multiple of {block_size=}."
+        )
+    expected_w_scale_blocks = next_multiple(orig_n_in, block_size) // block_size
+    expected_w_scale_shape = (expected_w_scale_blocks, 1, orig_n_out)
+    if w_scale.shape != expected_w_scale_shape:
+        raise ValueError(
+            f"Expected w_scale.shape == {expected_w_scale_shape} "
+            f"for {orig_n_in=}, {orig_n_out=}, and {block_size=}, "
+            f"got {w_scale.shape=}."
+        )
 
     # Pad the inputs to be multiple of block size.
     padded_n_batch = next_multiple(orig_n_batch, batch_block_size)
