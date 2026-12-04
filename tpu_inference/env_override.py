@@ -15,7 +15,23 @@ os.environ["VLLM_USE_AOT_COMPILE"] = "0"
 os.environ["XLA_FLAGS"] = "--xla_cpu_max_isa=AVX2 " + os.environ.get(
     "XLA_FLAGS", "")
 
-# TODO: Remove this when SMEM capacity optimization for batched rpa lands.
-os.environ[
-    "LIBTPU_INIT_ARGS"] = "--xla_tpu_use_dynamic_smem_negotiation=true " + os.environ.get(
-        "LIBTPU_INIT_ARGS", "")
+
+def apply_libtpu_env_overrides() -> None:
+    """Apply LIBTPU_INIT_ARGS defaults idempotently before libtpu loads.
+
+    Called at import time and again in `TPUWorker.init_device` so remote Ray
+    workers pick up env-gated flags after driver env vars are propagated.
+    """
+    args = os.environ.get("LIBTPU_INIT_ARGS", "")
+    # TODO: Remove this when SMEM capacity optimization for batched rpa lands.
+    if "--xla_tpu_use_dynamic_smem_negotiation" not in args:
+        args = "--xla_tpu_use_dynamic_smem_negotiation=true " + args
+    # Disable 8 KiB RDMA packetization in ragged_all_to_all when MOE_RAGGED_A2A
+    # is active; per-expert sub-slices otherwise spin in small-packet loops.
+    if (os.getenv("MOE_RAGGED_A2A", "").lower() in ("1", "true")
+            and "--xla_tpu_ragged_all_to_all_max_rdma_size_kib" not in args):
+        args = "--xla_tpu_ragged_all_to_all_max_rdma_size_kib=-1 " + args
+    os.environ["LIBTPU_INIT_ARGS"] = args
+
+
+apply_libtpu_env_overrides()
