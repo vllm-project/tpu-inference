@@ -128,6 +128,9 @@ def quantized_matmul_kernel(
     )
 
     steps_k = in_block_size // block_size
+    if w_scale.shape[0] < n_in * steps_k:
+        w_scale = jnp.pad(
+            w_scale, ((0, n_in * steps_k - w_scale.shape[0]), (0, 0), (0, 0)))
     # n_lane_multiplier > 1 could improve perf by reducing loop overhead and increasing instruction-level parallelism,
     # allowing the compiler to overlap output fusion and packing overhead with MXU computation
     # TODO(amandaliang): use pltpu.get_tpu_info().mxu_column_size when JAX version is newer
@@ -137,7 +140,7 @@ def quantized_matmul_kernel(
     def kernel(lhs_ref, rhs_ref, w_scales_ref, out_ref, acc_scratch):
         pid_k = pl.program_id(2)
         is_first_step = pid_k == 0
-        is_last_step = pid_k == (orig_n_in // in_block_size - 1)
+        is_last_step = pid_k == (n_in - 1)
 
         def accum(is_first_step, is_last_step):
             accumulators = [None] * steps_n

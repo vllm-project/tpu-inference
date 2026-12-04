@@ -245,6 +245,33 @@ class QuantizedMatmulKernelTest(jtu.JaxTestCase):
         )
 
     @parameterized.parameters(
+        (jnp.bfloat16, 128, 384, 512, 128, 256),
+        (jnp.float32, 128, 768, 512, 256, 512),
+        (jnp.bfloat16, 128, 256, 512, 128, 512),
+        (jnp.float32, 128, 128, 512, 64, 512),
+    )
+    def test_quantized_matmul_blockwise_unaligned_in_features(
+        self,
+        dtype: jnp.dtype,
+        bs: int,
+        n_input_features: int,
+        n_output_features: int,
+        block_size: int,
+        in_block_size: int,
+    ):
+        self._test_quantized_matmul(
+            dtype,
+            jnp.float8_e4m3fn,
+            bs,
+            n_input_features,
+            n_output_features,
+            quantize_activation=True,
+            tuned_value=TunedValue(128, 512, in_block_size, 2),
+            block_size=block_size,
+            x_q_dtype=jnp.float8_e4m3fn,
+        )
+
+    @parameterized.parameters(
         (jnp.bfloat16, 512, 512, 1024),
         (jnp.bfloat16, 512, 512, 512),
         (jnp.bfloat16, 512, 1024, 512),
