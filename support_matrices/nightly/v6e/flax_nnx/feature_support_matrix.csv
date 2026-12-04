@@ -1,19 +1,19 @@
 Feature,CorrectnessTest,PerformanceTest
 "Chunked Prefill",✅ Passing,✅ Passing
-"DCN-based P/D disaggregation",✅ Passing,✅ Passing
-"KV Cache Offload",✅ Passing,✅ Passing
-"LoRA_Torch",✅ Passing,✅ Passing
-"Multimodal Inputs",✅ Passing,✅ Passing
-"Out-of-tree model support",✅ Passing,✅ Passing
+"DCN-based P/D disaggregation",✅ Passing,❓ Untested
+"KV Cache Offload",✅ Passing,❓ Untested
+"LoRA_Torch",✅ Passing,❓ Untested
+"Multimodal Inputs",✅ Passing,❓ Untested
+"Out-of-tree model support",✅ Passing,❓ Untested
 "Prefix Caching",✅ Passing,✅ Passing
 "Single Program Multi Data",✅ Passing,✅ Passing
-"Speculative Decoding: DFlash",✅ Passing,✅ Passing
-"Speculative Decoding: Eagle3",✅ Passing,✅ Passing
-"Speculative Decoding: Ngram",✅ Passing,✅ Passing
+"Speculative Decoding: DFlash",✅ Passing,❓ Untested
+"Speculative Decoding: Eagle3",✅ Passing,❓ Untested
+"Speculative Decoding: Ngram",✅ Passing,❓ Untested
 "Step Pooling (Embedding)",✅ Passing,❓ Untested
-"async scheduler",✅ Passing,✅ Passing
-"hybrid kv cache",✅ Passing,❓ Untested
+"async scheduler",❓ Untested,❓ Untested
+"hybrid kv cache",❓ Untested,❓ Untested
 "multi-host",❓ Untested,❓ Untested
 "runai_model_streamer_loader",✅ Passing,❓ Untested
-"sampling_params",✅ Passing,❓ Untested
-"structured_decoding",✅ Passing,❓ Untested
+"sampling_params",❓ Untested,❓ Untested
+"structured_decoding",❓ Untested,❓ Untested
