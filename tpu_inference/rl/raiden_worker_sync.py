@@ -14,10 +14,12 @@ tunix's `weight_sync.dict_to_metadata` defines the metadata shape.
 
 from __future__ import annotations
 
+import collections.abc
+import functools
 import os
 import socket
 import time
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -137,6 +139,117 @@ def flatten_weights(state: Any) -> Tuple[List[str], List[Any]]:
             names.append(jax.tree_util.keystr(path))
             arrays.append(arr)
     return names, arrays
+
+
+# 4-bit leaves (e.g. FP4 MoE expert weights) are packed two per byte on TPU,
+# but `dtype.itemsize` reports one byte per element, so the native layer would
+# size their transfer buffers wrong. They are bound as float8 views with half the
+# last dimension (same bytes) and bitcast back into the model after each h2d.
+_FOUR_BIT_DTYPES = (jnp.dtype(jnp.float4_e2m1fn), jnp.dtype(jnp.int4),
+                    jnp.dtype(jnp.uint4))
+_FOUR_BIT_CARRIER_DTYPE = jnp.float8_e4m3fn
+
+
+def _is_4bit(arr: Any) -> bool:
+    try:
+        return jnp.dtype(arr.dtype) in _FOUR_BIT_DTYPES
+    except Exception:  # no or unknown dtype
+        return False
+
+
+def _is_packable_4bit(arr: Any) -> bool:
+    """True for a 4-bit array whose shards can be split into byte pairs.
+
+    The check is on each shard's last dimension, not the global one: a pair
+    must not straddle two devices, or a shard's bytes would not cover whole
+    values. Arrays without a sharding (one shard) use the global width.
+    """
+    if not _is_4bit(arr) or len(getattr(arr, "shape", ())) < 1:
+        return False
+    sharding = getattr(arr, "sharding", None)
+    try:
+        shape = (sharding.shard_shape(tuple(arr.shape))
+                 if sharding is not None else tuple(arr.shape))
+    except Exception:  # e.g. uneven sharding
+        return False
+    return shape[-1] % 2 == 0
+
+
+def _pack_4bit_impl(arr: Any) -> Any:
+    pairs = arr.reshape(*arr.shape[:-1], arr.shape[-1] // 2, 2)
+    return jax.lax.bitcast_convert_type(pairs, _FOUR_BIT_CARRIER_DTYPE)
+
+
+@functools.lru_cache(maxsize=None)
+def _pack_4bit_fn(sharding: Any) -> Callable[[Any], Any]:
+    # One executable per output sharding; jit caches the shapes. Keeping the
+    # input sharding keeps every shard's bytes on the device that owned them.
+    return jax.jit(_pack_4bit_impl, out_shardings=sharding)
+
+
+def _pack_4bit(arr: Any) -> Any:
+    """Reinterprets a 4-bit array as float8 bytes, halving its last dimension."""
+    sharding = getattr(arr, "sharding", None)
+    if isinstance(sharding, jax.sharding.NamedSharding):
+        return _pack_4bit_fn(sharding)(arr)
+    return _pack_4bit_impl(arr)
+
+
+def _unpack_4bit(packed: Any, dtype: Any, shape: Tuple[int, ...]) -> Any:
+    """Inverse of `_pack_4bit`."""
+    return jax.lax.bitcast_convert_type(packed, dtype).reshape(shape)
+
+
+def _weight_writers_by_name(state: Any) -> Dict[str, Callable[[Any], None]]:
+    """Maps each leaf name `flatten_weights` can produce to a write-back fn.
+
+    A variable leaf (`nnx.Param` and friends) is written through `.value`.
+    `flatten_weights` names it either by its own path or by `<path>.value`,
+    depending on how the tree flattens it; both are mapped. A bare array leaf,
+    as in the `MODEL_IMPL_TYPE=vllm` params dict (FP4 MoE weights are stored
+    there as plain `float4_e2m1fn` arrays), is written into its parent
+    container. Leaves under an immutable container get no writer.
+    """
+    writers: Dict[str, Callable[[Any], None]] = {}
+    for path, leaf in jax.tree_util.tree_leaves_with_path(
+            state, is_leaf=lambda x: hasattr(x, "value")):
+        name = jax.tree_util.keystr(path)
+        if hasattr(leaf, "value"):
+            writers[name] = writers[name + ".value"] = functools.partial(
+                setattr, leaf, "value")
+        else:
+            writer = _container_writer(state, path)
+            if writer is not None:
+                writers[name] = writer
+    return writers
+
+
+def _container_writer(
+        root: Any, path: Tuple[Any, ...]) -> Optional[Callable[[Any], None]]:
+    """Returns a fn that replaces the leaf at `path` in its parent, if mutable."""
+    if not path:
+        return None
+    parent = root
+    try:
+        for key in path[:-1]:
+            if isinstance(key, jax.tree_util.DictKey):
+                parent = parent[key.key]
+            elif isinstance(key, jax.tree_util.SequenceKey):
+                parent = parent[key.idx]
+            elif isinstance(key, jax.tree_util.GetAttrKey):
+                parent = getattr(parent, key.name)
+            else:
+                return None
+    except (KeyError, IndexError, AttributeError, TypeError):
+        return None
+    key = path[-1]
+    if (isinstance(key, jax.tree_util.DictKey)
+            and isinstance(parent, collections.abc.MutableMapping)):
+        return functools.partial(parent.__setitem__, key.key)
+    if (isinstance(key, jax.tree_util.SequenceKey)
+            and isinstance(parent, collections.abc.MutableSequence)):
+        return functools.partial(parent.__setitem__, key.idx)
+    return None
 
 
 def _bindable(arr: Any) -> bool:
@@ -294,18 +407,46 @@ def _tensor_metadata_dict(name: str, arr: Any, layer_idx: int,
 
 
 def _l1_norm(arrays: List[Any]) -> float:
-    """L1 norm over every array, as one stacked device sync.
+    """L1 norm over every array, as one stacked device sync."""
+    return _host_total([_abs_sum(a) for a in arrays])
+
+
+def _host_total(per_tensor: List[Any]) -> float:
+    """Sums per-tensor float32 abs-sums with one stacked device sync.
 
     Accumulated in float64 on the host: float32 loses the low digits at 35b
     scale, which blinds _wait_until_settled to a small tensor still landing.
     Not bit-comparable against tunix's source-side total, which sums
     sequentially in Python -- compare with a tolerance.
     """
-    if not arrays:
+    if not per_tensor:
         return 0.0
-    per_tensor = jnp.stack(
-        [jnp.sum(jnp.abs(a), dtype=jnp.float32) for a in arrays])
-    return float(np.asarray(per_tensor, dtype=np.float64).sum())
+    return float(np.asarray(jnp.stack(per_tensor), dtype=np.float64).sum())
+
+
+def _abs_sum_impl(a: Any) -> Any:
+    return jnp.sum(jnp.abs(a.astype(jnp.float32)))
+
+
+@jax.jit
+def _abs_sum(a: Any) -> Any:
+    """float32 sum of |a|, widened before abs().
+
+    abs() in a narrow signed integer type wraps at its minimum (int4 -8 stays
+    -8), so cast first. Jitted so the float32 copy fuses into the reduction
+    instead of materializing a full-size temporary next to the weights.
+    """
+    return _abs_sum_impl(a)
+
+
+@functools.partial(jax.jit, static_argnums=(1, 2))
+def _unpacked_abs_sum(packed: Any, dtype: Any, shape: Tuple[int, ...]) -> Any:
+    """`_abs_sum` of `_unpack_4bit(packed, dtype, shape)`, in one kernel.
+
+    Unpacking inside the jitted reduction keeps the 4-bit copy transient, so
+    checksumming many packed leaves never holds their unpacked forms at once.
+    """
+    return _abs_sum_impl(_unpack_4bit(packed, dtype, shape))
 
 
 class RaidenWorkerSync:
@@ -328,6 +469,10 @@ class RaidenWorkerSync:
         self.worker_index = worker_index
         self.names: List[str] = []
         self.arrays: List[Any] = []
+        # (index into self.arrays, write-back fn, dtype, shape) for each 4-bit
+        # leaf bound as a float8 view.
+        self._packed_4bit: List[Tuple[int, Callable[[Any], None], Any,
+                                      Tuple[int, ...]]] = []
         self.ip = bind_ip or local_ip()
         self._parallelism = int(
             os.getenv("RAIDEN_PARALLELISM", str(parallelism)))
@@ -354,7 +499,39 @@ class RaidenWorkerSync:
                 )
             else:
                 self._auto_h2d = requested_auto_h2d
-        self.names, self.arrays = _filter_bindable(*flatten_weights(state))
+        names, arrays = flatten_weights(state)
+        four_bit = {}
+        for name, arr in zip(names, arrays):
+            if _is_packable_4bit(arr):
+                four_bit[name] = (arr.dtype, tuple(arr.shape))
+            elif _is_4bit(arr):
+                logger.warning(
+                    "%s: cannot bind 4-bit leaf %s (shape %s, sharding %s) as"
+                    " a float8 view: a shard's last dimension is odd",
+                    self.job_name, name, getattr(arr, "shape", None),
+                    getattr(arr, "sharding", None))
+        if four_bit:
+            arrays = [
+                _pack_4bit(arr) if name in four_bit else arr
+                for name, arr in zip(names, arrays)
+            ]
+        self.names, self.arrays = _filter_bindable(names, arrays)
+        self._packed_4bit = []
+        if four_bit:
+            writers = _weight_writers_by_name(state)
+            for idx, name in enumerate(self.names):
+                if name not in four_bit:
+                    continue
+                if name not in writers:
+                    raise RuntimeError(
+                        f"{self.job_name}: 4-bit leaf {name!r} sits in an"
+                        " immutable container, so the transferred weights"
+                        " cannot be written back into the model.")
+                dtype, shape = four_bit[name]
+                self._packed_4bit.append((idx, writers[name], dtype, shape))
+            logger.info("binding %d 4-bit weight arrays as %s byte views",
+                        len(self._packed_4bit),
+                        jnp.dtype(_FOUR_BIT_CARRIER_DTYPE).name)
         # The synchronizer's host-side allocation is the usual suspect when bind
         # fails with a bare `MemoryError: std::bad_alloc`, and the message says
         # nothing about size. Log both footprints: `global` is every shard of
@@ -406,6 +583,42 @@ class RaidenWorkerSync:
         return self._sync
 
     def h2d(self, uuid: Optional[int] = None) -> None:
+        """Waits for the transfer to land, then exposes it to the model."""
+        self._h2d_transfer(uuid)
+        self._unpack_4bit_into_state()
+
+    def _unpack_4bit_into_state(self) -> None:
+        """Bitcasts each 4-bit leaf's float8 view back into the model."""
+        if not self._packed_4bit:
+            return
+        unpacked = []
+        for idx, write_back, dtype, shape in self._packed_4bit:
+            arr = _unpack_4bit(self.arrays[idx], dtype, shape)
+            write_back(arr)
+            unpacked.append(arr)
+        jax.block_until_ready(unpacked)
+
+    def _abs_sums(self) -> List[Any]:
+        """Per bound tensor float32 abs-sum of its logical (model) values.
+
+        A 4-bit leaf is unpacked inside its own jitted reduction, so only
+        scalars outlive each call and peak HBM stays flat.
+        """
+        packed = {
+            idx: (dtype, shape)
+            for idx, _, dtype, shape in self._packed_4bit
+        }
+        return [
+            _unpacked_abs_sum(arr, *packed[idx])
+            if idx in packed else _abs_sum(arr)
+            for idx, arr in enumerate(self.arrays)
+        ]
+
+    def _digest(self) -> float:
+        """L1 norm over every bound tensor's logical values."""
+        return _host_total(self._abs_sums())
+
+    def _h2d_transfer(self, uuid: Optional[int] = None) -> None:
         # h2d() is async; block so a checksum/read right after sees the
         # transferred data.
         sync = self._require_sync("h2d()")
@@ -451,7 +664,9 @@ class RaidenWorkerSync:
         stable = 0
         t0 = time.time()
         while time.time() - t0 < timeout_s:
-            cur = _l1_norm(self.arrays)
+            # Logical values: a float8 view of 4-bit bytes can hold NaN bit
+            # patterns, and NaN never compares equal to itself.
+            cur = self._digest()
             if prev is not None and cur == prev:
                 stable += 1
                 if stable >= stable_reads:
@@ -476,14 +691,23 @@ class RaidenWorkerSync:
         says nothing about how much of the model actually arrived.
         """
 
+        # Logical (unpacked) values, so 4-bit leaves compare with the trainer.
+        sums = self._abs_sums()
         out = {
-            name: _l1_norm([arr])
-            for name, arr in list(zip(self.names, self.arrays))[:sample]
+            name: _host_total([s])
+            for name, s in list(zip(self.names, sums))[:sample]
         }
-        out["__grand_total__"] = _l1_norm(self.arrays)
+        out["__grand_total__"] = _host_total(sums)
         # Totals only compare if both sides bound the same tensors.
-        out["__tensor_count__"] = len(self.arrays)
-        out["__element_count__"] = int(sum(a.size for a in self.arrays))
+        out["__tensor_count__"] = len(sums)
+        packed_sizes = {
+            idx: int(np.prod(shape))
+            for idx, _, _, shape in self._packed_4bit
+        }
+        out["__element_count__"] = int(
+            sum(
+                packed_sizes.get(idx, a.size)
+                for idx, a in enumerate(self.arrays)))
         return out
 
     def _shard_devices(self) -> List[Any]:

@@ -2,9 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the tpu-inference project
 """Unit tests for tpu_inference.rl.raiden_worker_sync."""
 
+import itertools
 import unittest
 import unittest.mock
 from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from flax import nnx
 
 from tpu_inference.rl import raiden_worker_sync as rws
 
@@ -108,18 +114,18 @@ class TestWaitUntilSettled(unittest.TestCase):
         seq = iter(digests)
         last = [digests[-1]]
 
-        def fake_l1_norm(_arrays):
+        def fake_digest():
             try:
                 last[0] = next(seq)
             except StopIteration:
                 pass
             return last[0]
 
-        return sync, fake_l1_norm
+        return sync, fake_digest
 
     def test_returns_once_the_digest_stops_changing(self):
         sync, fake = self._sync_with_digests([1.0, 2.0, 3.0, 3.0, 3.0, 3.0])
-        with unittest.mock.patch.object(rws, "_l1_norm", fake), \
+        with unittest.mock.patch.object(sync, "_digest", fake), \
              unittest.mock.patch.object(rws.time, "sleep", lambda _s: None):
             sync._wait_until_settled(timeout_s=5.0, interval_s=0.0)
 
@@ -131,7 +137,7 @@ class TestWaitUntilSettled(unittest.TestCase):
         any bytes this declares success on the pre-sync weights.
         """
         sync, fake = self._sync_with_digests([7.0] * 6)
-        with unittest.mock.patch.object(rws, "_l1_norm", fake), \
+        with unittest.mock.patch.object(sync, "_digest", fake), \
              unittest.mock.patch.object(rws.time, "sleep", lambda _s: None):
             sync._wait_until_settled(timeout_s=5.0, interval_s=0.0)
 
@@ -734,6 +740,313 @@ class TestRaidenWorkerSyncMultihostParallel(unittest.TestCase):
             mock_info.assert_called_once()
             log_msg = mock_info.call_args[0][0]
             self.assertIn("binding %d weight arrays", log_msg)
+
+
+class _FourBitModel(nnx.Module):
+    """Stand-in for a flax_nnx model with FP4 expert weights."""
+
+    def __init__(self, experts, dense):
+        self.experts = nnx.Param(experts)
+        self.dense = nnx.Param(dense)
+
+
+class TestFourBitWeights(unittest.TestCase):
+    """4-bit leaves are bound as float8 byte views and written back after h2d."""
+
+    def _fp4(self, seed: int, shape=(2, 4, 8)):
+        values = jax.random.uniform(jax.random.key(seed),
+                                    shape,
+                                    minval=-6,
+                                    maxval=6)
+        return values.astype(jnp.float4_e2m1fn)
+
+    def test_pack_unpack_round_trip(self):
+        for arr in (self._fp4(0), jnp.arange(-8, 8,
+                                             dtype=jnp.int4).reshape(2, 8)):
+            packed = rws._pack_4bit(arr)
+            self.assertEqual(packed.dtype, jnp.float8_e4m3fn)
+            self.assertEqual(packed.shape,
+                             (*arr.shape[:-1], arr.shape[-1] // 2))
+            restored = rws._unpack_4bit(packed, arr.dtype, arr.shape)
+            self.assertEqual(restored.dtype, arr.dtype)
+            np.testing.assert_array_equal(np.asarray(restored, np.float32),
+                                          np.asarray(arr, np.float32))
+
+    def test_only_even_width_4bit_leaves_are_packable(self):
+        self.assertTrue(rws._is_packable_4bit(self._fp4(0)))
+        self.assertFalse(rws._is_packable_4bit(self._fp4(0, shape=(2, 3))))
+        self.assertFalse(rws._is_packable_4bit(jnp.zeros((2, 4),
+                                                         jnp.bfloat16)))
+        self.assertFalse(
+            rws._is_packable_4bit(jnp.zeros((2, 4), jnp.float8_e4m3fn)))
+
+    def test_l1_norm_does_not_wrap_on_int4_minimum(self):
+        # abs() in int4 maps -8 to -8; the digest must widen first.
+        self.assertEqual(rws._l1_norm([jnp.full((4, ), -8, jnp.int4)]), 32.0)
+        self.assertEqual(rws._l1_norm([jnp.arange(-8, 8, dtype=jnp.int4)]),
+                         float(np.abs(np.arange(-8, 8)).sum()))
+
+    def _bind(self, state, **kwargs):
+        mock_ws_cls = unittest.mock.MagicMock()
+        with unittest.mock.patch.object(rws, "_ws_lib",
+                                        SimpleNamespace(WeightSynchronizer=mock_ws_cls)), \
+             unittest.mock.patch.object(rws, "_resolve_data_nic_ips",
+                                        return_value=["10.0.0.1"]), \
+             unittest.mock.patch.object(rws, "_filter_bindable",
+                                        side_effect=lambda n, a: (n, a)):
+            sync = rws.RaidenWorkerSync("rollout",
+                                        bind_ip="10.0.0.1",
+                                        **kwargs)
+            sync.bind(state)
+        return sync, mock_ws_cls
+
+    @staticmethod
+    def _nnx_state(experts, dense):
+        """The Param state a flax_nnx model hands to bind(), as in production."""
+        return rws.extract_weight_state(None, _FourBitModel(experts, dense))
+
+    @staticmethod
+    def _name(sync, key):
+        """The bound name of `key`, as `flatten_weights` spells it."""
+        (name, ) = [n for n in sync.names if f"['{key}']" in n]
+        return name
+
+    def test_bind_packs_nnx_4bit_leaves_and_h2d_writes_them_back(self):
+        old_fp4 = self._fp4(0)
+        bf16 = jnp.ones((2, 4), jnp.bfloat16)
+        state = self._nnx_state(old_fp4, bf16)
+        self.assertIsInstance(state, nnx.State)
+        sync, mock_ws_cls = self._bind(state)
+
+        bound = mock_ws_cls.call_args.args[0]
+        by_name = dict(zip(sync.names, bound))
+        experts, dense = self._name(sync, "experts"), self._name(sync, "dense")
+        self.assertEqual(by_name[experts].dtype, jnp.float8_e4m3fn)
+        self.assertEqual(by_name[experts].shape, (2, 4, 4))
+        self.assertIs(by_name[dense], bf16)
+
+        # Simulate the transfer landing new trainer weights in the byte view.
+        new_fp4 = self._fp4(1)
+        sync.arrays[sync.names.index(experts)] = rws._pack_4bit(new_fp4)
+        sync.h2d(uuid=1)
+
+        restored = state["experts"].value
+        self.assertEqual(restored.dtype, jnp.float4_e2m1fn)
+        self.assertEqual(restored.shape, new_fp4.shape)
+        np.testing.assert_array_equal(np.asarray(restored, np.float32),
+                                      np.asarray(new_fp4, np.float32))
+        self.assertIs(state["dense"].value, bf16)
+        # What the runner's refresh_state_leaves() hands to model_fn.
+        leaves = [
+            getattr(leaf, "value", leaf)
+            for leaf in jax.tree_util.tree_leaves(state)
+        ]
+        self.assertTrue(any(leaf is restored for leaf in leaves))
+
+    def test_bind_writes_back_through_maxtext_base_wrapper(self):
+        inner = self._nnx_state(self._fp4(0), jnp.ones((2, 4), jnp.bfloat16))
+        state = rws.extract_weight_state({"model": inner},
+                                         MaxTextForCausalLM())
+        self.assertIs(state["base"], inner)
+        sync, _ = self._bind(state)
+        experts = self._name(sync, "experts")
+        self.assertTrue(experts.startswith("['base']"))
+
+        new_fp4 = self._fp4(1)
+        sync.arrays[sync.names.index(experts)] = rws._pack_4bit(new_fp4)
+        sync.h2d(uuid=1)
+
+        np.testing.assert_array_equal(
+            np.asarray(inner["experts"].value, np.float32),
+            np.asarray(new_fp4, np.float32))
+
+    def test_bind_writes_back_into_vllm_impl_params_dict(self):
+        # MODEL_IMPL_TYPE=vllm: state is a flat {name: jax.Array} dict, and the
+        # runner's state_leaves aliases the same dict.
+        key = "model.layers.0.mlp.experts.w13_weight"
+        bf16 = jnp.ones((2, 4), jnp.bfloat16)
+        state = {key: self._fp4(0), "model.embed_tokens.weight": bf16}
+        sync, mock_ws_cls = self._bind(state)
+        bound = dict(zip(sync.names, mock_ws_cls.call_args.args[0]))
+        self.assertEqual(bound[f"['{key}']"].dtype, jnp.float8_e4m3fn)
+
+        new_fp4 = self._fp4(1)
+        sync.arrays[sync.names.index(f"['{key}']")] = rws._pack_4bit(new_fp4)
+        sync.h2d(uuid=1)
+
+        self.assertEqual(state[key].dtype, jnp.float4_e2m1fn)
+        np.testing.assert_array_equal(np.asarray(state[key], np.float32),
+                                      np.asarray(new_fp4, np.float32))
+        self.assertIs(state["model.embed_tokens.weight"], bf16)
+
+    def test_bind_rejects_4bit_leaf_in_immutable_container(self):
+        with self.assertRaisesRegex(RuntimeError, "immutable container"):
+            self._bind({"experts": (self._fp4(0), )})
+
+    def test_checksums_report_logical_4bit_values(self):
+        fp4 = self._fp4(2)
+        int4 = jnp.full((2, 4), -8, jnp.int4)
+        sync, _ = self._bind({"experts": fp4, "int4": int4})
+        sums = sync.checksums()
+        self.assertEqual(sums["__element_count__"], fp4.size + int4.size)
+        self.assertAlmostEqual(
+            sums["__grand_total__"],
+            float(np.abs(np.asarray(fp4, np.float32)).sum()) + 8.0 * int4.size,
+            places=3)
+
+    def test_settle_digest_converges_on_4bit_nan_bytes(self):
+        """Runs the real h2d settle loop over a packed 4-bit leaf.
+
+        Two FP4 -6.0 values pack into byte 0xFF, a NaN in float8_e4m3fn, so a
+        digest over the raw byte views would never compare equal to itself.
+        """
+        neg6 = jnp.full((2, 4, 8), -6.0, jnp.float4_e2m1fn)
+        state = self._nnx_state(neg6, jnp.ones((2, 4), jnp.bfloat16))
+        sync, _ = self._bind(state, auto_h2d=True)
+        idx = sync.names.index(self._name(sync, "experts"))
+        self.assertTrue(np.isnan(rws._l1_norm([sync.arrays[idx]])))
+
+        def land():
+            sync.arrays[idx] = rws._pack_4bit(
+                jnp.full((2, 4, 8), -6.0, jnp.float4_e2m1fn))
+
+        # No wait_for_transfer_completion: the fallback path that settles.
+        sync._sync = unittest.mock.MagicMock(spec=["h2d"])
+        sync._sync.h2d.side_effect = land
+        clock = itertools.count(0.0, 1.0)
+        fake_time = SimpleNamespace(time=lambda: next(clock),
+                                    sleep=lambda _s: None)
+        with unittest.mock.patch.object(rws.envs, "RAIDEN_H2D_SETTLE", True), \
+             unittest.mock.patch.object(rws, "time", fake_time), \
+             unittest.mock.patch.object(sync, "_digest",
+                                        wraps=sync._digest) as digest, \
+             unittest.mock.patch.object(rws, "_unpacked_abs_sum",
+                                        wraps=rws._unpacked_abs_sum) as fused, \
+             unittest.mock.patch.object(rws.logger, "warning") as warn:
+            sync.h2d()
+
+        sync._sync.h2d.assert_called_once()
+        warn.assert_not_called()
+        # One baseline read plus `stable_reads` unchanged reads.
+        self.assertEqual(digest.call_count, 4)
+        # Each read sums the 4-bit leaf in its logical dtype.
+        self.assertEqual(fused.call_count, 4)
+        self.assertEqual(fused.call_args.args[1:],
+                         (jnp.dtype(jnp.float4_e2m1fn), (2, 4, 8)))
+        np.testing.assert_array_equal(
+            np.asarray(state["experts"].value, np.float32),
+            np.full((2, 4, 8), -6.0, np.float32))
+
+    def test_bind_without_4bit_leaves_is_unchanged(self):
+        bf16 = jnp.ones((2, 4), jnp.bfloat16)
+        state = rws.extract_weight_state(
+            None, _FourBitModel(jnp.zeros((2, 4), jnp.bfloat16), bf16))
+        sync, mock_ws_cls = self._bind(state)
+        self.assertEqual(sync._packed_4bit, [])
+        bound = dict(zip(sync.names, mock_ws_cls.call_args.args[0]))
+        self.assertIs(bound[self._name(sync, "dense")], bf16)
+
+    def _nan_byte_fp4(self):
+        # Each row repeats one value pair. With the first element in the low
+        # nibble (CPU), (-6,+6) packs to 0x7F and (-6,-6) to 0xFF, both NaN
+        # in float8_e4m3fn; (+6,-6) packs to 0xF7 = -448.
+        pairs = [(6.0, -6.0), (-6.0, 6.0), (-6.0, -6.0), (0.5, -1.5)]
+        return jnp.asarray([list(p) * 4 for p in pairs], jnp.float4_e2m1fn)
+
+    def test_checksums_and_digest_match_logical_arrays(self):
+        nan_bytes = self._nan_byte_fp4()
+        fp4 = self._fp4(3)
+        int4 = jnp.arange(-8, 8, dtype=jnp.int4).reshape(2, 8)
+        bf16 = jnp.linspace(-2, 2, 8, dtype=jnp.bfloat16).reshape(2, 4)
+        state = {"a": nan_bytes, "b": fp4, "c": int4, "d": bf16}
+        sync, _ = self._bind(state)
+        self.assertEqual(len(sync._packed_4bit), 3)
+        packed = np.asarray(sync.arrays[sync.names.index("['a']")], np.float32)
+        np.testing.assert_array_equal(
+            np.isnan(packed).all(axis=1), [False, True, True, False])
+
+        logical = [state[name[2:-2]] for name in sync.names]
+        sums = sync.checksums(sample=len(sync.names))
+        for name, arr in zip(sync.names, logical):
+            self.assertEqual(sums[name], rws._l1_norm([arr]))
+        self.assertEqual(sums["__grand_total__"], rws._l1_norm(logical))
+        self.assertFalse(np.isnan(sums["__grand_total__"]))
+        self.assertEqual(sums["__tensor_count__"], 4)
+        self.assertEqual(sums["__element_count__"],
+                         sum(a.size for a in logical))
+        self.assertEqual(sync._digest(), rws._l1_norm(logical))
+        self.assertEqual(sums["['a']"], 6.0 * 8 * 3 + 2.0 * 4)
+
+    def test_checksums_unpack_inside_one_jitted_reduction_per_leaf(self):
+        state = {
+            "a": self._fp4(4),
+            "b": self._nan_byte_fp4(),
+            "c": self._fp4(5)
+        }
+        sync, _ = self._bind(state)
+        eager_unpacks = []
+        real_unpack = rws._unpack_4bit
+
+        def spy_unpack(packed, dtype, shape):
+            if not isinstance(packed, jax.core.Tracer):
+                eager_unpacks.append(shape)
+            return real_unpack(packed, dtype, shape)
+
+        with unittest.mock.patch.object(rws, "_unpack_4bit", spy_unpack), \
+             unittest.mock.patch.object(rws, "_unpacked_abs_sum",
+                                        wraps=rws._unpacked_abs_sum) as fused:
+            sums = sync._abs_sums()
+            sync.checksums()
+        # Unpacking only ever happens while tracing the fused reduction, so
+        # no unpacked copy is created outside a kernel.
+        self.assertEqual(eager_unpacks, [])
+        self.assertEqual(fused.call_count, 2 * 3)
+        self.assertTrue(all(s.shape == () for s in sums))
+
+    def _mesh(self):
+        if jax.device_count() < 8:
+            self.skipTest(
+                "needs 8 devices "
+                "(XLA_FLAGS=--xla_force_host_platform_device_count=8)")
+        return jax.sharding.Mesh(np.array(jax.devices()[:8]), ("x", ))
+
+    def test_packability_uses_the_local_shard_width(self):
+        mesh = self._mesh()
+        sharding = jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec(None, "x"))
+        narrow = jax.device_put(self._fp4(6, shape=(2, 8)), sharding)
+        wide = jax.device_put(self._fp4(7, shape=(2, 16)), sharding)
+        # Global widths are both even; only `wide` has even per-device shards.
+        self.assertFalse(rws._is_packable_4bit(narrow))
+        self.assertTrue(rws._is_packable_4bit(wide))
+
+        state = {"narrow": narrow, "wide": wide}
+        with unittest.mock.patch.object(rws.logger, "warning") as warn:
+            sync, _ = self._bind(state)
+        warn.assert_called_once()
+        self.assertIn("['narrow']", warn.call_args.args)
+        self.assertEqual([idx for idx, *_ in sync._packed_4bit],
+                         [sync.names.index("['wide']")])
+
+        packed = sync.arrays[sync.names.index("['wide']")]
+        self.assertIs(sync.arrays[sync.names.index("['narrow']")], narrow)
+        self.assertEqual(packed.dtype, jnp.float8_e4m3fn)
+        self.assertEqual(packed.shape, (2, 8))
+        self.assertEqual(packed.sharding, sharding)
+        # Every device keeps its own bytes: its packed shard unpacks to the
+        # 4-bit shard it held before.
+        before = {s.device: s for s in wide.addressable_shards}
+        for shard in packed.addressable_shards:
+            self.assertEqual(shard.data.shape, (2, 1))
+            orig = before[shard.device]
+            self.assertEqual(shard.index[-1].start * 2, orig.index[-1].start)
+            np.testing.assert_array_equal(
+                np.asarray(rws._unpack_4bit(shard.data, wide.dtype, (2, 2)),
+                           np.float32), np.asarray(orig.data, np.float32))
+
+        sums = sync.checksums(sample=2)
+        self.assertEqual(sums["['wide']"], rws._l1_norm([wide]))
+        self.assertEqual(sums["__grand_total__"], rws._l1_norm([narrow, wide]))
 
 
 if __name__ == "__main__":
