@@ -639,6 +639,12 @@ def _subtract_num_rejected_tokens_fn(seq_lens: jax.Array, positions: jax.Array,
     return seq_lens, positions
 
 
+@jax.jit(out_shardings=PartitionSpec())
+def _replicate_tokens_for_host(tokens: jax.Array) -> jax.Array:
+    """Replicate DP-sharded token IDs across all hosts before async D2H copy."""
+    return tokens
+
+
 @jax.jit
 def _subtract_mamba_read_offsets_fn(mamba_read_offsets: jax.Array,
                                     num_rejected_tokens: jax.Array,
@@ -1057,7 +1063,19 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                                        devices=self.devices)
 
     def _init_phased_profiling(self) -> None:
-        self.phased_profiling_dir = envs.PHASED_PROFILING_DIR
+        additional_config = (getattr(self.vllm_config, "additional_config",
+                                     None) or {})
+        phased_opts = additional_config.get("phased_profiler_options") or {}
+        enable = phased_opts.get("enable")
+        if enable is not None and not isinstance(enable, bool):
+            raise TypeError(
+                f"phased_profiler_options['enable'] must be a bool, got {type(enable).__name__}"
+            )
+        if enable is False:
+            self.phased_profiling_dir = ""
+        else:
+            self.phased_profiling_dir = (phased_opts.get("dir")
+                                         or envs.PHASED_PROFILING_DIR)
         self.phase_based_profiler = None
         if self.phased_profiling_dir:
             # Under MPMD each DP rank runs its own profiler on the same host
@@ -1067,7 +1085,21 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             # overwrites another's.
             dp_rank = self.parallel_config.data_parallel_index if envs.TPU_MULTIPROCESS_DP else 0
             self.phase_based_profiler = runner_utils.PhasedBasedProfiler(
-                self.phased_profiling_dir, worker_rank=dp_rank)
+                self.phased_profiling_dir,
+                worker_rank=dp_rank,
+                num_steps_to_profile_for=phased_opts.get(
+                    "num_steps_to_profile_for"),
+                num_decode_steps_to_skip=phased_opts.get(
+                    "num_decode_steps_to_skip"),
+                decode_kv_len_threshold=phased_opts.get(
+                    "decode_kv_len_threshold"),
+                track_concurrency=phased_opts.get("track_concurrency"),
+            )
+        elif enable is True:
+            logger.warning(
+                "Phased profiling is enabled in additional_config, but no "
+                "profile directory was specified (set 'dir' in "
+                "phased_profiler_options or PHASED_PROFILING_DIR).")
 
     def _init_aggregated_stats_logging(self) -> None:
         self.aggregated_stats_dir = envs.AGGREGATED_STATS_DIR
@@ -1389,6 +1421,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         """
         self.state_leaves = (tuple(jax.tree_util.tree_leaves(self.state)) if
                              isinstance(self.state, nnx.State) else self.state)
+        drafter = getattr(self, "drafter", None)
+        if drafter is not None and callable(
+                getattr(drafter, "refresh_shared_weights", None)):
+            drafter.refresh_shared_weights(self.state)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         runner_type = self.model_config.runner_type
@@ -2430,6 +2466,12 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     spec_decode_metadata)
 
             # Save the previous results
+            if (self.speculative_config
+                    and not getattr(next_tokens, "is_fully_addressable", True)
+                    and
+                    not getattr(next_tokens, "is_fully_replicated", False)):
+                with self.maybe_forbid_compile, jax.set_mesh(self.mesh):
+                    next_tokens = _replicate_tokens_for_host(next_tokens)
             next_tokens = jax.copy_to_host_async(next_tokens)
             # Async mode: assume all drafts accepted; `_prepare_inputs`
             # subtracts actual rejections on TPU (matching `seq_lens`).
@@ -3221,7 +3263,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                                                   dp_size),
                     max_num_reqs_per_dp_rank=max_num_reqs_per_dp_rank,
                 ))
-            logits_indices_view[:] = spec_decode_metadata.final_logits_indices
+            logits_indices_view[:] = (
+                spec_decode_metadata.final_logits_indices_cpu
+                if spec_decode_metadata.final_logits_indices_cpu is not None
+                else spec_decode_metadata.final_logits_indices)
 
         # Put to device
         sampling_metadata = TPUSupportedSamplingMetadata.from_input_batch(
