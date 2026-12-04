@@ -49,18 +49,14 @@ def dequantize(stored: jax.Array, scale: float) -> jax.Array:
 
 def merge_kv_cache(cache_v3: jax.Array) -> jax.Array:
     """A (pages, page_size, H, 2, head_dim) cache of (K, V) row pairs in the
-    backend's layout: bf16 [k0, v0, k1, v1, ...], the pair axis folded in;
-    fp8 each head pair's two K rows, then its two V rows, [k0, k1, v0, v1,
-    ...], an odd H padded with one zero head."""
+    backend's layout: each KV head's K row, then its V row, [k0, v0, k1, v1,
+    ...], the pair axis folded in; an fp8 cache pads an odd H with one zero
+    head."""
     num_pages, page_size, num_kv_heads, _, head_dim = cache_v3.shape
-    if cache_v3.dtype == jnp.bfloat16:
-        return cache_v3.reshape(num_pages, page_size, 2 * num_kv_heads,
-                                head_dim)
-    padded = jnp.pad(cache_v3,
-                     ((0, 0), (0, 0), (0, num_kv_heads % 2), (0, 0), (0, 0)))
-    head_pairs = padded.reshape(num_pages, page_size, -1, 2, 2, head_dim)
-    return head_pairs.swapaxes(3, 4).reshape(num_pages, page_size, -1,
-                                             head_dim)
+    if cache_v3.dtype != jnp.bfloat16:
+        cache_v3 = jnp.pad(cache_v3, ((0, 0), (0, 0), (0, num_kv_heads % 2),
+                                      (0, 0), (0, 0)))
+    return cache_v3.reshape(num_pages, page_size, -1, head_dim)
 
 
 @jtu.with_config(jax_numpy_dtype_promotion="standard")
