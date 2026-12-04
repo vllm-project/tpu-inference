@@ -37,6 +37,8 @@ from tpu_inference.kernels.sparse_core.ragged_gather_reduce_v3 import \
     ragged_gather_reduce as ragged_gather_reduce_v3
 from tpu_inference.kernels.sparse_core.ragged_gather_v2 import \
     ragged_gather_v2 as ragged_gather
+from tpu_inference.layers.common.fused_moe_ragged_a2a import \
+    fused_moe_ragged_a2a
 from tpu_inference.layers.common.linear import _safe_calculate_tiling
 from tpu_inference.layers.common.moe_router import select_experts
 from tpu_inference.layers.common.quantization import quantize_tensor
@@ -1516,6 +1518,13 @@ def fused_moe_func(
             "(use_ep=%s, use_gmm_fused_rs_kernel=%s).", use_ep,
             use_gmm_fused_rs_kernel)
 
+    if envs.MOE_RAGGED_A2A and (not use_ep or use_gmm_fused_rs_kernel):
+        logger.warning_once(
+            "MOE_RAGGED_A2A is set but ignored: it only applies to the "
+            "expert-parallel GMM path without the fused reduce-scatter kernel "
+            "(use_ep=%s, use_gmm_fused_rs_kernel=%s).", use_ep,
+            use_gmm_fused_rs_kernel)
+
     if use_ep and use_gmm_fused_rs_kernel and not quantize_lhs:
         raise ValueError(
             "quantize_lhs=False is not supported with use_gmm_fused_rs_kernel."
@@ -1546,6 +1555,51 @@ def fused_moe_func(
 
     assert gating_output.shape == (num_tokens, global_num_experts)
 
+    if keep_token_sharding and (num_tokens % get_mesh_shape_product(
+            mesh, ShardingAxisName.EXPERT_DATA)):
+        keep_token_sharding = False
+
+    if use_ep and envs.MOE_RAGGED_A2A:
+        ignored = [
+            name for name, active in (
+                ("FORCE_MOE_RANDOM_ROUTING", envs.FORCE_MOE_RANDOM_ROUTING),
+                ("MOE_HIERARCHICAL_DISPATCH", envs.MOE_HIERARCHICAL_DISPATCH),
+                ("MOE_HIERARCHICAL_COLLECT", envs.MOE_HIERARCHICAL_COLLECT),
+                ("MOE_TC_PERMUTE", envs.MOE_TC_PERMUTE),
+                ("MOE_FOLD_ROUTING_INTO_DISPATCH",
+                 envs.MOE_FOLD_ROUTING_INTO_DISPATCH),
+                ("TPU_MOE_LOWTOK", envs.TPU_MOE_LOWTOK),
+                ("TPU_MOE_SINGLE_SORT", envs.TPU_MOE_SINGLE_SORT),
+                ("fp8 all-gather", all_gather_fp8),
+            ) if active
+        ]
+        if ignored:
+            logger.warning_once("MOE_RAGGED_A2A ignores: %s.",
+                                ", ".join(ignored))
+        return fused_moe_ragged_a2a(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            gating_output,
+            topk=topk,
+            renormalize=renormalize,
+            mesh=mesh,
+            activation=activation,
+            scoring_fn=scoring_fn,
+            capacity_factor=envs.MOE_RAGGED_A2A_CAPACITY_FACTOR,
+            scatter_results=scatter_results,
+            defer_all_reduce=defer_all_reduce,
+            keep_token_sharding=keep_token_sharding,
+            quantize_lhs=quantize_lhs,
+            hash_based_topk_indices=hash_based_topk_indices,
+            expert_score_correction_bias=expert_score_correction_bias,
+            num_valid_tokens=num_valid_tokens,
+        )
+
     topk_weights, topk_indices = select_experts(
         gating_output,
         topk,
@@ -1554,9 +1608,6 @@ def fused_moe_func(
         hash_based_topk_indices=hash_based_topk_indices,
         expert_score_correction_bias=expert_score_correction_bias,
         num_valid_tokens=num_valid_tokens)
-    if keep_token_sharding and (num_tokens % get_mesh_shape_product(
-            mesh, ShardingAxisName.EXPERT_DATA)):
-        keep_token_sharding = False
     out_token_axes = _out_token_axes(scatter_results, keep_token_sharding)
     # All gathering topk_indices and topk_weights if attention dp is used.
     # MOE_FOLD_ROUTING_INTO_DISPATCH gathers them in the token all-gather.
