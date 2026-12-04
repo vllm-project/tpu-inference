@@ -16,8 +16,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import parameterized
+from tokamax.ops import tpu as tokamax_tpu
 
-from tpu_inference.kernels.gdn.v3 import wrapper
+
+def fused_conv1d_gdn(*args, **kwargs):
+    return tokamax_tpu.CausalConv1dGatedDeltaRule()(*args, **kwargs)
 
 
 def _l2_normalize(x: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
@@ -390,7 +393,7 @@ class GDNAttentionTest(parameterized.TestCase):
                                     axis=-1)
 
         gdn_attention_jitted = jax.jit(
-            wrapper.fused_conv1d_gdn,
+            fused_conv1d_gdn,
             static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"],
         )
 
@@ -525,7 +528,7 @@ class GDNAttentionTest(parameterized.TestCase):
                              dtype=jnp.int32)
 
         run_jitted = jax.jit(
-            wrapper.fused_conv1d_gdn,
+            fused_conv1d_gdn,
             static_argnames=[
                 "n_kq", "n_v", "d_k", "d_v", "kernel_size", "num_spec_tokens"
             ],
@@ -691,7 +694,7 @@ class GDNAttentionTest(parameterized.TestCase):
         mixed_qkv = jnp.concatenate([query, key, value], axis=-1)
 
         run_jitted = jax.jit(
-            wrapper.fused_conv1d_gdn,
+            fused_conv1d_gdn,
             static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"],
         )
 
@@ -803,7 +806,7 @@ class GDNAttentionTest(parameterized.TestCase):
             (num_blocks, n_v, kq_head_dim, v_head_dim))
 
         run_jitted = jax.jit(
-            wrapper.fused_conv1d_gdn,
+            fused_conv1d_gdn,
             static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"],
         )
         common_static = dict(
@@ -917,7 +920,7 @@ class GDNAttentionTest(parameterized.TestCase):
             (num_blocks, n_v, kq_head_dim, v_head_dim))
 
         run_jitted = jax.jit(
-            wrapper.fused_conv1d_gdn,
+            fused_conv1d_gdn,
             static_argnames=["n_kq", "n_v", "d_k", "d_v", "kernel_size"],
         )
         common_static = dict(
