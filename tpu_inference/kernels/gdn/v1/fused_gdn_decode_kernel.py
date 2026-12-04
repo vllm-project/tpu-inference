@@ -192,10 +192,19 @@ def _decode_kernel_main(
                 else:
                     dt_bias_val = dt_bias_tile
 
-        # ── Step 1: Prefetch next bt-block's states ──
+        # ── Step 1: Wait for prior store on next_buf_idx, then prefetch ──
         next_t_start = t_start + bt
         next_block_len = jnp.maximum(
             jnp.minimum(bt, decode_end - next_t_start), 0)
+
+        @pl.when((block_id >= 1) & (next_block_len > 0))
+        def _wait_prev_store():
+            pltpu.make_async_copy(
+                h_bufs_s.at[next_buf_idx, pl.ds(0, bt), :, :, :],
+                state_hbm.at[pl.ds(0, bt), :, :, :],
+                h_store_sems_s.at[next_buf_idx],
+            ).wait()
+
         for i_t in range(bt):
 
             @pl.when(i_t < next_block_len)
@@ -302,24 +311,7 @@ def _decode_kernel_main(
                 o_ref[i_t] = o_t.astype(o_ref.dtype)
                 h_bufs_s[buf_idx, i_t] = h_new.astype(h_bufs_s.dtype)
 
-        # ── Step 4: Wait for stores from 2 blocks ago (same buffer set) ──
-        prev_t_start = jnp.maximum((block_id - 2) * bt, 0)
-        prev_block_len = jnp.where(
-            block_id >= 2,
-            jnp.minimum(bt, decode_end - prev_t_start),
-            0,
-        )
-
-        @pl.when(prev_block_len > 0)
-        def _wait_prev_store():
-            pltpu.make_async_copy(
-                h_bufs_s.at[buf_idx,
-                            pl.ds(0, prev_block_len), :, :, :],
-                state_hbm.at[pl.ds(0, prev_block_len), :, :, :],
-                h_store_sems_s.at[buf_idx],
-            ).wait()
-
-        # ── Step 5: Start storing current bt-block's states ──
+        # ── Step 4: Start storing current bt-block's states ──
         for i_t in range(bt):
 
             @pl.when(i_t < block_len)

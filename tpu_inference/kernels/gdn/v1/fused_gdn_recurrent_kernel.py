@@ -295,6 +295,17 @@ def _recurrent_gdn_main(
             h_load_sems_s.at[buf_idx],
         )
 
+        # Wait for prior store from next_buf_idx before prefetching into it.
+        has_prev_next_buf = (seq_idx - first_seq) >= 1
+
+        @pl.when(is_seq_end & (next_seq_idx >= 0) & has_prev_next_buf)
+        def _wait_prev_store():
+            pltpu.make_async_copy(
+                h_bufs_s.at[pl.ds(next_buf_idx, 1), :, :, :],
+                state_hbm.at[pl.ds(0, 1), :, :, :],
+                h_store_sems_s.at[next_buf_idx],
+            ).wait()
+
         @pl.when(is_seq_end & (next_seq_idx >= 0))
         def _prefetch():
             prefetch_cp.start()
@@ -397,20 +408,13 @@ def _recurrent_gdn_main(
         h = jax.lax.fori_loop(0, block_len, step, h, unroll=False)
         h_bufs_s[buf_idx] = h.astype(h_bufs_s.dtype)
 
-        # ── Step 3: Wait prev store, start current store ──
+        # ── Step 3: Start current store ──
         # Store updated state back at state_idx.
         store_cp = pltpu.make_async_copy(
             h_bufs_s.at[pl.ds(buf_idx, 1), :, :, :],
             state_hbm.at[pl.ds(state_idx, 1), :, :, :],
             h_store_sems_s.at[buf_idx],
         )
-        # Wait for prev store from same buffer (S-2's store).
-        # Skip for the first 2 sequences — no prior store on this sem.
-        has_prev_same_buf = (seq_idx - first_seq) >= 2
-
-        @pl.when(is_seq_end & has_prev_same_buf)
-        def _wait_prev_store():
-            store_cp.wait()
 
         # Start current store
         @pl.when(is_seq_end)

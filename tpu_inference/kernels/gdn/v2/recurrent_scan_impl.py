@@ -851,6 +851,18 @@ class DecodeProcessor(ScanProcessor):
                 )
                 k_v_new = k[:, :, None] * v_new[:, None, :]
                 new_state = decay_state + k_v_new
+                # Before writing to decode_store_scratch[slot], wait for the
+                # previous same-slot store DMA (from iter b-2).
+                @pl.when(cur_slot_inflight > 0)
+                def _wait_same_slot_store():
+                    copy_op = pltpu.make_async_copy(
+                        src_ref=self.scratch.store.at[pl.ds(slot, 1)],
+                        dst_ref=self.shared.recurrent_state_out.at[pl.ds(0,
+                                                                         1)],
+                        sem=self.scratch.write_semaphore.at[slot],
+                    )
+                    copy_op.wait()
+
                 self.scratch.store[slot] = new_state.astype(
                     self.scratch.store.dtype)
 
@@ -865,18 +877,6 @@ class DecodeProcessor(ScanProcessor):
                     current_output,
                 )
                 self.scratch.output[...] = new_output
-
-                # Async store. Before writing to decode_store_scratch[slot],
-                # wait for the previous same-slot store DMA (from iter b-2)
-                @pl.when(cur_slot_inflight > 0)
-                def _wait_same_slot_store():
-                    copy_op = pltpu.make_async_copy(
-                        src_ref=self.scratch.store.at[pl.ds(slot, 1)],
-                        dst_ref=self.shared.recurrent_state_out.at[pl.ds(0,
-                                                                         1)],
-                        sem=self.scratch.write_semaphore.at[slot],
-                    )
-                    copy_op.wait()
 
                 copy_op = pltpu.make_async_copy(
                     src_ref=self.scratch.store.at[pl.ds(slot, 1)],

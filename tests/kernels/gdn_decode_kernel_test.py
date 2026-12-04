@@ -15,10 +15,13 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
+from jax.experimental.pallas import tpu as pltpu
 
 from tests.test_utils import poison_tpu_memory
 from tpu_inference.kernels.gdn.reference.ragged_gated_delta_rule_ref import \
@@ -315,6 +318,27 @@ class FusedGdnKernelTest(parameterized.TestCase):
             atol=0,
             rtol=0,
         )
+
+    def test_multi_block_no_dma_race(self):
+        """Regression test for >= 3 decode blocks under on_wait DMA."""
+        mesh_ctx = (contextlib.nullcontext()
+                    if jax.devices()[0].platform == "tpu" else
+                    jax.sharding.use_abstract_mesh(
+                        jax.sharding.AbstractMesh(
+                            (),
+                            (),
+                            abstract_device=jax.sharding.AbstractDevice(
+                                device_kind="TPU v6 lite",
+                                num_cores=1,
+                                platform="tpu",
+                            ),
+                        )))
+        with mesh_ctx, pltpu.force_tpu_interpret_mode(
+                pltpu.InterpretParams(
+                    dma_execution_mode="on_wait",
+                    detect_races=True,
+                )):
+            self._test_fused_gdn(4, 1, 2, 128, 128, use_dt_bias=True, atol=5e-2)
 
 
 if __name__ == "__main__":
