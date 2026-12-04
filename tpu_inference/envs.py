@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     MOE_TC_PERMUTE_CAPACITY_FACTOR: float = 2.0
     MOE_RAGGED_A2A: bool = False
     MOE_RAGGED_A2A_CAPACITY_FACTOR: float = 0.0
+    MOE_RAGGED_A2A_FP8: bool = False
     USE_FUSED_EP_MOE_V2: bool = False
     FUSED_EP_MOE_V2_CAPACITY: int = 128
     FUSED_EP_MOE_V2_SHARDED_PLAN: bool = True
@@ -614,6 +615,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (tokens_per_device * topk). 0 is dropless; >0 drops overflow rows.
     "MOE_RAGGED_A2A_CAPACITY_FACTOR":
     lambda: float(os.getenv("MOE_RAGGED_A2A_CAPACITY_FACTOR") or "0"),
+    # Quantize MOE_RAGGED_A2A dispatch and return wire payloads to f8e4m3fn
+    # with per row f32 scales.
+    "MOE_RAGGED_A2A_FP8":
+    env_bool("MOE_RAGGED_A2A_FP8", default=False),
     # Run EP MoE layers with tokamax's fused expert-parallel kernel
     # (MoEBackend.FUSED_EP_MOE_V2) instead of the GMM path. Supports fp8 weights
     # with per-channel scales and bf16 weights; any other layer raises an error.

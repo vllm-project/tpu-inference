@@ -1560,6 +1560,7 @@ def fused_moe_func(
         keep_token_sharding = False
 
     if use_ep and envs.MOE_RAGGED_A2A:
+        ra2a_fp8 = envs.MOE_RAGGED_A2A_FP8
         ignored = [
             name for name, active in (
                 ("FORCE_MOE_RANDOM_ROUTING", envs.FORCE_MOE_RANDOM_ROUTING),
@@ -1570,7 +1571,7 @@ def fused_moe_func(
                  envs.MOE_FOLD_ROUTING_INTO_DISPATCH),
                 ("TPU_MOE_LOWTOK", envs.TPU_MOE_LOWTOK),
                 ("TPU_MOE_SINGLE_SORT", envs.TPU_MOE_SINGLE_SORT),
-                ("fp8 all-gather", all_gather_fp8),
+                ("fp8 all-gather", all_gather_fp8 and not ra2a_fp8),
             ) if active
         ]
         if ignored:
@@ -1595,6 +1596,7 @@ def fused_moe_func(
             defer_all_reduce=defer_all_reduce,
             keep_token_sharding=keep_token_sharding,
             quantize_lhs=quantize_lhs,
+            fp8=ra2a_fp8,
             hash_based_topk_indices=hash_based_topk_indices,
             expert_score_correction_bias=expert_score_correction_bias,
             num_valid_tokens=num_valid_tokens,

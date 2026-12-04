@@ -137,8 +137,10 @@ class TestTpuPlatform:
         assert name in TpuPlatform.additional_env_vars
         assert name in envs.environment_variables
 
-    @pytest.mark.parametrize(
-        "name", ["MOE_RAGGED_A2A", "MOE_RAGGED_A2A_CAPACITY_FACTOR"])
+    @pytest.mark.parametrize("name", [
+        "MOE_RAGGED_A2A", "MOE_RAGGED_A2A_CAPACITY_FACTOR",
+        "MOE_RAGGED_A2A_FP8"
+    ])
     def test_additional_env_vars_covers_moe_ragged_a2a(self, name):
         """Workers trace ragged all-to-all MoE routing, so they need its env
         vars."""

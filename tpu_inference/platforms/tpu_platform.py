@@ -215,6 +215,7 @@ class TpuPlatform(Platform):
         "MOE_TC_PERMUTE_CAPACITY_FACTOR",
         "MOE_RAGGED_A2A",
         "MOE_RAGGED_A2A_CAPACITY_FACTOR",
+        "MOE_RAGGED_A2A_FP8",
         "USE_FUSED_EP_MOE_V2",
         "FUSED_EP_MOE_V2_CAPACITY",
         "FUSED_EP_MOE_V2_SHARDED_PLAN",

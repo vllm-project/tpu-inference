@@ -29,6 +29,7 @@ from tokamax._src.ops.gmm_v2.gmm_v2 import gmm_v2
 
 from tpu_inference.layers.common.linear import _safe_calculate_tiling
 from tpu_inference.layers.common.moe_router import select_experts
+from tpu_inference.layers.common.quantization import quantize_tensor
 from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.layers.common.utils import as_axes
 from tpu_inference.logger import init_logger
@@ -41,6 +42,10 @@ logger = init_logger(__name__)
 _ROW_ALIGN = 16
 # Above 2,048 rows, the inverse permutation scatter costs more than two sorts.
 _SINGLE_SORT_MAX_ROWS = 2048
+# One 8 bit sublane tile (4 * 128 bytes = 128 f32 lanes) appended per row so
+# scales ride in the same collective without tile padding in XLA.
+_FP8_SCALE_LANES = 128
+_FP8_SCALE_BYTES = _FP8_SCALE_LANES * 4
 
 
 class _WireCodec(Protocol):
@@ -100,6 +105,90 @@ class _PassthroughWire:
             back,
             preferred_element_type=jnp.float32,
         ).astype(dtype)[:, :hidden]
+
+
+class _Fp8Wire:
+    """FP8 wire codec carried as uint8 to avoid f8e4m3fn NaN canonicalization."""
+
+    def pack(self, rows: jax.Array) -> jax.Array:
+        q, scale = quantize_tensor(jnp.float8_e4m3fn, rows, axis=-1)
+        # Carry bytes as uint8: f32 scale bytes can match f8e4m3fn NaNs
+        # (0x7f/0xff), which fp8 ops may canonicalize and corrupt by 2x.
+        q_u8 = jax.lax.bitcast_convert_type(q, jnp.uint8)
+        pad = align_to(q_u8.shape[1], _FP8_SCALE_BYTES) - q_u8.shape[1]
+        if pad:
+            q_u8 = jnp.pad(q_u8, ((0, 0), (0, pad)))
+        scale_u8 = jax.lax.bitcast_convert_type(scale.astype(jnp.float32),
+                                                jnp.uint8)  # [rows, 4]
+        scale_tile = jnp.broadcast_to(
+            scale_u8[:, None, :],
+            (rows.shape[0], _FP8_SCALE_LANES, 4),
+        ).reshape(rows.shape[0], _FP8_SCALE_BYTES)
+        return jnp.concatenate([q_u8, scale_tile], axis=1)
+
+    def unpack(self, wire: jax.Array, width: int,
+               dtype: jnp.dtype) -> jax.Array:
+        rows = wire.shape[0]
+        q_f32 = jax.lax.bitcast_convert_type(
+            wire[:, :width], jnp.float8_e4m3fn).astype(jnp.float32)
+        scale_bytes = wire[:, -_FP8_SCALE_BYTES:]
+        # Keep the 128 lane tile aligned to avoid cross lane broadcast on TPU.
+        if width % _FP8_SCALE_LANES == 0:
+            scale_lanes = jax.lax.bitcast_convert_type(
+                scale_bytes.reshape(rows, _FP8_SCALE_LANES, 4), jnp.float32)
+            out = (q_f32.reshape(rows, -1, _FP8_SCALE_LANES) *
+                   scale_lanes[:, None, :]).reshape(rows, width)
+        else:
+            scale = jax.lax.bitcast_convert_type(
+                scale_bytes[:, :4].reshape(rows, 1, 4), jnp.float32)
+            out = q_f32 * scale
+        return out.astype(dtype)
+
+    def combine(
+        self,
+        wire: jax.Array,
+        weights: jax.Array,
+        width: int,
+        hidden: int,
+        t: int,
+        topk: int,
+        dtype: jnp.dtype,
+        valid: jax.Array | None,
+    ) -> jax.Array:
+        back_fp8 = jax.lax.bitcast_convert_type(wire[:, :width],
+                                                jnp.float8_e4m3fn)
+        scale_bytes = wire[:, -_FP8_SCALE_BYTES:]
+        if width % _FP8_SCALE_LANES == 0:
+            scale_lanes = jax.lax.bitcast_convert_type(
+                scale_bytes.reshape(t, topk, _FP8_SCALE_LANES, 4), jnp.float32)
+            back = back_fp8.reshape(t, topk, width // _FP8_SCALE_LANES,
+                                    _FP8_SCALE_LANES)
+            if valid is not None:
+                scale_lanes = jnp.where(valid[:, None, None], scale_lanes, 0.0)
+                back = jnp.where(valid[:, None, None, None], back,
+                                 jnp.zeros((), jnp.float8_e4m3fn))
+            # Direct lane-local multiply-reduce (avoids TpuDotStrengthReducer
+            # inserting 3 HBM transposes for non-leading batch dim l=128).
+            out = jnp.sum(
+                (weights[:, :, None] * scale_lanes)[:, :, None, :] *
+                back.astype(jnp.float32),
+                axis=1,
+            ).reshape(t, width)
+        else:
+            scale = jax.lax.bitcast_convert_type(
+                scale_bytes[:, :4].reshape(t, topk, 4), jnp.float32)
+            back = back_fp8.reshape(t, topk, width)
+            if valid is not None:
+                scale = jnp.where(valid[:, None], scale, 0.0)
+                back = jnp.where(valid[:, None, None], back,
+                                 jnp.zeros((), jnp.float8_e4m3fn))
+            out = jnp.einsum(
+                "tk,tkh->th",
+                weights * scale,
+                back,
+                preferred_element_type=jnp.float32,
+            )
+        return out.astype(dtype)[:, :hidden]
 
 
 class _RaggedPlan(NamedTuple):
@@ -279,6 +368,7 @@ def fused_moe_ragged_a2a(
     defer_all_reduce: bool = False,
     keep_token_sharding: bool = False,
     quantize_lhs: bool = True,
+    fp8: bool = False,
     hash_based_topk_indices: jax.Array | None = None,
     expert_score_correction_bias: jax.Array | None = None,
     num_valid_tokens: jax.Array | None = None,
@@ -311,14 +401,20 @@ def fused_moe_ragged_a2a(
     # Match fused_moe_gmm._reduce_local_moe_output: only defer when output is
     # neither scattered over ATTN_DATA nor kept sharded over EXPERT_DATA.
     defer = defer_all_reduce and not keep_token_sharding and not scatter_results
-    wire: _WireCodec = _PassthroughWire()
+    wire: _WireCodec = _Fp8Wire() if fp8 else _PassthroughWire()
+    if fp8 and capacity_factor <= 0 and num_shards > 8:
+        logger.warning_once(
+            "MOE_RAGGED_A2A_FP8 with dropless capacity_factor=0 runs dense "
+            "FP8 pack/unpack across the full worst case receive buffer; set a "
+            "positive MOE_RAGGED_A2A_CAPACITY_FACTOR (e.g. 2.0) on large EP.")
 
     logger.info_once(
-        "MOE_RAGGED_A2A: split=%s rank=%s ep=%s capacity_factor=%s",
+        "MOE_RAGGED_A2A: split=%s rank=%s ep=%s capacity_factor=%s wire=%s",
         inner_axes,
         rank_axes,
         ep_axes,
         capacity_factor or "dropless",
+        "fp8" if fp8 else hidden_states.dtype,
     )
 
     def _local_moe(x, gating, w1_l, w1_s, w1_b, w2_l, w2_s, w2_b, hash_idx,

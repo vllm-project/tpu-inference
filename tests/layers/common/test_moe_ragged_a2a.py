@@ -284,8 +284,9 @@ def test_env_override_applies_rdma_flag_only_when_enabled(monkeypatch):
         "max_rdma_size_kib") == 1 and "=64" in os.environ["LIBTPU_INIT_ARGS"]
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_fused_moe_func_dispatch(enabled):
+@pytest.mark.parametrize("enabled, fp8", [(True, False), (True, True),
+                                          (False, False)])
+def test_fused_moe_func_dispatch(enabled, fp8):
     """Runs on 1 device: verifies MOE_RAGGED_A2A routing and kwarg forwarding."""
     mesh = mock.Mock(shape=dict(data=1, attn_dp=2, model=4))
     x = jnp.zeros((4, 8), jnp.bfloat16)
@@ -315,6 +316,7 @@ def test_fused_moe_func_dispatch(enabled):
         )
 
     with mock.patch("tpu_inference.envs.MOE_RAGGED_A2A", enabled), \
+            mock.patch("tpu_inference.envs.MOE_RAGGED_A2A_FP8", fp8), \
             mock.patch.object(fused_moe_gmm, "fused_moe_ragged_a2a",
                               return_value=sentinel) as ra2a, \
             mock.patch.object(fused_moe_gmm, "select_experts",
@@ -324,10 +326,38 @@ def test_fused_moe_func_dispatch(enabled):
             assert ra2a.call_args.kwargs["capacity_factor"] == 0.0
             assert ra2a.call_args.kwargs["scatter_results"] is False
             assert ra2a.call_args.kwargs["quantize_lhs"] is False
+            assert ra2a.call_args.kwargs["fp8"] is fp8
         else:
             with pytest.raises(RuntimeError, match="GMM_EP path"):
                 call()
             ra2a.assert_not_called()
+
+
+@pytest.mark.parametrize("width", [256, 192])
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float32])
+def test_fp8_wire_codec_roundtrip_and_scale_bytes(width, dtype):
+    """Covers aligned/unaligned widths, fp16 tiny rows, zeros, and 0x7f/0xff
+    scale bit patterns on 1 device."""
+    codec = fused_moe_ragged_a2a._Fp8Wire()
+    x = jax.random.normal(jax.random.key(0), (6, width), jnp.float32)
+    # Row 1: tiny fp16 scale (~1e-5) that would underflow if cast before mul.
+    x = x.at[1].mul(1e-5)
+    # Row 2: all zeros (scale == 0).
+    x = x.at[2].set(0.0)
+    # Rows 3 & 4: abs_max values whose f32 scale contains 0x7f / 0xff bytes.
+    x = x.at[3].set(1.74).at[4].set(3.49)
+    x = x.astype(dtype)
+
+    packed = codec.pack(x)
+    assert packed.dtype == jnp.uint8
+    assert packed.shape[1] % fused_moe_ragged_a2a._FP8_SCALE_BYTES == 0
+
+    unpacked = codec.unpack(packed, width, dtype)
+    assert unpacked.dtype == dtype
+    assert np.all(np.isfinite(unpacked))
+    np.testing.assert_array_equal(unpacked[2], 0.0)
+    np.testing.assert_allclose(unpacked, x, rtol=1.5e-1, atol=1e-5)
+    assert np.max(np.abs(np.asarray(unpacked[1]))) > 0
 
 
 @requires_8_devices
@@ -423,31 +453,41 @@ def test_output_sharding_and_defer_modes(scatter_results, keep_sp, defer):
 
 @requires_8_devices
 @pytest.mark.usefixtures("cpu_emulation")
-def test_capacity_drops_only_overflow():
+@pytest.mark.parametrize("fp8", [False, True])
+def test_capacity_drops_only_overflow(fp8):
     mesh = _make_mesh(model=8)
     x, gating, w1, w2, _, _ = _inputs(64, 256, 128, 16, dtype=_DTYPE)
     # Route every token to experts 0 and 1 (both on shard 0).
     gating = gating.at[:, :2].add(100.0)
-    full = np.asarray(_run(mesh, x, gating, w1, w2, topk=2))
+    tol = 8e-2 if fp8 else _TOL
+    full = np.asarray(_run(mesh, x, gating, w1, w2, topk=2, fp8=fp8))
     np.testing.assert_allclose(full,
                                _reference_moe(x, gating, w1, w2, 2),
-                               rtol=_TOL,
-                               atol=_TOL)
-    # Balanced load is 8 * 2 = 16 rows/shard; factor 2 keeps 32 of 128 rows on
-    # shard 0, so expert 0 gets 32 tokens and expert 1 gets 0 (all rows finite).
+                               rtol=tol,
+                               atol=tol)
     capped = np.asarray(
-        _run(mesh, x, gating, w1, w2, topk=2, capacity_factor=2.0))
+        _run(mesh, x, gating, w1, w2, topk=2, capacity_factor=2.0, fp8=fp8))
     assert np.all(np.isfinite(capped))
     kept_mask = np.any(capped != 0, axis=1)
     assert kept_mask.sum() == 32
-    # Verify dropped rows are exactly zero and kept rows have no NaNs.
     np.testing.assert_array_equal(capped[~kept_mask], 0.0)
-    # With topk=1 and factor=2.0, capacity keeps 16 complete tokens whose
-    # outputs must match the dropless run identically.
-    full1 = np.asarray(_run(mesh, x, gating, w1, w2, topk=1))
+    full1 = np.asarray(_run(mesh, x, gating, w1, w2, topk=1, fp8=fp8))
     cap1 = np.asarray(
-        _run(mesh, x, gating, w1, w2, topk=1, capacity_factor=2.0))
+        _run(mesh, x, gating, w1, w2, topk=1, capacity_factor=2.0, fp8=fp8))
     kept1 = np.any(cap1 != 0, axis=1)
     assert kept1.sum() == 16
-    np.testing.assert_allclose(cap1[kept1], full1[kept1], rtol=_TOL, atol=_TOL)
+    np.testing.assert_allclose(cap1[kept1], full1[kept1], rtol=tol, atol=tol)
     np.testing.assert_array_equal(cap1[~kept1], 0.0)
+
+
+@requires_8_devices
+@pytest.mark.usefixtures("cpu_emulation")
+@pytest.mark.parametrize("hidden", [256, 192])
+def test_fp8_wire_end_to_end(hidden):
+    mesh = _make_mesh(attn_dp=2, model=4)
+    x, gating, w1, w2, _, _ = _inputs(30, hidden, 128, 16, dtype=_DTYPE)
+    out = _run(mesh, x, gating, w1, w2, topk=4, fp8=True)
+    np.testing.assert_allclose(out,
+                               _reference_moe(x, gating, w1, w2, 4),
+                               rtol=8e-2,
+                               atol=8e-2)
