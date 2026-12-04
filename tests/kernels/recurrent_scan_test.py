@@ -427,6 +427,10 @@ class RecurrentScanKernelTest(jtu.JaxTestCase):
         self._test_has_initial_state(decode_lengths, total_prefill_len,
                                      split_at, chunk_size)
 
+
+@jtu.with_config(jax_numpy_dtype_promotion="standard")
+class RecurrentScanDmaRaceTest(jtu.JaxTestCase):
+
     def test_three_decodes_no_dma_race(self):
         """Regression test for >= 3 decode requests under on_wait DMA."""
         mesh_ctx = (contextlib.nullcontext()
@@ -446,7 +450,7 @@ class RecurrentScanKernelTest(jtu.JaxTestCase):
                     dma_execution_mode="on_wait",
                     detect_races=True,
                 )):
-            self._test_recurrent_scan(3, [5, 20], 16)
+            RecurrentScanKernelTest._test_recurrent_scan(self, 4, [], 16)
 
 
 if __name__ == "__main__":

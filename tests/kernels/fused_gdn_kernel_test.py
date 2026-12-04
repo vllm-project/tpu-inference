@@ -432,8 +432,8 @@ class FusedGdnKernelTest(jtu.JaxTestCase):
                     detect_races=True,
                 )):
             self._test_fused_gdn(6, [3, 5, 2],
-                                 1,
                                  2,
+                                 4,
                                  128,
                                  128,
                                  use_dt_bias=True,

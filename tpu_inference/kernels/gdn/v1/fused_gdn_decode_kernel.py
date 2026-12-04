@@ -196,12 +196,17 @@ def _decode_kernel_main(
         next_t_start = t_start + bt
         next_block_len = jnp.maximum(
             jnp.minimum(bt, decode_end - next_t_start), 0)
+        # Block (block_id - 1) is always full-length bt whenever block
+        # (block_id + 1) exists; use a dynamic length so tracing does not
+        # statically slice state_hbm past num_states when num_states < bt.
+        prev_store_len = jnp.minimum(bt, decode_end - (block_id - 1) * bt)
 
         @pl.when((block_id >= 1) & (next_block_len > 0))
         def _wait_prev_store():
             pltpu.make_async_copy(
-                h_bufs_s.at[next_buf_idx, pl.ds(0, bt), :, :, :],
-                state_hbm.at[pl.ds(0, bt), :, :, :],
+                h_bufs_s.at[next_buf_idx,
+                            pl.ds(0, prev_store_len), :, :, :],
+                state_hbm.at[pl.ds(0, prev_store_len), :, :, :],
                 h_store_sems_s.at[next_buf_idx],
             ).wait()
 

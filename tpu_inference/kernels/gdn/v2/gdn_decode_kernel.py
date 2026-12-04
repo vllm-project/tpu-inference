@@ -280,6 +280,8 @@ def _decode_kernel_main(
         next_block_len = jnp.maximum(
             jnp.minimum(bt, decode_end - next_t_start), 0)
 
+        # Block (block_id - 1) is always full-length bt whenever block
+        # (block_id + 1) exists.
         @pl.when((block_id >= 1) & (next_block_len > 0))
         def _wait_prev_store():
             pltpu.make_async_copy(

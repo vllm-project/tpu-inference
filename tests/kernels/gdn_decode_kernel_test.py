@@ -338,7 +338,7 @@ class FusedGdnKernelTest(parameterized.TestCase):
                     dma_execution_mode="on_wait",
                     detect_races=True,
                 )):
-            self._test_fused_gdn(4, 1, 2, 128, 128, use_dt_bias=True, atol=5e-2)
+            self._test_fused_gdn(4, 2, 4, 128, 128, use_dt_bias=True, atol=5e-2)
 
 
 if __name__ == "__main__":
