@@ -2559,12 +2559,44 @@ class TestKVCacheManager:
         the Qwen3.5-shaped layer counts (15 attn + 45 mamba layers). Sizing is
         expressed in layer counts, so it holds whether vLLM splits the mamba
         layers into 3 groups or collapses them into 1."""
+        if (mamba_prefix_caching_enabled(self.runner.cache_config)
+                and self.runner.cache_config.mamba_block_size is None):
+            self.runner.cache_config.mamba_block_size = (
+                self.runner.cache_config.block_size)
         manager._maybe_set_compact_mamba_num_blocks_override(
             attn_page_size_bytes=attn_page,
             unpadded_mamba_page_size_bytes=unpadded_mamba,
             num_attn_layers=num_attn_layers,
             num_mamba_layers=num_mamba_layers,
         )
+
+    def test_compact_mamba_override_rejects_unrecognized_hybrid_prefix_caching(
+            self):
+        """Fail fast at startup if a hybrid model enables prefix caching
+        without setting `model_config.is_hybrid=True` or
+        `cache_config.mamba_block_size` (which would skip
+        TPUHybridKVCacheCoordinator hooks while still allocating a compact
+        Mamba cache)."""
+        from types import SimpleNamespace
+
+        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+
+        manager = KVCacheManager(self.runner)
+        manager.use_mla = False
+        self.runner.cache_config = SimpleNamespace(
+            enable_prefix_caching=True,
+            mamba_block_size=None,
+            num_gpu_blocks_override=None,
+        )
+        self.runner.model_config = SimpleNamespace(is_hybrid=False)
+
+        with pytest.raises(ValueError, match="model_config.is_hybrid"):
+            manager._maybe_set_compact_mamba_num_blocks_override(
+                attn_page_size_bytes=2**20,
+                unpadded_mamba_page_size_bytes=2 * (2**20),
+                num_attn_layers=15,
+                num_mamba_layers=45,
+            )
 
     def test_compact_mamba_override_sizes_mamba_by_active_slots(self):
         """Without prefix caching a request needs exactly one mamba slot, so
