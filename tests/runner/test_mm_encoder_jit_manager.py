@@ -42,12 +42,13 @@ from tpu_inference.layers.vllm.process_weights.cleanup_sharding import \
 from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
 from tpu_inference.models.vllm.vllm_model_wrapper import _VllmRunner
 from tpu_inference.runner.mm_encoder_jit_manager import (
-    MMEncoderJITManager, _TorchaxEncoderModelAdapter)
+    MMEncoderJITManager, _TorchaxEncoderModelAdapter,
+    maybe_create_mm_encoder_jit_manager)
 
 
-def _make_vllm_config(budgets=None, max_vision_items=0):
+def _make_vllm_config(budgets=None, max_vision_items=0, mm_config=None):
     model_config = ModelConfig(dtype=torch.bfloat16)
-    model_config.multimodal_config = MultiModalConfig(
+    model_config.multimodal_config = mm_config or MultiModalConfig(
         limit_per_prompt={"video": 0})
     return VllmConfig(
         model_config=model_config,
@@ -379,12 +380,11 @@ class TestMMEncoderJITManagerInit:
 
     def test_maybe_create_disabled_warns_for_supported_model(self):
         """cudagraph_mm_encoder off + supported model: no manager, warn."""
-        from tpu_inference.runner import mm_encoder_jit_manager as mod
-
-        vllm_config = _make_vllm_config()
+        vllm_config = _make_vllm_config(mm_config=MultiModalConfig(
+            limit_per_prompt={"image": 2}))
         assert not vllm_config.compilation_config.cudagraph_mm_encoder
-        with mock_patch.object(mod.logger, "warning_once") as warn:
-            mgr = mod.maybe_create_mm_encoder_jit_manager(
+        with mock_patch(_WARNING_ONCE) as warn:
+            mgr = maybe_create_mm_encoder_jit_manager(
                 vllm_config=vllm_config,
                 vllm_model=_DummyModel(),
                 vllm_runner=MagicMock(spec=torch.nn.Module),
@@ -392,38 +392,91 @@ class TestMMEncoderJITManagerInit:
             )
         assert mgr is None
         warn.assert_called_once()
-        assert "cudagraph_mm_encoder" in warn.call_args.args[0]
+        msg = warn.call_args.args[0] % warn.call_args.args[1:]
+        assert "_DummyModel" in msg
+        assert "cudagraph_mm_encoder" in msg
 
-    def test_maybe_create_disabled_no_warning_for_unsupported_model(self):
-        """Models without encoder budget support are not warned about."""
-        from tpu_inference.runner import mm_encoder_jit_manager as mod
+    @pytest.mark.parametrize("case", [
+        "unsupported_model",
+        "no_multimodal_config",
+        "language_model_only",
+        "all_limits_zero",
+        "no_budgeted_modality",
+        "budgeted_modality_limit_zero",
+        "config_raises",
+        "enforce_eager",
+    ])
+    def test_maybe_create_disabled_no_warning(self, case):
+        """No warning when the budget path could not apply anyway."""
+        mm_config = MultiModalConfig(limit_per_prompt={"image": 2})
+        if case == "language_model_only":
+            mm_config = MultiModalConfig(limit_per_prompt={"image": 2},
+                                         language_model_only=True)
+        elif case == "all_limits_zero":
+            mm_config = MultiModalConfig(limit_per_prompt={
+                "image": 0,
+                "video": 0
+            })
+        elif case == "budgeted_modality_limit_zero":
+            # Video is allowed, but the model only budgets images.
+            mm_config = MultiModalConfig(limit_per_prompt={
+                "image": 0,
+                "video": 1
+            })
+        vllm_config = _make_vllm_config(mm_config=mm_config)
+        if case == "no_multimodal_config":
+            vllm_config.model_config.multimodal_config = None
+        if case == "enforce_eager":
+            vllm_config.model_config.enforce_eager = True
 
-        with mock_patch.object(mod.logger, "warning_once") as warn:
-            mgr = mod.maybe_create_mm_encoder_jit_manager(
-                vllm_config=_make_vllm_config(),
-                vllm_model=object(),
-                vllm_runner=None,
-                params_and_buffers=None,
-            )
-        assert mgr is None
-        warn.assert_not_called()
+        model = _DummyModel()
+        if case == "unsupported_model":
+            model = object()
+        elif case == "no_budgeted_modality":
+            model = _DummyModelNoModalities()
+        elif case == "config_raises":
+            model = _DummyModelConfigRaises()
+        elif case == "all_limits_zero":
+            # The encoder tower is not built, so the budget config must not
+            # be queried.
+            model = _DummyModelNoTower()
 
-    def test_maybe_create_disabled_no_warning_language_model_only(self):
-        """No warning when the encoder never runs (language_model_only)."""
-        from tpu_inference.runner import mm_encoder_jit_manager as mod
-
-        vllm_config = MagicMock()
-        vllm_config.compilation_config.cudagraph_mm_encoder = False
-        vllm_config.model_config.multimodal_config.language_model_only = True
-        with mock_patch.object(mod.logger, "warning_once") as warn:
-            mgr = mod.maybe_create_mm_encoder_jit_manager(
+        with mock_patch(_WARNING_ONCE) as warn:
+            mgr = maybe_create_mm_encoder_jit_manager(
                 vllm_config=vllm_config,
-                vllm_model=_DummyModel(),
+                vllm_model=model,
                 vllm_runner=None,
                 params_and_buffers=None,
             )
         assert mgr is None
         warn.assert_not_called()
+
+
+_WARNING_ONCE = ("tpu_inference.runner.mm_encoder_jit_manager.logger."
+                 "warning_once")
+
+
+class _DummyModelNoModalities(_DummyModel):
+    """Budget config advertises no modality (e.g. Qwen3-VL with pruning)."""
+
+    def get_encoder_cudagraph_config(self):
+        cfg = super().get_encoder_cudagraph_config()
+        cfg.modalities = []
+        return cfg
+
+
+class _DummyModelNoTower(_DummyModel):
+    """Text-only deployment: the encoder tower was skipped at load time."""
+
+    def get_encoder_cudagraph_config(self):
+        raise AttributeError("encoder tower not loaded")
+
+
+class _DummyModelConfigRaises(_DummyModel):
+    """Budget config rejects the current configuration."""
+
+    def get_encoder_cudagraph_config(self):
+        raise ValueError("cudagraph_mm_encoder unsupported here")
 
 
 def _image_mm_kwargs(t=1, h=4, w=4):

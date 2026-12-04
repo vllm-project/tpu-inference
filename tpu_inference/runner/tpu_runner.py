@@ -1386,11 +1386,8 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         disable_mm_from_limits = False
         if self.model_config.is_multimodal_model:
             mm_limits = self.model_config.multimodal_config.limit_per_prompt
-            # According to https://github.com/vllm-project/vllm/blob/21d2b53f88d99f9ab369444f6d53ed2b9c260e4f/vllm/config/multimodal.py#L79-L95
-            # if a modality limit is missing, we should treat count as 999. So here we disable multi-modality only when all limits are set to 0.
-            if mm_limits and all(limit.count == 0
-                                 for limit in mm_limits.values()):
-                disable_mm_from_limits = True
+            disable_mm_from_limits = runner_utils.mm_disabled_by_limits(
+                self.model_config.multimodal_config)
 
             if disable_mm_from_limits:
                 logger.warning(
