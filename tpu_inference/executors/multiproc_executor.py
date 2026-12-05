@@ -17,6 +17,8 @@ from vllm.v1.executor.multiproc_executor import \
 
 from tpu_inference.core.hybrid_coordinator import (
     MambaPoolSyncExecutorMixin, maybe_install_hybrid_coordinator_hooks)
+from tpu_inference.core.same_step_prefix_hits import \
+    maybe_install_same_step_prefix_hit_guard
 from tpu_inference.logger import init_logger
 
 logger = init_logger(__name__)
@@ -32,6 +34,7 @@ class MultiprocExecutor(MambaPoolSyncExecutorMixin, MultiprocExecutorV1):
 
     def _init_executor(self) -> None:
         maybe_install_hybrid_coordinator_hooks(self.vllm_config)
+        maybe_install_same_step_prefix_hit_guard(self.vllm_config)
         super()._init_executor()
 
     def _get_parallel_sizes(self) -> tuple[int, int, int]:

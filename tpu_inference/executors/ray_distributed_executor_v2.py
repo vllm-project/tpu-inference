@@ -23,6 +23,8 @@ from vllm.v1.executor.ray_utils import _wait_until_pg_ready
 
 from tpu_inference.core.hybrid_coordinator import (
     MambaPoolSyncExecutorMixin, maybe_install_hybrid_coordinator_hooks)
+from tpu_inference.core.same_step_prefix_hits import \
+    maybe_install_same_step_prefix_hit_guard
 from tpu_inference.distributed.utils import set_node_kv_ip_port
 from tpu_inference.logger import init_logger
 
@@ -39,6 +41,7 @@ class RayDistributedExecutorV2(MambaPoolSyncExecutorMixin, RayExecutorV2):
 
     def _init_executor(self) -> None:
         maybe_install_hybrid_coordinator_hooks(self.vllm_config)
+        maybe_install_same_step_prefix_hit_guard(self.vllm_config)
         # Step 1: Pre-initialize the Ray cluster with custom TPU placement group.
         # This ensures the parent class's RayExecutorV2._init_executor()
         # reuses our TPU-optimized placement group.
