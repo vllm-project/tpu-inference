@@ -27,10 +27,14 @@ from tpu_inference.layers.common.quantization import (
 @jtu.with_config(jax_numpy_dtype_promotion="standard")
 class QuantizationTest(jtu.JaxTestCase):
 
+    def _skip_if_mxfp4_unsupported(self):
+        if jax.default_backend() == "tpu" and not jtu.is_device_tpu_at_least(
+                version=5):
+            self.skipTest("mxfp4 requires CPU or TPUv5+")
+
     @parameterized.product(axis=[-1, 0, (0, 1)])
     def test_mxfp4_quantization(self, axis):
-        if not jtu.is_device_tpu_at_least(version=7):
-            self.skipTest("mxfp4 is only supported in TPUv7+")
+        self._skip_if_mxfp4_unsupported()
 
         key = jax.random.key(0)
 
@@ -42,6 +46,77 @@ class QuantizationTest(jtu.JaxTestCase):
             tensor_q, scale, axis)
 
         self.assertAllClose(dequantized, original, rtol=0.5, atol=0.5)
+
+    def test_mxfp4_e8m0_scale_roundtrip_exact(self):
+        """Regression test for #3986: quantize with the stored e8m0 scale."""
+        self._skip_if_mxfp4_unsupported()
+
+        # abs_max = 8 -> exact scale 8/6 = 1.333 -> stored power-of-two scale = 2.
+        # Under scale 2, [8, 3, -1, 1] map to exact e2m1 levels [4, 1.5, -0.5, 0.5].
+        x = jnp.zeros((1, 32), jnp.float32).at[0, :4].set(
+            jnp.array([8.0, 3.0, -1.0, 1.0], jnp.float32))
+        tensor_q, scale = quantize_tensor_to_mxfp4_packed(x)
+        dequantized = dequantize_tensor_from_mxfp4_packed(
+            tensor_q, scale, out_dtype=jnp.float32)
+        self.assertAllClose(dequantized[0, :4], x[0, :4], rtol=0.0, atol=0.0)
+
+        # abs_max = 9 -> stored scale 2 -> 9/2 = 4.5 -> nearest e2m1 is 4 -> 8.0
+        # (before the fix this returned 6.0).
+        x9 = jnp.zeros((1, 32), jnp.float32).at[0, 0].set(9.0)
+        t9, s9 = quantize_tensor_to_mxfp4_packed(x9)
+        d9 = dequantize_tensor_from_mxfp4_packed(t9, s9, out_dtype=jnp.float32)
+        self.assertEqual(float(d9[0, 0]), 8.0)
+
+    @parameterized.product(
+        axis=[-1, 0, (0, 1)],
+        in_dtype=[jnp.bfloat16, jnp.float32],
+    )
+    def test_mxfp4_no_scale_shrinkage(self, axis, in_dtype):
+        """Regression test for #3986: no up-to-2x magnitude shrinkage on normal data."""
+        self._skip_if_mxfp4_unsupported()
+
+        original = jax.random.normal(jax.random.key(0), (128, 128, 128),
+                                     in_dtype)
+        tensor_q, scale = quantize_tensor_to_mxfp4_packed(original, axis)
+        dequantized = dequantize_tensor_from_mxfp4_packed(
+            tensor_q, scale, axis, out_dtype=jnp.float32)
+        orig_f32 = original.astype(jnp.float32)
+
+        mag_ratio = float(
+            jnp.abs(dequantized).mean() / jnp.abs(orig_f32).mean())
+        rmse = float(jnp.sqrt(jnp.mean((dequantized - orig_f32)**2)))
+
+        self.assertGreater(mag_ratio, 0.98)
+        self.assertLess(mag_ratio, 1.02)
+        self.assertLess(rmse, 0.15)
+
+    def test_mxfp4_zero_and_tiny_blocks(self):
+        """All-zero, tiny subnormal, and mixed subnormal+zero blocks stay finite."""
+        self._skip_if_mxfp4_unsupported()
+
+        zeros = jnp.zeros((2, 32), jnp.float32)
+        tz, sz = quantize_tensor_to_mxfp4_packed(zeros)
+        dz = dequantize_tensor_from_mxfp4_packed(tz, sz, out_dtype=jnp.float32)
+        self.assertAllClose(dz, zeros, rtol=0.0, atol=0.0)
+
+        tiny = jnp.full((1, 32), 1e-40, jnp.float32)
+        tt, st = quantize_tensor_to_mxfp4_packed(tiny)
+        dt = dequantize_tensor_from_mxfp4_packed(tt, st, out_dtype=jnp.float32)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(dt))))
+        self.assertLess(float(jnp.max(jnp.abs(dt))), 1e-30)
+
+        # Regression: mixed subnormal + zero block must not produce 0 * inf = NaN
+        # in either pow2_scale=True (MXFP4) or pow2_scale=False (e.g. FP8).
+        mixed = jnp.zeros((1, 32), jnp.float32).at[0, 0].set(1e-40)
+        tm, sm = quantize_tensor_to_mxfp4_packed(mixed)
+        dm = dequantize_tensor_from_mxfp4_packed(tm, sm, out_dtype=jnp.float32)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(dm))))
+        self.assertLess(float(jnp.max(jnp.abs(dm))), 1e-30)
+
+        q_fp8, s_fp8 = quantize_tensor(jnp.float8_e4m3fn, mixed, axis=-1)
+        d_fp8 = dequantize_tensor(q_fp8, s_fp8, axis=-1, out_dtype=jnp.float32)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(d_fp8))))
+        self.assertAllClose(d_fp8, jnp.zeros_like(mixed), rtol=0.0, atol=0.0)
 
     @parameterized.product(dtype=[jnp.float8_e4m3fn, jnp.int8],
                            axis=[None, -1, 1, (0, 1)])
