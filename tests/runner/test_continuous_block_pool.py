@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from vllm.v1.core.block_pool import BlockPool
+
 from tpu_inference.runner.continuous_block_pool import ContinuousFreeQueue
 
 
@@ -134,3 +136,59 @@ def test_append_merges_intervals():
     # Merge right
     queue.append_n([blocks[6]])
     assert queue.intervals == [(2, 7)]
+
+
+def test_prepend_merges_intervals():
+    blocks = [MockKVCacheBlock(i) for i in range(10)]
+    queue = ContinuousFreeQueue(blocks)
+    queue.popleft()  # null block
+
+    alloc = queue.popleft_n(4)
+    assert [b.block_id for b in alloc] == [1, 2, 3, 4]
+    assert queue.intervals == [(5, 9)]
+
+    queue.prepend_n(alloc[2:])
+    assert queue.num_free_blocks == 7
+    assert queue.intervals == [(3, 9)]
+
+    # Already free blocks are ignored, as in append_n.
+    queue.prepend_n([blocks[3], blocks[1]])
+    assert queue.num_free_blocks == 8
+    assert queue.intervals == [(1, 1), (3, 9)]
+
+    queue.prepend_n([])
+    assert queue.num_free_blocks == 8
+
+
+def _block_pool_with_continuous_queue(num_blocks, enable_caching):
+    # Same swap that core_tpu.py does for the disaggregated engines.
+    pool = BlockPool(num_gpu_blocks=num_blocks,
+                     enable_caching=enable_caching,
+                     hash_block_size=16)
+    pool.free_block_queue = ContinuousFreeQueue(pool.blocks)
+    pool.null_block = pool.free_block_queue.popleft()
+    pool.null_block.is_null = True
+    return pool
+
+
+def test_block_pool_free_blocks_round_trip():
+    for enable_caching in (False, True):
+        pool = _block_pool_with_continuous_queue(16, enable_caching)
+        assert pool.null_block.block_id == 0
+        assert pool.get_num_free_blocks() == 15
+
+        first = pool.get_new_blocks(4)
+        assert [b.block_id for b in first] == [1, 2, 3, 4]
+        second = pool.get_new_blocks(1)
+        assert [b.block_id for b in second] == [15]
+        assert pool.get_num_free_blocks() == 10
+
+        # Uncached blocks go through prepend_n.
+        pool.free_blocks(first)
+        assert pool.get_num_free_blocks() == 14
+        pool.free_blocks(second)
+        assert pool.get_num_free_blocks() == 15
+        assert pool.free_block_queue.intervals == [(1, 15)]
+
+        again = pool.get_new_blocks(15)
+        assert [b.block_id for b in again] == list(range(1, 16))
