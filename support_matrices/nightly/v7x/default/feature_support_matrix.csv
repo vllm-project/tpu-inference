@@ -2,6 +2,8 @@ Feature,CorrectnessTest,PerformanceTest
 "Chunked Prefill",✅ Passing,✅ Passing
 "Collective Communication Matmul",❓ Untested,❓ Untested
 "DCN-based P/D disaggregation",❓ Untested,❓ Untested
+"DP",❓ Untested,❓ Untested
+"EP",❓ Untested,❓ Untested
 "Group sampling prefix cache",❓ Untested,❓ Untested
 "KV Cache Offload",❓ Untested,❓ Untested
 "LoRA_Torch",❓ Untested,❓ Untested
@@ -10,6 +12,7 @@ Feature,CorrectnessTest,PerformanceTest
 "Out-of-tree model support",❓ Untested,❓ Untested
 "PP",❓ Untested,❓ Untested
 "Prefix Caching",✅ Passing,✅ Passing
+"SP",❓ Untested,❓ Untested
 "Single Program Multi Data",✅ Passing,✅ Passing
 "Speculative Decoding: DFlash",❓ Untested,❓ Untested
 "Speculative Decoding: Eagle3",❓ Untested,❓ Untested
