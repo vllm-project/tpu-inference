@@ -65,6 +65,11 @@ export JAX_PLATFORMS=""
 # Ray addresses the chips; in a pod the metadata server would describe the node
 # rather than the workload.
 export TPU_SKIP_MDS_QUERY=1
+# Newer Ray turns token authentication on by default, and `ray start --head`
+# then refuses to run without a token present on every node. The cluster lives
+# only inside this JobSet's pods, so keep the pre-token behaviour rather than
+# distributing a secret between hosts. Older Ray ignores the variable.
+export RAY_AUTH_MODE=disabled
 
 RAY_PORT=6379
 
