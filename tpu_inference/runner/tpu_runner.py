@@ -1385,11 +1385,12 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         # --limit-mm-per-prompt '{"image": 0, "video": 0}'
         disable_mm_from_limits = False
         if self.model_config.is_multimodal_model:
-            mm_limits = self.model_config.multimodal_config.limit_per_prompt
+            mm_config = self.model_config.multimodal_config
             disable_mm_from_limits = runner_utils.mm_disabled_by_limits(
-                self.model_config.multimodal_config)
+                mm_config)
 
             if disable_mm_from_limits:
+                mm_limits = mm_config.limit_per_prompt
                 logger.warning(
                     f"Disabling multi-modality for model because limits are set to 0. {mm_limits=}"
                 )

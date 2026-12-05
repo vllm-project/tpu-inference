@@ -48,8 +48,8 @@ from tpu_inference.runner.mm_encoder_jit_manager import (
 
 def _make_vllm_config(budgets=None, max_vision_items=0, mm_config=None):
     model_config = ModelConfig(dtype=torch.bfloat16)
-    model_config.multimodal_config = mm_config or MultiModalConfig(
-        limit_per_prompt={"video": 0})
+    model_config.multimodal_config = (MultiModalConfig(
+        limit_per_prompt={"video": 0}) if mm_config is None else mm_config)
     return VllmConfig(
         model_config=model_config,
         compilation_config=CompilationConfig(
@@ -352,8 +352,6 @@ class TestMMEncoderJITManagerInit:
 
     def test_maybe_create_supports_capture_axes(self):
         """Models with capture_axes (such as Gemma-4) should successfully create MMEncoderJITManager."""
-        from tpu_inference.runner.mm_encoder_jit_manager import \
-            maybe_create_mm_encoder_jit_manager
 
         class _ModelWithAxes(_DummyModel):
 
@@ -378,10 +376,17 @@ class TestMMEncoderJITManagerInit:
             for ax in (70, 140):
                 assert (b, (ax, )) in mgr.budget_templates
 
-    def test_maybe_create_disabled_warns_for_supported_model(self):
+    @pytest.mark.parametrize(
+        "mm_config",
+        [
+            MultiModalConfig(),
+            MultiModalConfig(limit_per_prompt={"image": 2}),
+        ],
+        ids=["default_limits", "explicit_image_limit"],
+    )
+    def test_maybe_create_disabled_warns_for_supported_model(self, mm_config):
         """cudagraph_mm_encoder off + supported model: no manager, warn."""
-        vllm_config = _make_vllm_config(mm_config=MultiModalConfig(
-            limit_per_prompt={"image": 2}))
+        vllm_config = _make_vllm_config(mm_config=mm_config)
         assert not vllm_config.compilation_config.cudagraph_mm_encoder
         with mock_patch(_WARNING_ONCE) as warn:
             mgr = maybe_create_mm_encoder_jit_manager(
@@ -401,6 +406,7 @@ class TestMMEncoderJITManagerInit:
         "no_multimodal_config",
         "language_model_only",
         "all_limits_zero",
+        "video_limit_zero_only",
         "no_budgeted_modality",
         "budgeted_modality_limit_zero",
         "config_raises",
@@ -417,6 +423,10 @@ class TestMMEncoderJITManagerInit:
                 "image": 0,
                 "video": 0
             })
+        elif case == "video_limit_zero_only":
+            # Single-modality limit=0 disables multimodality in vLLM/TPU runner
+            # even though get_limit_per_prompt("image") still returns 999.
+            mm_config = MultiModalConfig(limit_per_prompt={"video": 0})
         elif case == "budgeted_modality_limit_zero":
             # Video is allowed, but the model only budgets images.
             mm_config = MultiModalConfig(limit_per_prompt={
@@ -429,17 +439,13 @@ class TestMMEncoderJITManagerInit:
         if case == "enforce_eager":
             vllm_config.model_config.enforce_eager = True
 
-        model = _DummyModel()
+        model = _DummyModelSpy()
         if case == "unsupported_model":
             model = object()
         elif case == "no_budgeted_modality":
             model = _DummyModelNoModalities()
         elif case == "config_raises":
             model = _DummyModelConfigRaises()
-        elif case == "all_limits_zero":
-            # The encoder tower is not built, so the budget config must not
-            # be queried.
-            model = _DummyModelNoTower()
 
         with mock_patch(_WARNING_ONCE) as warn:
             mgr = maybe_create_mm_encoder_jit_manager(
@@ -450,6 +456,16 @@ class TestMMEncoderJITManagerInit:
             )
         assert mgr is None
         warn.assert_not_called()
+        if case in {
+                "no_multimodal_config",
+                "language_model_only",
+                "all_limits_zero",
+                "video_limit_zero_only",
+                "enforce_eager",
+        }:
+            # Early guards must return before querying the encoder budget
+            # config (for text-only limits, the encoder tower is not built).
+            assert model.config_calls == 0
 
 
 _WARNING_ONCE = ("tpu_inference.runner.mm_encoder_jit_manager.logger."
@@ -465,11 +481,15 @@ class _DummyModelNoModalities(_DummyModel):
         return cfg
 
 
-class _DummyModelNoTower(_DummyModel):
-    """Text-only deployment: the encoder tower was skipped at load time."""
+class _DummyModelSpy(_DummyModel):
+    """Records calls to ``get_encoder_cudagraph_config`` without raising."""
+
+    def __init__(self):
+        self.config_calls = 0
 
     def get_encoder_cudagraph_config(self):
-        raise AttributeError("encoder tower not loaded")
+        self.config_calls += 1
+        return super().get_encoder_cudagraph_config()
 
 
 class _DummyModelConfigRaises(_DummyModel):
