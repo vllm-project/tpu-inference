@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""gdn_attention_v3_test's GDNAttentionTest on the flywheel_tpu GDN kernel."""
+"""gdn_attention_test's GDNAttentionTest on the flywheel_tpu GDN kernel."""
 
 from unittest import mock
 
@@ -20,7 +20,7 @@ import jax.numpy as jnp
 from absl.testing import absltest
 from flywheel_tpu.linear_attention.gdn import wrapper as flywheel_gdn
 
-from tests.kernels import gdn_attention_v3_test
+from tests.kernels import gdn_attention_test
 
 
 def fused_conv1d_gdn(qkv: jax.Array, *args, **kwargs):
@@ -30,14 +30,14 @@ def fused_conv1d_gdn(qkv: jax.Array, *args, **kwargs):
                                          **kwargs)
 
 
-class FlywheelGDNAttentionTest(gdn_attention_v3_test.GDNAttentionTest):
-    """Every GDN v3 case, reference and tolerance, with the kernel swapped."""
+class FlywheelGDNAttentionTest(gdn_attention_test.GDNAttentionTest):
+    """Every GDN case, reference and tolerance, with the kernel swapped."""
 
     def setUp(self):
         super().setUp()
         self.enter_context(
-            mock.patch.object(gdn_attention_v3_test.wrapper,
-                              "fused_conv1d_gdn", fused_conv1d_gdn))
+            mock.patch.object(gdn_attention_test, "fused_conv1d_gdn",
+                              fused_conv1d_gdn))
 
 
 if __name__ == "__main__":
