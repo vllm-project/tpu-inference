@@ -8,7 +8,7 @@ import os
 
 import numpy as np
 import torch
-from numba import get_num_threads, jit, njit, prange, set_num_threads
+from numba import config, get_num_threads, jit, njit, prange, set_num_threads
 from vllm.config import VllmConfig
 
 
@@ -39,7 +39,6 @@ class NgramProposer:
         # Threshold of total number of tokens in the batch to enable
         # multi-threading in numba batch propose.
         self.num_tokens_threshold = 8192
-        tp_size = vllm_config.parallel_config.tensor_parallel_size
         cpu_count = os.cpu_count()
         # Max number of threads for numba parallel processing.
         if cpu_count:
@@ -48,12 +47,14 @@ class NgramProposer:
             # Cap the number of threads to 8 to avoid using too many threads
             # since other components like frontend (incl tokenization)
             # and Structured Outputs also use multiple threads.
-            # TODO(ekagra-ranjan): bump up the cap from 1 to 8
-            # when TP parallelization for ngram is implemented.
-            self.num_numba_thread_available = min(1, (cpu_count // 2))
-            # Divide by tp_size to ensure each tensor parallel rank
-            # has some threads since all ranks will run this.
-            self.num_numba_thread_available //= tp_size
+            # Numba rejects more threads than it was started with.
+            num_threads = min(8, cpu_count // 2, config.NUMBA_NUM_THREADS)
+            # Tensor parallelism runs inside one process on TPU, so it does
+            # not put more proposers on the host. Multi-process data
+            # parallelism does: each DP rank is an engine process with its
+            # own proposer, so the ranks share the threads.
+            num_threads //= vllm_config.parallel_config.data_parallel_size
+            self.num_numba_thread_available = max(1, num_threads)
         else:
             self.num_numba_thread_available = 1
 
@@ -100,7 +101,7 @@ class NgramProposer:
                 token IDs for the corresponding request.
 
         """
-        draft_token_ids: list[list[int]] = []
+        draft_token_ids: list[list[int]] = [[] for _ in range(num_requests)]
 
         # Only run batch propose if there are requests needing ngram proposals.
         # avoid calling numba function with empty list which causes error
@@ -134,12 +135,11 @@ class NgramProposer:
             # Restore original number of threads.
             set_num_threads(original_num_numba_threads)
 
-        for i in range(num_requests):
-            if i in valid_ngram_requests and self.valid_ngram_num_drafts[i] > 0:
-                draft_token_ids.append(self.valid_ngram_draft[
-                    i, :self.valid_ngram_num_drafts[i]].tolist())
-            else:
-                draft_token_ids.append([])
+        for i in valid_ngram_requests:
+            num_drafts = self.valid_ngram_num_drafts[i]
+            if num_drafts > 0:
+                draft_token_ids[i] = self.valid_ngram_draft[
+                    i, :num_drafts].tolist()
 
         return draft_token_ids
 
