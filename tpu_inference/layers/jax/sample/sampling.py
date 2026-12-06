@@ -47,6 +47,8 @@ _SAMPLING_EPS = 1e-5
 
 # Largest chunk size the top-k prefilter tries.
 _MAX_PREFILTER_CHUNK = 256
+# Empirical v6e/TPU crossover where chunked prefilter outperforms lax.top_k.
+_AUTO_TOPK_PREFILTER_MIN_LOGITS = 8193
 
 
 def _distributed_sampling_max_top_k() -> int:
@@ -100,16 +102,24 @@ def _can_sample_distributed(
     if tpu_sampling_metadata.distributed_sampling_supported is not None:
         return tpu_sampling_metadata.distributed_sampling_supported
     is_greedy = tpu_sampling_metadata.temperature < _SAMPLING_EPS
-    supported = (
-        (tpu_sampling_metadata.top_k > 0) &
-        (tpu_sampling_metadata.top_k <= _distributed_sampling_max_top_k()) &
-        (tpu_sampling_metadata.top_p > 0.0))
+    max_top_k = _distributed_sampling_max_top_k()
+    has_topk = ((tpu_sampling_metadata.top_k > 0)
+                & (tpu_sampling_metadata.top_k <= max_top_k))
+    has_topp_only = ((tpu_sampling_metadata.top_k <= 0)
+                     & (tpu_sampling_metadata.top_p < 1.0))
+    supported = (has_topk | has_topp_only) & (tpu_sampling_metadata.top_p
+                                              > 0.0)
     return jnp.all(is_greedy | supported)
 
 
-def _topk_prefilter_enabled() -> bool:
-    """Whether distributed sampling uses the top-k prefilter (opt-in)."""
-    return envs.ENABLE_TOPK_PREFILTER
+def _topk_prefilter_enabled(num_values: Optional[int] = None) -> bool:
+    """Whether candidate sampling uses the chunked top-k prefilter."""
+    override = envs.ENABLE_TOPK_PREFILTER
+    if override is not None:
+        return bool(override)
+    if num_values is None:
+        return False
+    return num_values >= _AUTO_TOPK_PREFILTER_MIN_LOGITS
 
 
 def _topk_prefilter_chunk(num_values: int, k: int) -> int:
@@ -185,7 +195,7 @@ def _topp_mask_sorted(values: jax.Array, top_p: jax.Array,
 def _shard_topk_candidates(values: jax.Array,
                            k: int) -> tuple[jax.Array, jax.Array]:
     """Each vocab shard's top-k candidates, in descending order."""
-    if _topk_prefilter_enabled():
+    if _topk_prefilter_enabled(values.shape[-1]):
         return _prefiltered_top_k(values, k)
     return lax.top_k(values, k)
 
@@ -327,11 +337,43 @@ def _apply_sampling_transforms_microbatched(
     return processed_logits.reshape(logits.shape)
 
 
+def _compute_logsumexp(
+    local_logits: jax.Array,
+    safe_temperature: jax.Array,
+    vocab_axes: tuple[str, ...],
+) -> tuple[jax.Array, jax.Array]:
+    """Computes full-vocabulary (global_max, global_sum_exp) of scaled logits."""
+    scaled_logits = local_logits.astype(jnp.float32) / safe_temperature[:,
+                                                                        None]
+    local_max = jnp.max(scaled_logits, axis=-1)
+    global_max = lax.pmax(local_max, vocab_axes) if vocab_axes else local_max
+    local_sum_exp = jnp.sum(jnp.exp(scaled_logits - global_max[:, None]),
+                            axis=-1)
+    global_sum_exp = (lax.psum(local_sum_exp, vocab_axes)
+                      if vocab_axes else local_sum_exp)
+    return global_max, global_sum_exp
+
+
+def _apply_candidate_topp(
+    candidate_values: jax.Array,
+    top_p: jax.Array,
+    needs_top_p: bool,
+) -> jax.Array:
+    """Applies top-p masking over post-top-k candidates when needed."""
+    if not needs_top_p:
+        return candidate_values
+    if envs.ENABLE_TOPK_PREFILTER is not False:
+        return _topp_mask_sorted(candidate_values, top_p, -1e12)
+    return topp_mask(candidate_values, top_p, replace_val=-1e12)
+
+
 def _merge_topk_candidates(
     candidate_values: jax.Array,
     candidate_ids: jax.Array,
     top_k: jax.Array,
     top_p: jax.Array,
+    needs_top_p: bool = True,
+    single_shard_sorted: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Applies exact threshold top-k and top-p to gathered candidates.
 
@@ -341,26 +383,71 @@ def _merge_topk_candidates(
     global threshold, because that shard may have omitted more qualifying
     values.
     """
-    candidates_per_shard = _distributed_sampling_candidates_per_shard()
-    if candidate_values.shape[-1] % candidates_per_shard != 0:
-        raise ValueError("Candidate dimension must contain complete shards")
-    global_topk, _ = lax.top_k(candidate_values,
-                               _distributed_sampling_max_top_k())
+    max_top_k = _distributed_sampling_max_top_k()
+    if single_shard_sorted:
+        if candidate_values.shape[-1] < max_top_k + 1:
+            raise ValueError("Single-shard candidate dimension too small")
+        global_topk = candidate_values[:, :max_top_k]
+        # Single-shard candidates are already sorted descending, so the extra
+        # element at the end bounds every omitted token in the vocabulary.
+        shard_tails = candidate_values[:, -1:]
+    else:
+        candidates_per_shard = _distributed_sampling_candidates_per_shard()
+        if candidate_values.shape[-1] % candidates_per_shard != 0:
+            raise ValueError(
+                "Candidate dimension must contain complete shards")
+        global_topk, _ = lax.top_k(candidate_values, max_top_k)
+        shard_candidates = candidate_values.reshape(candidate_values.shape[0],
+                                                    -1, candidates_per_shard)
+        # Each shard's candidates are sorted in descending order, so the last one
+        # is the smallest.
+        shard_tails = shard_candidates[:, :, -1]
+
     threshold = jnp.take_along_axis(global_topk, top_k[:, None] - 1,
                                     axis=-1)[:, 0]
-    shard_candidates = candidate_values.reshape(candidate_values.shape[0], -1,
-                                                candidates_per_shard)
-    # Each shard's candidates are sorted in descending order, so the last one
-    # is the smallest.
-    shard_tails = shard_candidates[:, :, -1]
     incomplete = jnp.any(shard_tails >= threshold[:, None], axis=-1)
     topk_values = jnp.where(candidate_values >= threshold[:, None],
                             candidate_values, -1e12)
-    if _topk_prefilter_enabled():
-        filtered_values = _topp_mask_sorted(topk_values, top_p, -1e12)
-    else:
-        filtered_values = topp_mask(topk_values, top_p, replace_val=-1e12)
+    filtered_values = _apply_candidate_topp(topk_values, top_p, needs_top_p)
     return filtered_values, candidate_ids, incomplete
+
+
+def _filter_topp_only_candidates(
+    candidate_values: jax.Array,
+    top_p: jax.Array,
+    global_max: jax.Array,
+    global_sum_exp: jax.Array,
+    candidates_per_shard: int,
+    single_shard_sorted: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Applies exact full-vocab-normalized top-p masking to candidates.
+
+    A row is incomplete when candidate mass falls short of `top_p` or when any
+    vocab shard's tail candidate reaches the cutoff threshold, indicating an
+    omitted vocabulary token could belong to or exceed the nucleus.
+    """
+    if single_shard_sorted:
+        sorted_values = candidate_values
+        shard_tails = candidate_values[:, -1:]
+    else:
+        shard_candidates = candidate_values.reshape(candidate_values.shape[0],
+                                                    -1, candidates_per_shard)
+        shard_tails = shard_candidates[:, :, -1]
+        sorted_values = -lax.sort(-candidate_values,
+                                  dimension=candidate_values.ndim - 1)
+
+    cand_probs = (jnp.exp(sorted_values - global_max[:, None]) /
+                  global_sum_exp[:, None])
+    cumulative = jnp.cumsum(cand_probs, axis=-1)
+    cutoff = jnp.sum(cumulative < top_p[:, None], axis=-1, keepdims=True)
+    cutoff = jnp.minimum(cutoff, sorted_values.shape[-1] - 1)
+    threshold = jnp.take_along_axis(sorted_values, cutoff, axis=-1)
+
+    incomplete = (cumulative[:, -1] < top_p) | jnp.any(
+        shard_tails >= threshold, axis=-1)
+    filtered_values = jnp.where(candidate_values >= threshold,
+                                candidate_values, -1e12)
+    return filtered_values, incomplete
 
 
 def _distributed_topk_sample(
@@ -370,16 +457,20 @@ def _distributed_topk_sample(
     temperature: jax.Array,
     top_k: jax.Array,
     top_p: jax.Array,
+    needs_top_k: bool = True,
+    needs_top_p: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
-    """Samples from the exact requested global top-k using sharded candidates.
+    """Samples from the exact requested global filters using sharded candidates.
 
     Every TP shard contributes a static number of local candidates. The
-    requested global top-k value is used as a dynamic threshold so all boundary
-    ties are retained. Callers fall back if a shard may have omitted additional
-    values at that threshold.
+    requested global top-k (or full-vocab normalized top-p) threshold retains all
+    boundary ties. On single-vocab-shard meshes, each shard already holds the
+    full vocabulary so only `max_top_k + 1` sorted candidates are needed without
+    `all_gather` or a second `top_k`. Callers fall back if a shard may have
+    omitted additional qualifying values.
 
     Returns sampled global token IDs and a replicated scalar indicating that
-    the gathered candidates may not contain the complete top-k tie group.
+    the gathered candidates may be incomplete.
     """
     vocab_axes = tuple(
         axis for axis in _mesh_axes(mesh, ShardingAxisName.MLP_TENSOR)
@@ -391,15 +482,23 @@ def _distributed_topk_sample(
     if logits.shape[0] % batch_shards != 0:
         batch_axes = ()
 
-    def local_sample(local_logits, local_temperature):
-        candidates_per_shard = _distributed_sampling_candidates_per_shard()
+    single_shard = not vocab_axes
+    max_top_k = _distributed_sampling_max_top_k()
+    candidates_per_shard = (max_top_k + 1 if single_shard else
+                            _distributed_sampling_candidates_per_shard())
+
+    if needs_top_k and needs_top_p:
+        has_topp_only = jnp.any((top_k <= 0) & (top_p < 1.0)
+                                & (temperature >= _SAMPLING_EPS))
+    else:
+        has_topp_only = jnp.array(False)
+
+    def local_sample(local_logits, local_temperature, need_lse):
         local_vocab_size = local_logits.shape[-1]
         if local_vocab_size < candidates_per_shard:
             raise ValueError(
                 "Distributed top-k sampling requires at least "
                 f"{candidates_per_shard} logits per vocabulary shard")
-
-        shard_index = lax.axis_index(vocab_axes)
 
         # Greedy rows do not consume the categorical result. A safe positive
         # temperature avoids reversing their candidate ordering.
@@ -415,38 +514,108 @@ def _distributed_topk_sample(
         # Division by a positive float32 is monotone non-decreasing, so scaling
         # only the selected per-shard candidates preserves the top-k value
         # multiset (ties introduced by rounding are handled on scaled values in
-        # `_merge_topk_candidates`).
+        # `_merge_topk_candidates` / `_filter_topp_only_candidates`).
         raw_values, local_ids = _shard_topk_candidates(local_logits,
                                                        candidates_per_shard)
         local_values = raw_values / safe_temperature[:, None]
-        local_ids = (local_ids + shard_index * local_vocab_size).astype(
-            jnp.int32)
 
-        candidate_values = lax.all_gather(
-            local_values,
-            vocab_axes,
-            axis=-1,
-            tiled=True,
-        )
-        candidate_ids = lax.all_gather(
-            local_ids,
-            vocab_axes,
-            axis=-1,
-            tiled=True,
-        )
-        return candidate_values, candidate_ids
+        if vocab_axes:
+            shard_index = lax.axis_index(vocab_axes)
+            local_ids = (local_ids + shard_index * local_vocab_size).astype(
+                jnp.int32)
+            candidate_values = lax.all_gather(
+                local_values,
+                vocab_axes,
+                axis=-1,
+                tiled=True,
+            )
+            candidate_ids = lax.all_gather(
+                local_ids,
+                vocab_axes,
+                axis=-1,
+                tiled=True,
+            )
+        else:
+            candidate_values = local_values
+            candidate_ids = local_ids.astype(jnp.int32)
 
-    candidate_values, candidate_ids = jax.shard_map(
+        if not needs_top_p:
+            zero = jnp.zeros_like(safe_temperature)
+            return candidate_values, candidate_ids, zero, zero
+
+        def compute_lse(_):
+            return _compute_logsumexp(local_logits, safe_temperature,
+                                      vocab_axes)
+
+        if not needs_top_k:
+            global_max, global_sum_exp = compute_lse(None)
+        else:
+
+            def zero_lse(_):
+                zero = jnp.zeros_like(safe_temperature)
+                return zero, jnp.ones_like(safe_temperature)
+
+            global_max, global_sum_exp = lax.cond(need_lse, compute_lse,
+                                                  zero_lse, None)
+
+        return candidate_values, candidate_ids, global_max, global_sum_exp
+
+    candidate_values, candidate_ids, global_max, global_sum_exp = jax.shard_map(
         local_sample,
         mesh=mesh,
-        in_specs=(P(batch_axes, vocab_axes), P(batch_axes)),
-        out_specs=(P(batch_axes, None), P(batch_axes, None)),
+        in_specs=(P(batch_axes, vocab_axes), P(batch_axes), P()),
+        out_specs=(P(batch_axes, None), P(batch_axes,
+                                          None), P(batch_axes), P(batch_axes)),
         check_vma=False,
-    )(logits, temperature)
+    )(logits, temperature, has_topp_only)
 
-    safe_top_k = jnp.clip(top_k, 1, _distributed_sampling_max_top_k())
-    filtered_values, candidate_ids, incomplete = _merge_topk_candidates(
-        candidate_values, candidate_ids, safe_top_k, top_p)
+    safe_top_k = jnp.clip(top_k, 1, max_top_k)
+    if needs_top_k:
+        filtered_values, candidate_ids, incomplete = _merge_topk_candidates(
+            candidate_values,
+            candidate_ids,
+            safe_top_k,
+            top_p,
+            needs_top_p=needs_top_p,
+            single_shard_sorted=single_shard,
+        )
+        if needs_top_p:
+
+            def apply_mixed_topp_only(_):
+                topp_filtered, topp_incomplete = _filter_topp_only_candidates(
+                    candidate_values,
+                    top_p,
+                    global_max,
+                    global_sum_exp,
+                    candidates_per_shard,
+                    single_shard_sorted=single_shard,
+                )
+                is_topp_only = (top_k <= 0) & (top_p < 1.0)
+                return (
+                    jnp.where(is_topp_only[:, None], topp_filtered,
+                              filtered_values),
+                    jnp.where(is_topp_only, topp_incomplete, incomplete),
+                )
+
+            filtered_values, incomplete = lax.cond(
+                has_topp_only,
+                apply_mixed_topp_only,
+                lambda _: (filtered_values, incomplete),
+                None,
+            )
+    elif needs_top_p:
+        filtered_values, incomplete = _filter_topp_only_candidates(
+            candidate_values,
+            top_p,
+            global_max,
+            global_sum_exp,
+            candidates_per_shard,
+            single_shard_sorted=single_shard,
+        )
+    else:
+        filtered_values = candidate_values
+        incomplete = jnp.ones(candidate_values.shape[0], dtype=jnp.bool_)
+
     incomplete = jnp.logical_and(incomplete, temperature >= _SAMPLING_EPS)
     sampled_positions = jax.random.categorical(rng, filtered_values)
     sampled_ids = jnp.take_along_axis(candidate_ids,
@@ -473,6 +642,8 @@ def sample(
             tpu_sampling_metadata._cache_collision_dummy)
 
     use_distributed_candidates = (allow_distributed_sampling
+                                  and (tpu_sampling_metadata.needs_top_k
+                                       or tpu_sampling_metadata.needs_top_p)
                                   and _distributed_sampling_fits(
                                       mesh, logits.shape[-1]))
     batch_data_axes = _mesh_axes(mesh, ShardingAxisName.ATTN_DATA)
@@ -514,6 +685,8 @@ def sample(
                         tpu_sampling_metadata.temperature,
                         tpu_sampling_metadata.top_k,
                         tpu_sampling_metadata.top_p,
+                        needs_top_k=tpu_sampling_metadata.needs_top_k,
+                        needs_top_p=tpu_sampling_metadata.needs_top_p,
                     ))
 
                 def use_candidate_result(_):

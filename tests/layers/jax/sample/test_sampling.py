@@ -27,7 +27,7 @@ from jax.sharding import PartitionSpec as P
 from vllm.v1.outputs import LogprobsTensors
 
 from tpu_inference import envs
-from tpu_inference.layers.common.binary_search import topp_mask
+from tpu_inference.layers.common.binary_search import topk_mask, topp_mask
 from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
                                                   ShardingAxisName,
                                                   ShardingAxisNameBase)
@@ -410,6 +410,184 @@ class TestSampling:
         expected_values, expected_ids = jax.lax.top_k(values, 128)
         np.testing.assert_array_equal(top_values, expected_values)
         np.testing.assert_array_equal(top_ids, expected_ids)
+
+    @pytest.mark.parametrize("num_values,expected_prefilter", [
+        (8192, False),
+        (16384, True),
+    ])
+    def test_shard_topk_candidates_auto_threshold(self, num_values,
+                                                  expected_prefilter):
+        values = jax.random.normal(jax.random.key(15), (4, num_values),
+                                   dtype=jnp.float32)
+        with mock.patch.object(envs, "ENABLE_TOPK_PREFILTER",
+                               None), mock.patch.object(
+                                   sampling,
+                                   "_prefiltered_top_k",
+                                   wraps=_prefiltered_top_k) as prefilter:
+            top_values, _ = _shard_topk_candidates(values, 65)
+        assert prefilter.called == expected_prefilter
+        expected_values, _ = jax.lax.top_k(values, 65)
+        np.testing.assert_array_equal(top_values, expected_values)
+
+    def test_single_shard_distributed_topk_and_topp_only(self):
+        device = jax.devices()[0]
+        mesh = Mesh(np.array([[device]]), ("data", "model"))
+        vocab_size = 16384
+        batch_size = 4
+
+        peaked_logits = jax.random.normal(jax.random.key(29),
+                                          (batch_size, vocab_size),
+                                          dtype=jnp.float32) * 0.5
+        # Give each row 6 dominant tokens (~98% mass) so top-p <= 0.95 stays
+        # inside the candidate set while top_k=0 rows still test full-vocab
+        # normalization.
+        peaked_logits = peaked_logits.at[:, :6].add(14.0)
+
+        cases = [
+            # Standard top-k + top-p
+            ([20, 32, 64, 1], [0.95, 0.9, 1.0, 0.8], True, True),
+            # Top-k only (skips top-p mask)
+            ([10, 20, 50, 64], [1.0, 1.0, 1.0, 1.0], True, False),
+            # Pure top-p only (top_k <= 0, top_p < 1.0)
+            ([0, -1, 0, -1], [0.9, 0.95, 0.8, 0.5], False, True),
+            # Mixed top-k and top-p-only rows
+            ([20, 0, 10, -1], [0.95, 0.9, 1.0, 0.85], True, True),
+        ]
+        temp = jnp.array([0.8, 1.0, 0.7, 1.2], dtype=jnp.float32)
+
+        for top_k_vals, top_p_vals, needs_top_k, needs_top_p in cases:
+            top_k = jnp.array(top_k_vals, dtype=jnp.int32)
+            top_p = jnp.array(top_p_vals, dtype=jnp.float32)
+            meta = TPUSupportedSamplingMetadata(
+                temperature=temp,
+                top_k=top_k,
+                top_p=top_p,
+                do_sampling=True,
+                logprobs=False,
+                needs_top_k=needs_top_k,
+                needs_top_p=needs_top_p,
+            )
+            assert bool(_can_sample_distributed(meta))
+            sampled_ids, incomplete = _distributed_topk_sample(
+                jax.random.key(3),
+                mesh,
+                peaked_logits,
+                temp,
+                top_k,
+                top_p,
+                needs_top_k=needs_top_k,
+                needs_top_p=needs_top_p,
+            )
+            assert not bool(incomplete)
+            ref = np.asarray(_apply_sampling_transforms(peaked_logits, meta))
+            chosen = ref[np.arange(batch_size), np.asarray(sampled_ids)]
+            assert np.all(chosen > -1e11)
+
+        # Single-shard top-k boundary tie across position 64 triggers fallback.
+        tied_logits = peaked_logits.at[0, :65].set(50.0)
+        _, incomplete_tie = _distributed_topk_sample(
+            jax.random.key(5),
+            mesh,
+            tied_logits,
+            temp,
+            jnp.full((batch_size, ), 64, dtype=jnp.int32),
+            jnp.ones((batch_size, ), dtype=jnp.float32),
+            needs_top_k=True,
+            needs_top_p=False,
+        )
+        assert bool(incomplete_tie)
+
+        # Structured-output -inf masked tail on top_p-only must NOT spuriously
+        # mark incomplete when allowed tokens sum to >= top_p.
+        masked_logits = jnp.full((batch_size, vocab_size),
+                                 -jnp.inf,
+                                 dtype=jnp.float32)
+        masked_logits = masked_logits.at[:, :4].set(2.0)
+        masked_ids, incomplete_masked = _distributed_topk_sample(
+            jax.random.key(7),
+            mesh,
+            masked_logits,
+            temp,
+            jnp.zeros((batch_size, ), dtype=jnp.int32),
+            jnp.full((batch_size, ), 0.9, dtype=jnp.float32),
+            needs_top_k=False,
+            needs_top_p=True,
+        )
+        assert not bool(incomplete_masked)
+        assert np.all(np.asarray(masked_ids) < 4)
+
+        # Flat high-entropy logits where top-p needs > 65 tokens triggers
+        # incomplete=True, and sample() falls back to full-vocab sampling.
+        flat_logits = jnp.zeros((batch_size, vocab_size), dtype=jnp.float32)
+        top_p_flat = jnp.full((batch_size, ), 0.95, dtype=jnp.float32)
+        _, incomplete_flat = _distributed_topk_sample(
+            jax.random.key(9),
+            mesh,
+            flat_logits,
+            temp,
+            jnp.zeros((batch_size, ), dtype=jnp.int32),
+            top_p_flat,
+            needs_top_k=False,
+            needs_top_p=True,
+        )
+        assert bool(incomplete_flat)
+        fallback_meta = TPUSupportedSamplingMetadata(
+            temperature=temp,
+            top_k=jnp.zeros((batch_size, ), dtype=jnp.int32),
+            top_p=top_p_flat,
+            do_sampling=True,
+            logprobs=False,
+            needs_top_k=False,
+            needs_top_p=True,
+        )
+        tokens_flat, _ = sample(
+            jax.random.key(9),
+            mesh,
+            flat_logits,
+            fallback_meta,
+            allow_distributed_sampling=True,
+        )
+        assert tokens_flat.shape == (batch_size, )
+
+    def test_topk_and_topp_mask_2bit_parity(self):
+        from tpu_inference.layers.common.binary_search import float32_bsearch
+
+        rng = jax.random.key(31)
+        logits = jax.random.normal(rng, (6, 256), dtype=jnp.float32) * 5.0
+        # Include ties, negative infinities (structured output), and 1D input.
+        logits = logits.at[0, :10].set(3.25)
+        logits = logits.at[1, 16:].set(-jnp.inf)
+        top_k = jnp.array([1, 5, 20, 64, 128, 256], dtype=jnp.int32)
+        top_p = jnp.array([0.2, 0.5, 0.8, 0.95, 0.99, 0.999],
+                          dtype=jnp.float32)
+
+        def ref_topk_mask(x, k):
+            cutoff = -float32_bsearch(
+                x.shape[:-1],
+                lambda t: jnp.sum(x > -t[..., None], axis=-1) >= k)
+            return jnp.where(x >= cutoff[..., None], x, -1e12)
+
+        def ref_topp_mask(x, p):
+            probs = jax.nn.softmax(x, axis=-1)
+            thresh = float32_bsearch(
+                x.shape[:-1],
+                lambda t: jnp.sum(jnp.where(probs >= t[..., None], probs, 0.0),
+                                  axis=-1) < p)
+            return jnp.where(probs >= thresh[..., None], x, -1e12)
+
+        np.testing.assert_array_equal(
+            np.asarray(topk_mask(logits, top_k, replace_val=-1e12)),
+            np.asarray(ref_topk_mask(logits, top_k)))
+        np.testing.assert_array_equal(
+            np.asarray(topp_mask(logits, top_p, replace_val=-1e12)),
+            np.asarray(ref_topp_mask(logits, top_p)))
+        # Scalar / 1D batch_shape=() coverage.
+        np.testing.assert_array_equal(
+            np.asarray(topk_mask(logits[0], top_k[2], replace_val=-1e12)),
+            np.asarray(ref_topk_mask(logits[0], top_k[2])))
+        np.testing.assert_array_equal(
+            np.asarray(topp_mask(logits[0], top_p[3], replace_val=-1e12)),
+            np.asarray(ref_topp_mask(logits[0], top_p[3])))
 
     def test_topp_mask_sorted_matches_topp_mask(self):
         logits = jax.random.normal(jax.random.key(11), (4, 256),

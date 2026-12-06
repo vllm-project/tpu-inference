@@ -161,13 +161,63 @@ def float32_bsearch(batch_shape, predicate):
     return _monotonic_int32_to_float32(result)
 
 
+def _int32_2bit_bsearch(batch_shape: Sequence[int],
+                        multi_predicate: Callable[[jnp.ndarray], jnp.ndarray]):
+    """2-bit (4-way) batched binary search over int32 values in 16 passes.
+
+    Tests 3 monotone probe thresholds per pass so callers fuse multiple threshold
+    comparisons into each pass over memory, halving HBM traffic vs 1-bit search.
+    """
+    # Map signed int32 order bijectively to unsigned uint32 by flipping bit 31.
+    sign_mask = jnp.uint32(0x80000000)
+    offsets = jnp.array([1, 2, 3], dtype=jnp.uint32)
+
+    def probe_step(shift_val, current_u32):
+        candidates_u32 = current_u32[..., None] | (offsets << shift_val)
+        candidates_i32 = (candidates_u32 ^ sign_mask).astype(jnp.int32)
+        predicate_satisfied = multi_predicate(candidates_i32)
+        num_false = jnp.sum(jnp.logical_not(predicate_satisfied),
+                            axis=-1,
+                            dtype=jnp.uint32)
+        return current_u32 | (num_false << shift_val)
+
+    # Evaluate pass 0 before `fori_loop` so `cur` inherits any sharding/varying
+    # axis types (VMA) from `multi_predicate` under `jax.shard_map` (mirroring
+    # `int32_bsearch`).
+    cur = probe_step(jnp.uint32(30), jnp.zeros(batch_shape, dtype=jnp.uint32))
+
+    def loop_body(i, current_u32):
+        return probe_step(jnp.uint32(30 - 2 * i), current_u32)
+
+    cur = lax.fori_loop(1, 16, loop_body, cur)
+    return (cur ^ sign_mask).astype(jnp.int32)
+
+
+def _float32_2bit_bsearch(batch_shape: Sequence[int],
+                          multi_predicate: Callable[[jnp.ndarray],
+                                                    jnp.ndarray]):
+    """2-bit (4-way) binary search on finite float32 numbers (16 passes)."""
+    exponent_bits = jnp.int32((1 << 31) - (1 << (31 - 8)))
+
+    def int32_multi_predicate(x):
+        x = _monotonic_int32_to_float32_bit_pattern(x)
+        is_finite = (x & exponent_bits) != exponent_bits
+        predicate_on_nonfinite = x >= 0
+        x_float32 = lax.bitcast_convert_type(x, jnp.float32)
+        return jnp.where(is_finite, multi_predicate(x_float32),
+                         predicate_on_nonfinite)
+
+    result = _int32_2bit_bsearch(batch_shape, int32_multi_predicate)
+    return _monotonic_int32_to_float32(result)
+
+
 def topk_mask(x: jnp.ndarray, k: int, replace_val: jnp.ndarray) -> jnp.ndarray:
     """Sets everything to replace_val, except the top k values per batch element.
 
-    Sharding considerations: this function does 32 reductions over the vocab_size
-    axis of the input array. To avoid excessive latency from these reductions, you
-    should ensure that the vocab_size axis is unsharded on input to this function.
-    Prefer to shard the batch axes instead.
+    Sharding considerations: this function does 16 4-way reductions over the
+    vocab_size axis of the input array. To avoid excessive latency from these
+    reductions, you should ensure that the vocab_size axis is unsharded on
+    input to this function. Prefer to shard the batch axes instead.
 
     Scratchpad memory considerations: this function is most efficient if the
     entire input array can fit in a fast memory tier. To help ensure this, you may
@@ -188,36 +238,23 @@ def topk_mask(x: jnp.ndarray, k: int, replace_val: jnp.ndarray) -> jnp.ndarray:
     x_for_loop = x
     reduce_axis = x.ndim - 1
     if x.ndim > 1:
-        # We're going to be doing 32 reductions over 'reduce_axis'. Generally,
-        # reductions over the last dimension are the most expensive, because they
-        # involve reducing across vector lanes, which is often not efficient. So
-        # we transpose the reduce_axis to be the second-last dimension, to avoid
-        # this inefficiency.
-        #
-        # Normaly the XLA compiler would automatically perform this optimization,
-        # but it doesn't yet see through loops to do so. So we do it ourselves.
+        # Reduce over the second-last dimension instead of vector lanes.
         x_for_loop = jnp.swapaxes(x_for_loop, -1, -2)
         reduce_axis = x.ndim - 2
 
-    # x: [batch..., vocab_size, batch]
-    def predicate(threshold):
-        # threshold: [batch...]
+    k_cmp = jnp.expand_dims(k, axis=-1) if jnp.ndim(k) > 0 else k
 
-        # Since we've negated, we now want a predicate that is True for small
-        # numbers and False for large numbers. The result of the bsearch is the
-        # smallest float32 for which the predicate is False.
-        threshold = -threshold
-
-        threshold = lax.expand_dims(threshold, (reduce_axis, ))
-        # threshold: [batch..., 1, last_batch]
-
-        # count_ge: [batch...]
-        count_gt = jnp.sum(x_for_loop > threshold, axis=reduce_axis)
-
-        return count_gt >= k
+    # x_for_loop: [batch..., vocab_size, batch]
+    def multi_predicate(thresholds):
+        # thresholds: [batch..., 3]
+        thresholds = -thresholds
+        thresholds = lax.expand_dims(thresholds, (reduce_axis, ))
+        count_gt = jnp.sum(x_for_loop[..., None] > thresholds,
+                           axis=reduce_axis)
+        return count_gt >= k_cmp
 
     # cutoff: [batch...]
-    cutoff = float32_bsearch(batch_shape, predicate)
+    cutoff = _float32_2bit_bsearch(batch_shape, multi_predicate)
     cutoff = -cutoff
     # cutoff: [batch..., 1]
     cutoff = lax.expand_dims(cutoff, (cutoff.ndim, ))
@@ -232,10 +269,10 @@ def topp_mask(logits: jnp.ndarray, p: float,
     probability mass is >= p. Values in this set are left as they are. All other
     values are set with `replace_val`.
 
-    Sharding considerations: this function does 33 reductions over the vocab_size
-    axis of the input array. To avoid excessive latency from these reductions, you
-    should ensure that the vocab_size axis is unsharded on input to this function.
-    Prefer to shard the batch axes instead.
+    Sharding considerations: this function does 16 4-way reductions over the
+    vocab_size axis of the input array. To avoid excessive latency from these
+    reductions, you should ensure that the vocab_size axis is unsharded on
+    input to this function. Prefer to shard the batch axes instead.
 
     Scratchpad memory considerations: this function is most efficient if the
     entire input array can fit in a fast memory tier. To help ensure this, you may
@@ -257,38 +294,23 @@ def topp_mask(logits: jnp.ndarray, p: float,
     probs_for_reduction = probs
     reduce_axis = probs_for_reduction.ndim - 1
     if probs_for_reduction.ndim > 1:
-        # We're going to be doing 33 reductions over 'reduce_axis'. Generally,
-        # reductions over the last dimension are the most expensive, because they
-        # involve reducing across vector lanes, which is often not efficient. So
-        # we transpose the reduce_axis to be the second-last dimension, to avoid
-        # this inefficiency.
         probs_for_reduction = jnp.swapaxes(probs_for_reduction, -1, -2)
         reduce_axis = probs_for_reduction.ndim - 2
 
-    # As we increase the threshold, the probability mass decreases, and the number
-    # selected decreases.
-    #
-    # We want the largest threshold with the probability mass >= p. Binary search
-    # searches for when the predicate is False, so we negate the output of the
-    # predicate, i.e. probability mass < p.
+    p_cmp = jnp.expand_dims(p, axis=-1) if jnp.ndim(p) > 0 else p
 
     # probs_for_reduction: [batch..., vocab_size, batch]
-    def predicate(threshold):
-        # threshold: [batch...]
-        threshold = lax.expand_dims(threshold, (reduce_axis, ))
-        # threshold: [batch..., 1, last_batch]
-
-        # count_ge: [batch...]
+    def multi_predicate(thresholds):
+        thresholds = lax.expand_dims(thresholds, (reduce_axis, ))
+        probs_exp = probs_for_reduction[..., None]
         probability_mass = jnp.sum(
-            jnp.where(probs_for_reduction >= threshold, probs_for_reduction,
-                      0.0),
+            jnp.where(probs_exp >= thresholds, probs_exp, 0.0),
             axis=reduce_axis,
         )
-
-        return probability_mass < p
+        return probability_mass < p_cmp
 
     # threshold: [batch...]
-    threshold = float32_bsearch(batch_shape, predicate)
+    threshold = _float32_2bit_bsearch(batch_shape, multi_predicate)
     # threshold: [batch..., 1]
     threshold = lax.expand_dims(threshold, (threshold.ndim, ))
     return jnp.where(probs >= threshold, logits,

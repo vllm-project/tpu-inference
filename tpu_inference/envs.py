@@ -105,7 +105,7 @@ if TYPE_CHECKING:
     VERIFY_WEIGHTS: bool = False
     SAMPLING_MICROBATCH_SIZE: int = 0
     DISTRIBUTED_SAMPLING_MAX_TOP_K: int = 64
-    ENABLE_TOPK_PREFILTER: bool = False
+    ENABLE_TOPK_PREFILTER: bool | None = None
     RAIDEN_H2D_SETTLE: bool = True
     SKIP_MAMBA_SCHEDULER_BLOCKS: bool = False
     USE_FULL_KVCACHE_FOR_SLIDING_WINDOW: bool = True
@@ -672,12 +672,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     lambda: int(os.getenv("DISTRIBUTED_SAMPLING_MAX_TOP_K", "64")),
     # Distributed candidate sampling: pick each vocab shard's candidates with
     # the chunked top-k prefilter, and apply top-p to the merged candidates with
-    # one sort. Off by default. Read at trace time.
-    # Rule of thumb (default DISTRIBUTED_SAMPLING_MAX_TOP_K): enable it when
-    # each device holds more than ~8K logits per row (vocab / TP); below that,
-    # plain lax.top_k is usually as fast or faster.
+    # one sort. Unset (None) enables the prefilter automatically when a device
+    # holds > 8192 logits per row (vocab / TP); set 0 or 1 to override.
+    # Read at trace time.
     "ENABLE_TOPK_PREFILTER":
-    env_bool("ENABLE_TOPK_PREFILTER", default=False),
+    env_bool("ENABLE_TOPK_PREFILTER", default=None),
     # RL weight sync: wait for the async Raiden H2D DMA to settle before
     # letting the rollout resume. See RaidenWorkerSync._wait_until_settled.
     "RAIDEN_H2D_SETTLE":

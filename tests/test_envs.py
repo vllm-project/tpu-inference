@@ -127,6 +127,15 @@ def test_distributed_sampling_max_top_k(monkeypatch: pytest.MonkeyPatch):
     assert envs.DISTRIBUTED_SAMPLING_MAX_TOP_K == 32
 
 
+def test_enable_topk_prefilter(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENABLE_TOPK_PREFILTER", raising=False)
+    assert envs.ENABLE_TOPK_PREFILTER is None
+    monkeypatch.setenv("ENABLE_TOPK_PREFILTER", "0")
+    assert envs.ENABLE_TOPK_PREFILTER is False
+    monkeypatch.setenv("ENABLE_TOPK_PREFILTER", "1")
+    assert envs.ENABLE_TOPK_PREFILTER is True
+
+
 def test_moe_stage_weights_on_host(monkeypatch: pytest.MonkeyPatch):
     """MOE_STAGE_WEIGHTS_ON_HOST is opt-in: off unless it is asked for."""
     monkeypatch.delenv("MOE_STAGE_WEIGHTS_ON_HOST", raising=False)
