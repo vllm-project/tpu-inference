@@ -23,11 +23,12 @@ The checkpoint ships three tensors per linear layer: ``weight_packed`` (int32,
 int4 ``[in, out]`` there, and only the int4 weight and its scale go to the
 device, so HBM holds half a byte per weight.
 
-At apply time grouped weights go through the gmm_v2 kernel, which dequantizes
-each int4 tile in VMEM and multiplies it with the unquantized activation, so
-the full-precision weight never exists in HBM. Groups at least as wide as the
-MXU, channelwise included, use the XLA reference path instead, which is only
-supported on layers whose input dim is not sharded.
+At apply time both narrow-group (``group_size < mxu_column_size``) and
+wide-group / channelwise (``group_size >= mxu_column_size``) weights go through
+the ``gmm_v2`` kernel with a 3D ``[in // group_size, 1, out]`` scale: narrow
+groups dequantize each tile in VMEM before the matmul, while wide groups and
+channelwise weights multiply in int4 and apply the float32 scale after each
+block accumulation, so the full-precision weight never exists in HBM.
 """
 
 import functools
@@ -54,6 +55,7 @@ from tpu_inference.layers.jax.quantization.configs import QuantLinearConfig
 from tpu_inference.models.jax.utils.weight_utils import (
     assign_and_shard_param, jax_array_from_reshaped_torch,
     load_nnx_param_from_reshaped_torch)
+from tpu_inference.utils import get_mesh_shape_product
 
 # The three tensors a compressed-tensors pack-quantized linear layer ships.
 _CHECKPOINT_PARAMS = ("weight_packed", "weight_scale", "weight_shape")
@@ -71,18 +73,24 @@ def _mxu_column_size() -> int:
 
 
 def _uses_kernel(group_size: int) -> bool:
-    """Whether gmm_v2 serves this group size through its validated branch.
+    """Whether ``gmm_v2`` serves this group size.
 
-    gmm_v2 dequantizes an rhs tile in VMEM before the matmul only when the quant
-    block is strictly narrower than the MXU; wider groups take its
-    dequantize-after-matmul branch, which is not validated for W4A16. This is
-    the kernel's own test, evaluated on the attached chip.
+    ``gmm_v2`` supports both narrow groups (``group_size < mxu_column_size``,
+    pre-matmul VMEM dequantization) and wide / channelwise groups
+    (``group_size >= mxu_column_size``, post-matmul float32 scaling), with
+    either unquantized activations (``maybe_quantize_lhs=False`` for W4A16) or
+    dynamically quantized 8-bit activations (``maybe_quantize_lhs=True`` for
+    W4A8).
     """
-    return group_size < _mxu_column_size()
+    return group_size > 0
 
 
 class WNA16LinearMethod(QuantizeMethodBase):
     """Symmetric int4 weight, unquantized activation, for ``JaxEinsum``."""
+
+    # Subclasses (e.g. W4A8LinearMethod) override this to True to enable
+    # dynamic 8-bit activation quantization inside gmm_v2.
+    maybe_quantize_x: bool = False
 
     def __init__(self, layer: JaxEinsum, linear_config: QuantLinearConfig,
                  group_size: Optional[int]):
@@ -106,14 +114,25 @@ class WNA16LinearMethod(QuantizeMethodBase):
         self.num_groups = self.in_features // group_size
         self.use_kernel = _uses_kernel(group_size)
         in_sharding = getattr(linear_config, "in_features_sharding", (None, ))
-        if not self.use_kernel and in_sharding[0] is not None:
-            # The XLA path's scale is [in // group_size, out] and inherits the
-            # weight's sharding; with few groups (one, for channelwise) the
-            # contracting axis cannot be split across the mesh.
-            raise NotImplementedError(
-                f"{layer.prefix}: wNa16 with group_size {group_size} is not "
-                "supported on a layer whose input dim is sharded; groups "
-                f"narrower than the MXU ({_mxu_column_size()}) are.")
+        in_axis = in_sharding[0] if in_sharding else None
+        if in_axis is not None:
+            mesh = getattr(linear_config, "mesh",
+                           None) or jax.sharding.get_abstract_mesh()
+            in_shards = get_mesh_shape_product(mesh, in_axis)
+            if in_shards > 1:
+                if not self.use_kernel:
+                    raise NotImplementedError(
+                        f"{layer.prefix}: wNa16 with group_size {group_size} "
+                        "is not supported on a layer whose input dim is "
+                        "sharded without the gmm_v2 kernel.")
+                # Channelwise (num_groups == 1) replicates [1, 1, out] across
+                # the input shard axis; grouped weights shard num_groups along
+                # in_axis and therefore require divisibility.
+                if self.num_groups > 1 and self.num_groups % in_shards != 0:
+                    raise NotImplementedError(
+                        f"{layer.prefix}: num_groups ({self.num_groups}) is "
+                        f"not divisible by input shard count ({in_shards}) "
+                        f"for group_size {group_size}.")
 
     def _host_param(self, shape, dtype, loader) -> nnx.Param:
         # Load onto the host so process_weights_after_loading can unpack there;
@@ -143,9 +162,10 @@ class WNA16LinearMethod(QuantizeMethodBase):
     def create_weights_jax(self, layer: JaxEinsum, *weight_args, rngs,
                            **extra_weight_attrs):
         assert isinstance(layer, JaxEinsum)
-        if layer.bias is not None:
+        if layer.bias is not None and self.linear_config.defer_all_reduce:
             raise NotImplementedError(
-                f"wNa16 with a bias is not supported yet ({layer.prefix}).")
+                f"wNa16 with bias and defer_all_reduce=True is not supported "
+                f"({layer.prefix}).")
         # JaxEinsum created a full-precision kernel under the name the
         # checkpoint would use for an unquantized layer; this checkpoint ships
         # weight_packed/weight_scale/weight_shape instead.
@@ -220,8 +240,7 @@ class WNA16LinearMethod(QuantizeMethodBase):
     def apply_jax(self, layer: JaxModule, x: jax.Array) -> jax.Array:
         if len(x.shape) > 2:
             x = x.reshape(-1, self.in_features)
-        # A 3D scale selects the gmm_v2 kernel, a 2D one xla_quantized_matmul;
-        # maybe_quantize_x=False keeps the activation in its own dtype in both.
+        # A 3D scale selects the gmm_v2 kernel, a 2D one xla_quantized_matmul.
         out = sharded_quantized_matmul(
             x,
             layer.weight[...],
@@ -229,13 +248,16 @@ class WNA16LinearMethod(QuantizeMethodBase):
             self.linear_config.weight_sharding,
             mesh=self.linear_config.mesh,
             defer_all_reduce=self.linear_config.defer_all_reduce,
-            maybe_quantize_x=False)
+            maybe_quantize_x=self.maybe_quantize_x)
         if len(self.linear_config.output_sizes) > 1:
             out = jnp.concatenate(slice_sharded_tensor_for_concatenation(
                 out, self.linear_config.output_sizes,
                 self.linear_config.n_shards),
                                   axis=-1)
-        return out.reshape(out.shape[:-1] + self.output_shape)
+        out = out.reshape(out.shape[:-1] + self.output_shape)
+        if layer.bias is not None:
+            out = out + layer.bias[...]
+        return out
 
 
 class WNA16MergedLinearMethod(WNA16LinearMethod):
@@ -250,18 +272,19 @@ class WNA16MergedLinearMethod(WNA16LinearMethod):
                            torch_tensor,
                            shard_id: int = -1,
                            *,
-                           param_name: str):
+                           param_name: str,
+                           permute_dims=(0, 1)):
         shards = param.get_metadata("_merged_shards")
         with cpu_mesh_context():
             if shard_id == -1:
-                merged = jax_array_from_reshaped_torch(torch_tensor,
-                                                       permute_dims=(0, 1))
+                merged = jax_array_from_reshaped_torch(
+                    torch_tensor, permute_dims=permute_dims)
             else:
                 shards[shard_id] = torch_tensor
                 if any(s is None for s in shards):
                     return
                 merged = jnp.concatenate([
-                    jax_array_from_reshaped_torch(t, permute_dims=(0, 1))
+                    jax_array_from_reshaped_torch(t, permute_dims=permute_dims)
                     for t in shards
                 ],
                                          axis=0)
@@ -297,3 +320,10 @@ class WNA16MergedLinearMethod(WNA16LinearMethod):
         for name in _CHECKPOINT_PARAMS:
             getattr(layer, name).set_metadata("_merged_shards",
                                               [None] * n_proj)
+        if layer.bias is not None:
+            layer.bias.set_metadata("_merged_shards", [None] * n_proj)
+            layer.bias.set_metadata(
+                "weight_loader",
+                functools.partial(self._load_merged_shard,
+                                  param_name=layer.prefix + ".bias",
+                                  permute_dims=None))
