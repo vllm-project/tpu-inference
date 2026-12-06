@@ -571,8 +571,12 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
     ) -> int:
         """Returns attention blocks needed. Used by scheduler for in-flight prefill reservation."""
+        # num_prompt_tokens is passed by the upstream scheduler since
+        # vllm-project/vllm#70994; only mamba groups use it, and they are
+        # skipped here.
         num_blocks_to_allocate = 0
         if self.retention_interval != 0:
             prefill_end = 0
