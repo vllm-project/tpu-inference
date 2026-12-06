@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -191,6 +192,39 @@ def test_from_input_batch_with_dp_sharding(mesh: Mesh):
     np.testing.assert_allclose(np.asarray(metadata.temperature), expected_temp)
     np.testing.assert_array_equal(np.asarray(metadata.top_k), expected_top_k)
     np.testing.assert_allclose(np.asarray(metadata.top_p), expected_top_p)
+
+
+def test_from_input_batch_puts_sampling_params_together(mesh: Mesh):
+    """temperature, top_p and top_k go to the devices in one device_array
+    call (one batched transfer), with the requested sharding."""
+    from tpu_inference.layers.jax.sample import sampling_metadata
+    padded_num_reqs = len(mesh.devices.flat) * 2
+    mock_batch = MockInputBatch(
+        all_greedy=False,
+        num_reqs=1,
+        temperature_cpu=np.array([0.7] + [0.0] * 7, dtype=np.float32),
+        top_k_cpu=np.array([10] + [0] * 7, dtype=np.int32),
+        top_p_cpu=np.array([0.9] + [0.0] * 7, dtype=np.float32),
+    )
+    sharding = NamedSharding(mesh, PartitionSpec("data"))
+    with mock.patch.object(sampling_metadata,
+                           "device_array",
+                           wraps=sampling_metadata.device_array) as put:
+        metadata = TPUSupportedSamplingMetadata.from_input_batch(
+            mesh=mesh,
+            input_batch=mock_batch,
+            padded_num_reqs=padded_num_reqs,
+            req_indices_dp={0: [0]},
+            sharding=sharding)
+
+    # One call for the replicated dummy tensor, one for the three params.
+    assert put.call_count == 2
+    for array in (metadata.temperature, metadata.top_p, metadata.top_k):
+        assert array.sharding == sharding
+        assert array.shape == (padded_num_reqs, )
+    assert float(metadata.temperature[0]) == pytest.approx(0.7)
+    assert int(metadata.top_k[0]) == 10
+    assert float(metadata.top_p[0]) == pytest.approx(0.9)
 
 
 def test_from_input_batch_with_dp_sharding_empty_rank(mesh: Mesh):
