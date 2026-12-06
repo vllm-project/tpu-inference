@@ -55,6 +55,8 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         k_scale: float | None = None,
         v_scale: float | None = None,
         use_causal_mask: bool = True,
+        d_block_sizes: tuple[int, int, int, int] | None = None,
+        d_compute_buckets: tuple[int, ...] | None = None,
     ):
         rng = np.random.default_rng(1234)
 
@@ -180,7 +182,9 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             *args,
             **kwargs,
             m_block_sizes=(bq_sz, bkv_sz, bq_csz, bkv_csz),
+            d_block_sizes=d_block_sizes,
             vmem_limit_bytes=vmem_limit_bytes,
+            d_compute_buckets=d_compute_buckets,
         )
         output = output[:cu_q_lens[distribution[-1]]]
 
@@ -324,6 +328,36 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             dtype,
             num_pages,
         )
+
+    @parameterized.product(dtype=[jnp.float32, jnp.bfloat16], )
+    def test_ragged_paged_attention_decode_compute_buckets(self, dtype):
+        """Decode blocks of one compute iteration, run over bucketed extents,
+        match the reference: blocks with few valid rows take a small bucket,
+        full blocks the whole block."""
+        seq_lens = [(1, 18), (1, 129), (1, 597), (1, 122), (1, 64), (1, 322),
+                    (1, 463), (1, 181), (1, 1107), (1, 123), (1, 31),
+                    (1, 1229)]
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            dtype,
+            dtype,
+            1000,
+            d_block_sizes=(8, 512, 8, 512),
+            d_compute_buckets=(128, 256),
+        )
+
+    def test_ragged_paged_attention_decode_compute_buckets_are_validated(self):
+        with self.assertRaisesRegex(ValueError, "multiple of 128"):
+            self._test_ragged_paged_attention([(1, 18)], (32, 8),
+                                              128,
+                                              16,
+                                              jnp.bfloat16,
+                                              jnp.bfloat16,
+                                              1000,
+                                              d_compute_buckets=(100, ))
 
     @parameterized.product(dtype=[jnp.float32, jnp.bfloat16], )
     def test_ragged_paged_attention_prefill_only(self, dtype):
@@ -777,6 +811,20 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
                                                max_num_seqs=256,
                                                pages_per_seq=1024,
                                                case=case)
+
+    def test_decode_bucket_extents(self):
+        extents = self._k.decode_bucket_extents
+        RpaCase = self._k.RpaCase
+        self.assertEqual(extents(RpaCase.DECODE, 1024, 1024, (512, 256, 256)),
+                         [256, 512, 1024])
+        # Extents at or above the block are covered by the block itself.
+        self.assertEqual(extents(RpaCase.DECODE, 512, 512, (256, 1024)),
+                         [256, 512])
+        # Only decode, only one compute iteration per block, only when set.
+        self.assertEqual(extents(RpaCase.MIXED, 1024, 1024, (256, )), [])
+        self.assertEqual(extents(RpaCase.DECODE, 1024, 512, (256, )), [])
+        self.assertEqual(extents(RpaCase.DECODE, 1024, 1024, ()), [])
+        self.assertEqual(extents(RpaCase.DECODE, 1024, 1024, None), [])
 
     def test_kernel_has_no_env_dependency(self):
         # The kernel module must not import tpu_inference.envs (self-contained).

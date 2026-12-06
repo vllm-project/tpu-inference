@@ -333,6 +333,7 @@ def _ragged_paged_attention_kernel_loop(
     bkv_csz,  # bkv compute size
     case: RpaCase = RpaCase.MIXED,
     debug_mode: bool = False,
+    decode_compute_buckets: tuple[int, ...] | None = None,
 ):
     assert q_hbm_ref.shape == o_hbm_ref.shape
     assert q_hbm_ref.shape[-1] == kv_cache_hbm_ref.shape[-1]
@@ -437,8 +438,9 @@ def _ragged_paged_attention_kernel_loop(
         assert q.shape[0] % num_q_heads_per_kv_head == 0
         assert q.shape[1] == head_dim
         actual_bq_csz = q.shape[0] // num_q_heads_per_kv_head
-        assert k.shape == (bkv_csz, head_dim)
-        assert v.shape == (bkv_csz, head_dim)
+        # With decode compute buckets k/v may be narrower than bkv_csz.
+        assert k.shape[1] == head_dim and 0 < k.shape[0] <= bkv_csz
+        assert v.shape == k.shape
         assert l_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert m_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert k.dtype == v.dtype
@@ -505,7 +507,19 @@ def _ragged_paged_attention_kernel_loop(
         m_ref[...] = m_curr
         p = jnp.exp(s - broadcast_minor(m_curr, s.shape))
 
-        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
+        if p.shape[1] < bkv_csz:
+            # Decode compute bucket narrower than bkv_csz: take the row sum
+            # over the bkv_csz-wide shape, padded with the +0.0 that masked
+            # columns hold, so its f32 association is the same as without
+            # buckets.
+            p_rowsum = jnp.sum(jnp.concatenate(
+                [p, jnp.zeros((p.shape[0], bkv_csz - p.shape[1]), p.dtype)],
+                axis=1),
+                               axis=1,
+                               keepdims=True,
+                               dtype=out_dtype)
+        else:
+            p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
         exp_m_diff = jnp.exp(m_prev - m_curr)
         l_prev = l_ref[...]
         l_ref[...] = exp_m_diff * l_prev + p_rowsum
@@ -520,9 +534,9 @@ def _ragged_paged_attention_kernel_loop(
     ):
         assert len(p.shape) == 2
         assert p.shape[0] % num_q_heads_per_kv_head == 0
-        assert p.shape[1] == bkv_csz
+        assert 0 < p.shape[1] <= bkv_csz
         actual_bq_csz = p.shape[0] // num_q_heads_per_kv_head
-        assert v.shape == (bkv_csz, head_dim)
+        assert v.shape == (p.shape[1], head_dim)
         assert exp_m_diff.shape == (actual_bq_csz * num_q_heads_per_kv_head,
                                     128)
         assert o_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head,
@@ -1007,13 +1021,13 @@ def _ragged_paged_attention_kernel_loop(
 
                 num_loops = cdiv(effective_bkv_sz, bkv_csz)
 
-                @pl.loop(0, num_loops, unroll=False)
-                def attention_loop(idx):
+                # The loop body; csz < bkv_csz only for decode compute buckets.
+                def attention_loop(idx, csz=bkv_csz):
                     prev_lm_slice = None
                     prev_p = None
                     prev_v = None
                     prev_exp_m_diff = None
-                    bkv_start = idx * bkv_csz
+                    bkv_start = idx * csz
 
                     for bq_start in range(0, actual_bq_sz, actual_bq_csz):
                         for kv_head_idx in range(actual_num_kv_heads):
@@ -1021,7 +1035,7 @@ def _ragged_paged_attention_kernel_loop(
                                 bkv_sem_idx,
                                 kv_head_idx,
                                 bkv_start,
-                                bkv_csz,
+                                csz,
                             )
                             bq_c = load_bq(bq_sem_idx, kv_head_idx, bq_start,
                                            actual_bq_csz)
@@ -1066,6 +1080,22 @@ def _ragged_paged_attention_kernel_loop(
                         prev_exp_m_diff,
                         acc_ref.at[*prev_lm_slice],
                     )
+
+                bucket_extents = decode_bucket_extents(case, bkv_sz, bkv_csz,
+                                                       decode_compute_buckets)
+                if bucket_extents:
+                    # One loop iteration per block: run it over the smallest
+                    # static extent that covers the block's valid rows.
+                    lower = 0
+                    for extent in bucket_extents:
+                        pl.when(
+                            jnp.logical_and(effective_bkv_sz > lower,
+                                            effective_bkv_sz
+                                            <= extent))(functools.partial(
+                                                attention_loop, 0, extent))
+                        lower = extent
+                else:
+                    pl.loop(0, num_loops, unroll=False)(attention_loop)
 
             # Load acc and calculate final output.
             acc = acc_ref[...]
@@ -1348,6 +1378,7 @@ def static_validate_inputs(
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
     vmem_limit_bytes: int | None = None,
+    d_compute_buckets: tuple[int, ...] | None = None,
 ):
     """Validate inputs to the RPA kernel statically."""
     if use_causal_mask:
@@ -1483,6 +1514,11 @@ def static_validate_inputs(
 
     if vmem_limit_bytes is not None and vmem_limit_bytes <= 0:
         raise ValueError(f"{vmem_limit_bytes=} must be positive.")
+    for extent in d_compute_buckets or ():
+        if extent <= 0 or extent % 128:
+            raise ValueError(
+                f"{d_compute_buckets=}: every extent must be a positive"
+                " multiple of 128.")
 
     # No constraints for the following inputs.
     del sm_scale
@@ -1578,6 +1614,7 @@ def get_default_block_sizes(
         "p_block_sizes",
         "m_block_sizes",
         "vmem_limit_bytes",
+        "d_compute_buckets",
         "debug_mode",
         "disable_bounds_checks",
         "disable_semaphore_checks",
@@ -1620,6 +1657,7 @@ def ragged_paged_attention(
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
     vmem_limit_bytes: int | None = None,
+    d_compute_buckets: tuple[int, ...] | None = None,
     # Debug params.
     debug_mode: bool = False,
     disable_bounds_checks: bool = True,
@@ -1657,6 +1695,10 @@ def ragged_paged_attention(
     p_block_sizes: the block sizes for the prefill case.
     m_block_sizes: the block sizes for the mixed case.
     vmem_limit_bytes: the vmem limit for the pallas kernel.
+    d_compute_buckets: static compute extents (positive multiples of 128) for
+      the decode case when each kv block is one compute iteration (bkv_csz ==
+      bkv_sz): the iteration runs over the smallest extent that covers the
+      block's valid rows instead of the whole block. None or empty: off.
     debug_mode: if true, RPA does not issue any DMAs or run flash attention but
       print debug info. Need to compile with `--xla_tpu_enable_log_recorder`.
     disable_bounds_checks: if true, disable bounds checks.
@@ -1704,6 +1746,7 @@ def ragged_paged_attention(
         p_block_sizes=p_block_sizes,
         m_block_sizes=m_block_sizes,
         vmem_limit_bytes=vmem_limit_bytes,
+        d_compute_buckets=d_compute_buckets,
     )
 
     actual_num_q_heads = q.shape[1]
@@ -1807,6 +1850,10 @@ def ragged_paged_attention(
         )
 
         scope_name = f"RPA{case.symbol}-p_{page_size}-bq_{bq_sz}_{bq_csz}-bkv_{bkv_sz}_{bkv_csz}"
+        bucket_extents = decode_bucket_extents(case, bkv_sz, bkv_csz,
+                                               d_compute_buckets)
+        if bucket_extents:
+            scope_name += "-bkt_" + "_".join(map(str, bucket_extents[:-1]))
         if sliding_window is not None:
             scope_name += f"-sw_{sliding_window}"
         kernel = pl.pallas_call(
@@ -1829,6 +1876,7 @@ def ragged_paged_attention(
                 bkv_csz=bkv_csz,
                 case=case,
                 debug_mode=debug_mode,
+                decode_compute_buckets=d_compute_buckets,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=len(scalar_prefetches),
@@ -1932,3 +1980,19 @@ def ragged_paged_attention(
         prepare_outputs(q, actual_num_q_heads_per_kv_head, actual_head_dim),
         kv_cache,
     )
+
+
+def decode_bucket_extents(case, bkv_sz, bkv_csz, decode_compute_buckets):
+    """Static compute extents for one attention-loop iteration of a block.
+
+    Only for DECODE when each KV block is one loop iteration (bkv_csz ==
+    bkv_sz) and decode_compute_buckets is non-empty: the listed extents below
+    bkv_csz in ascending order, then bkv_csz. The iteration then runs over the
+    smallest extent that covers the block's valid rows. Otherwise [] (one
+    bkv_csz-wide iteration per compute block, as without buckets).
+    """
+    if (not decode_compute_buckets or case != RpaCase.DECODE
+            or bkv_csz != bkv_sz):
+        return []
+    return [e for e in sorted(set(decode_compute_buckets)) if e < bkv_csz
+            ] + [bkv_csz]
