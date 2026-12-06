@@ -1502,13 +1502,19 @@ class DPScheduler(SchedulerInterface):
             combined_output = EngineCoreOutputs()
             outputs = []
             finished_requests = set()
+            logprobs_parts = []
             for engine_output in engine_outputs:
                 outputs.extend(engine_output.outputs)
                 if engine_output.finished_requests:
                     finished_requests.update(engine_output.finished_requests)
+                if engine_output.packed_logprobs is not None:
+                    logprobs_parts.append(engine_output.packed_logprobs)
             combined_output.engine_index = engine_outputs[0].engine_index
             combined_output.outputs = outputs
             combined_output.finished_requests = finished_requests
+            if logprobs_parts:
+                combined_output.packed_logprobs = (
+                    self._merge_packed_logprobs(logprobs_parts))
             # Attach combined stats to only the first client output
             # (matching the base scheduler behavior)
             if not stats_attached and combined_stats is not None:
@@ -1554,6 +1560,39 @@ class DPScheduler(SchedulerInterface):
             logprobs=_gather(global_logprobs.logprobs),
             sampled_token_ranks=_gather(global_logprobs.sampled_token_ranks),
             cu_num_generated_tokens=new_cu,
+        )
+
+    @staticmethod
+    def _merge_packed_logprobs(
+        parts: List[LogprobsLists],
+    ) -> LogprobsLists:
+        """Merge packed logprobs from multiple DP ranks into one batch."""
+        if len(parts) == 1:
+            return parts[0]
+
+        all_token_ids = []
+        all_logprobs = []
+        all_ranks = []
+        merged_cu: list[int] = []
+        offset = 0
+
+        for lp in parts:
+            all_token_ids.append(lp.logprob_token_ids)
+            all_logprobs.append(lp.logprobs)
+            all_ranks.append(lp.sampled_token_ranks)
+            cu = lp.cu_num_generated_tokens
+            if cu is not None:
+                merged_cu.extend(c + offset for c in cu)
+            else:
+                num_rows = len(lp.logprob_token_ids)
+                merged_cu.extend(i + offset for i in range(num_rows))
+            offset += len(lp.logprob_token_ids)
+
+        return LogprobsLists(
+            logprob_token_ids=np.concatenate(all_token_ids, axis=0),
+            logprobs=np.concatenate(all_logprobs, axis=0),
+            sampled_token_ranks=np.concatenate(all_ranks, axis=0),
+            cu_num_generated_tokens=merged_cu,
         )
 
     def _split_model_output_by_rank(
