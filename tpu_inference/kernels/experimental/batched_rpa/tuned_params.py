@@ -250,12 +250,10 @@ def calculate_block_sizes(
         # costs. Therefore, we conservatively only use 80% of the VMEM budget.
         capped_vmem_limit_bytes = vmem_limit_bytes * 0.8
 
-        # To maximize MXU, we want bkv_sz to be at least MXU size.
-        bkv_default = mxu_column_size
-        if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-            # SEQ-ALONG-LANE does not support intra-page DMA offset.
-            # TODO(kyuyeunk): Reduce granularity to lane size.
-            bkv_default = utils.align_to(bkv_default, serve_cfgs.page_size)
+        # To maximize MXU, we want bkv_sz to be at least MXU size, and always a
+        # multiple of page_size so k_idx * bkv_sz aligns with k_idx * bkv_p.
+        # TODO(kyuyeunk): Reduce SEQ_ALONG_LANE granularity to lane size.
+        bkv_default = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         bkv_sz = bkv_stride = bkv_default
         if fixed_bq_sz is None:
             bq_sz = bq_stride = bkv_sz
