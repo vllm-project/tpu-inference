@@ -314,6 +314,43 @@ class TestSampling:
             # logits shard.
             assert f",{local_vocab_size}]" not in line, line
 
+    def test_distributed_topk_sample_vocab_major_layout_is_optional(self):
+        """The vocab-major layout constraint is applied only when enabled, and
+        it does not change the sampled tokens."""
+        mesh = Mesh(
+            np.array(jax.devices()[:1]).reshape(1, 1), ("data", "model"))
+        batch_size = 8
+        vocab_size = 4096
+        logits = jax.random.normal(jax.random.key(5), (batch_size, vocab_size),
+                                   dtype=jnp.float32)
+        temperature = jnp.linspace(0.5, 1.5, batch_size, dtype=jnp.float32)
+        top_k = jnp.full((batch_size, ), 32, dtype=jnp.int32)
+        top_p = jnp.full((batch_size, ), 0.95, dtype=jnp.float32)
+
+        tokens = {}
+        for vocab_major_layout in (True, False):
+            with mock.patch.object(
+                    envs, "DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT",
+                    vocab_major_layout), mock.patch.object(
+                        sampling,
+                        "with_layout_constraint",
+                        wraps=sampling.with_layout_constraint) as constraint:
+                # A fresh jit per setting, since the flag is read at trace time.
+                def run(logits_in, temp_in, top_k_in, top_p_in):
+                    return _distributed_topk_sample(jax.random.key(0), mesh,
+                                                    logits_in, temp_in,
+                                                    top_k_in, top_p_in)
+
+                sampled, _ = jax.jit(run)(logits, temperature, top_k, top_p)
+            assert constraint.called == vocab_major_layout
+            tokens[vocab_major_layout] = np.asarray(sampled)
+
+        np.testing.assert_array_equal(tokens[True], tokens[False])
+        # Every sampled token is one of its row's top-k logits.
+        top_k_ids = np.asarray(jax.lax.top_k(logits, 32)[1])
+        for row, token in enumerate(tokens[True]):
+            assert int(token) in top_k_ids[row]
+
     @staticmethod
     def _check_prefiltered_top_k(values):
         """Tied values may pick other ids, but each id points at its value."""
