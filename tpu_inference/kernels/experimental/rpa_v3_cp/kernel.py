@@ -629,9 +629,6 @@ def _ragged_paged_attention_kernel_loop(
             s = jnp.where(mask, s, jnp.array(mask_value, dtype=s.dtype))
 
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
-
-        # if converting the type too early, there will be accuracy issue.
-        s_rowmax = s_rowmax.astype(out_dtype)
         m_prev = m_ref[...]
         m_curr = jnp.maximum(m_prev, s_rowmax)
         m_ref[...] = m_curr
@@ -639,7 +636,7 @@ def _ragged_paged_attention_kernel_loop(
                     broadcast_minor(m_curr, s.shape).astype(s.dtype)).astype(
                         v.dtype)
 
-        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
+        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=jnp.float32)
         exp_m_diff = jnp.exp(m_prev - m_curr)
         l_prev = l_ref[...]
         l_ref[...] = exp_m_diff * l_prev + p_rowsum
@@ -2460,15 +2457,11 @@ def ragged_paged_attention(
 
         bo_double_buf = bq_double_buf
 
-        lse_acc_dtype = jnp.float32 if return_lse else out_dtype
         l_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128),
-            lse_acc_dtype,
+            jnp.float32,
         )
-        m_scratch = pltpu.VMEM(
-            (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128),
-            lse_acc_dtype,
-        ) if return_lse else l_scratch
+        m_scratch = l_scratch
 
         acc_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim),

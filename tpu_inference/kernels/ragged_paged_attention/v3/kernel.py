@@ -497,15 +497,12 @@ def _ragged_paged_attention_kernel_loop(
             s = jnp.where(mask, s, mask_value)
 
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
-
-        # if converting the type too early, there will be accuracy issue.
-        s_rowmax = s_rowmax.astype(out_dtype)
         m_prev = m_ref[...]
         m_curr = jnp.maximum(m_prev, s_rowmax)
         m_ref[...] = m_curr
         p = jnp.exp(s - broadcast_minor(m_curr, s.shape))
 
-        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
+        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=jnp.float32)
         exp_m_diff = jnp.exp(m_prev - m_curr)
         l_prev = l_ref[...]
         l_ref[...] = exp_m_diff * l_prev + p_rowsum
@@ -534,7 +531,8 @@ def _ragged_paged_attention_kernel_loop(
         # if converting the type too early, there will be accuracy issue.
         pv = pv.astype(out_dtype)
         o_prev = o_ref[...]
-        o_ref[...] = broadcast_minor(exp_m_diff, o_prev.shape) * o_prev + pv
+        o_ref[...] = (broadcast_minor(exp_m_diff, o_prev.shape) * o_prev +
+                      pv).astype(o_ref.dtype)
 
     def _async_copy(src, dst, sem, wait):
         if debug_mode:
@@ -1774,7 +1772,7 @@ def ragged_paged_attention(
 
         l_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128),
-            out_dtype,
+            jnp.float32,
         )
         m_scratch = l_scratch
 
