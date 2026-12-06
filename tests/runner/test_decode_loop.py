@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -23,6 +25,7 @@ from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
 from tpu_inference.layers.jax.sample import sampling
 from tpu_inference.layers.jax.sample.sampling_metadata import \
     TPUSupportedSamplingMetadata
+from tpu_inference.runner import decode_loop as decode_loop_module
 from tpu_inference.runner.decode_loop import (TpuSamplingState,
                                               _decode_core_impl, _split_rngs,
                                               _update_loop_state,
@@ -1005,3 +1008,65 @@ def test_continue_decode_expert_shape_in_jit():
     assert all_expert_indices_3 is not None
     assert all_expert_indices_3.shape == (3, 2, 4, 4)
     assert trace_count > first_call_traces
+
+
+def test_continue_decode_marks_attention_metadata_decode_only():
+    """The fused loop's attention metadata carries the static is_decode, so
+    the attention kernels skip their prefill and mixed launches; not with
+    decode context parallelism, which has its own path behind is_decode."""
+    seen = []
+
+    def mock_model_fn(state, kv_caches, current_tokens, attn_metadata, *args,
+                      **kwargs):
+        seen.append(attn_metadata.is_decode)
+        hidden_states = attn_metadata.input_positions.astype(jnp.float32)[:,
+                                                                          None,
+                                                                          None]
+        return kv_caches, hidden_states, None, None
+
+    def mock_compute_logits_fn(state, hidden_states, _):
+        logits = jnp.zeros((2, 100))
+        return logits.at[:, 0].set(hidden_states[:, 0, 0])
+
+    def mock_sample_fn(rng, mesh, logits, sampling_metadata, **kwargs):
+        return 100 + logits[:, 0].astype(jnp.int32), None
+
+    continue_decode(
+        state={},
+        model_fn=mock_model_fn,
+        compute_logits_fn=mock_compute_logits_fn,
+        sample_fn=mock_sample_fn,
+        init_state=TpuSamplingState(
+            current_tokens=jnp.array([10, 20], dtype=jnp.int32),
+            active_mask=jnp.array([True, True], dtype=jnp.bool_),
+            attn_metadata=AttentionMetadata(
+                input_positions=jnp.array([0, 0], dtype=jnp.int32),
+                block_tables=jnp.zeros((2, 16), dtype=jnp.int32),
+                seq_lens=jnp.array([1, 1], dtype=jnp.int32),
+                query_start_loc=jnp.array([0, 1, 2], dtype=jnp.int32),
+                request_distribution=jnp.array([2, 2, 2], dtype=jnp.int32),
+                mamba=None,
+            ),
+            step_counter=jnp.array(0, dtype=jnp.int32),
+        ),
+        kv_caches=[jnp.zeros((2, 10))],
+        max_decode_steps=3,
+        static_max_decode_steps=3,
+        eos_token_id=(99, ),
+        padding_token_id=-1,
+        rng=jax.random.PRNGKey(0),
+        mesh=None,
+        sampling_metadata=None,
+    )
+    assert seen and all(seen)
+    assert decode_loop_module._loop_is_decode(None)
+    assert decode_loop_module._loop_is_decode(
+        SimpleNamespace(shape={
+            "data": 2,
+            "model": 4
+        }))
+    assert not decode_loop_module._loop_is_decode(
+        SimpleNamespace(shape={
+            "dcp": 2,
+            "model": 4
+        }))

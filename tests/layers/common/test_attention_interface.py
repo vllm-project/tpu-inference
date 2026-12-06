@@ -592,7 +592,7 @@ class TestSegmentIdsFromCuSeqlens:
 # ---- Tests for the RPA v3 block-size env overrides ----
 
 
-def _capture_rpa_kwargs(monkeypatch, mesh, head_dim=128):
+def _capture_rpa_kwargs(monkeypatch, mesh, head_dim=128, is_decode=False):
     """Call `attention` with a stubbed RPA kernel and return its kwargs.
 
     Deliberately does not reuse `_test_attention`: that helper installs its own
@@ -627,12 +627,14 @@ def _capture_rpa_kwargs(monkeypatch, mesh, head_dim=128):
         seq_lens=jnp.array([5, 5, 0, 0], dtype=jnp.int32),
         query_start_loc=jnp.array([0, 5, 10, 10, 10], dtype=jnp.int32),
         request_distribution=jnp.array([0, 0, NUM_SEQS], dtype=jnp.int32),
+        is_decode=is_decode,
     )
     shared_attention_metadata = SharedAttentionMetadata(
         input_positions=jnp.arange(TOTAL_TOKENS, dtype=jnp.int32),
         seq_lens=jnp.array([5, 5, 0, 0], dtype=jnp.int32),
         query_start_loc=jnp.array([0, 5, 10, 10, 10], dtype=jnp.int32),
         request_distribution=jnp.array([0, 0, NUM_SEQS], dtype=jnp.int32),
+        is_decode=is_decode,
     )
 
     attention(
@@ -659,6 +661,21 @@ def test_rpa_block_sizes_absent_when_env_unset(monkeypatch, mesh):
     assert "d_block_sizes" not in kwargs
     assert "p_block_sizes" not in kwargs
     assert "m_block_sizes" not in kwargs
+
+
+def test_rpa_decode_only_forwarded_for_decode_batches(monkeypatch, mesh):
+    """A decode-only batch (static is_decode) asks the v3 kernel to skip its
+    prefill and mixed launches; other batches leave the call unchanged."""
+    monkeypatch.delenv("USE_BATCHED_RPA_KERNEL", raising=False)
+    assert _capture_rpa_kwargs(monkeypatch, mesh,
+                               is_decode=True)["decode_only"] is True
+    assert "decode_only" not in _capture_rpa_kwargs(monkeypatch, mesh)
+
+
+def test_rpa_decode_only_not_forwarded_to_batched_kernel(monkeypatch, mesh):
+    monkeypatch.setenv("USE_BATCHED_RPA_KERNEL", "1")
+    kwargs = _capture_rpa_kwargs(monkeypatch, mesh, is_decode=True)
+    assert "decode_only" not in kwargs
 
 
 def test_rpa_block_sizes_forwarded_from_env(monkeypatch, mesh):

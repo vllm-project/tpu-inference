@@ -250,6 +250,9 @@ class Attention(nnx.Module):
             # omitted entirely, so the stock call is unchanged and no v3-only
             # kwarg is passed to a kernel that doesn't accept it.
             block_size_kwargs = rpa_block_size_kwargs()
+            if attention_metadata.is_decode:
+                # Decode-only batch: no prefill or mixed kernel launches.
+                block_size_kwargs["decode_only"] = True
             return ragged_paged_attention(
                 *args,
                 sm_scale=q_TNH.shape[-1]**-0.5,

@@ -55,6 +55,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         k_scale: float | None = None,
         v_scale: float | None = None,
         use_causal_mask: bool = True,
+        decode_only: bool = False,
     ):
         rng = np.random.default_rng(1234)
 
@@ -181,6 +182,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             **kwargs,
             m_block_sizes=(bq_sz, bkv_sz, bq_csz, bkv_csz),
             vmem_limit_bytes=vmem_limit_bytes,
+            decode_only=decode_only,
         )
         output = output[:cu_q_lens[distribution[-1]]]
 
@@ -323,6 +325,23 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             dtype,
             dtype,
             num_pages,
+        )
+
+    @parameterized.product(dtype=[jnp.float32, jnp.bfloat16], )
+    def test_ragged_paged_attention_decode_only_skips_mixed_launch(
+            self, dtype):
+        """decode_only on a decode-only batch matches the reference."""
+        seq_lens = [(1, 18), (1, 129), (1, 597), (1, 122), (1, 64), (1, 322),
+                    (1, 463), (1, 181)]
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            dtype,
+            dtype,
+            1000,
+            decode_only=True,
         )
 
     @parameterized.product(dtype=[jnp.float32, jnp.bfloat16], )
@@ -777,6 +796,54 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
                                                max_num_seqs=256,
                                                pages_per_seq=1024,
                                                case=case)
+
+    def _num_pallas_calls(self, **kwargs):
+
+        def count(jaxpr):
+            n = 0
+            for eqn in jaxpr.eqns:
+                n += eqn.primitive.name == "pallas_call"
+                for param in eqn.params.values():
+                    for sub in (param if isinstance(param,
+                                                    (list,
+                                                     tuple)) else [param]):
+                        sub = getattr(sub, "jaxpr", sub)
+                        if hasattr(sub, "eqns"):
+                            n += count(sub)
+            return n
+
+        k = self._k
+        num_tokens, num_q_heads, num_kv_heads, head_dim = 16, 8, 2, 128
+        page_size, num_pages, max_num_seqs, pages_per_seq = 16, 64, 8, 8
+        args = (
+            jnp.zeros((num_tokens, num_q_heads, head_dim), jnp.bfloat16),
+            jnp.zeros((num_tokens, num_kv_heads, head_dim), jnp.bfloat16),
+            jnp.zeros((num_tokens, num_kv_heads, head_dim), jnp.bfloat16),
+            jnp.zeros(
+                k.get_kv_cache_shape(num_pages, page_size, num_kv_heads,
+                                     head_dim, jnp.bfloat16), jnp.bfloat16),
+            jnp.ones((max_num_seqs, ), jnp.int32),
+            jnp.zeros((max_num_seqs * pages_per_seq, ), jnp.int32),
+            jnp.arange(max_num_seqs + 1, dtype=jnp.int32),
+            jnp.full((3, ), max_num_seqs, jnp.int32),
+        )
+        blocks = (8, 128, 8, 128)
+        jaxpr = jax.make_jaxpr(lambda *a: k.ragged_paged_attention(
+            *a,
+            sm_scale=1.0,
+            vmem_limit_bytes=64 * 1024 * 1024,
+            d_block_sizes=blocks,
+            p_block_sizes=blocks,
+            m_block_sizes=blocks,
+            **kwargs))(*args)
+        return count(jaxpr.jaxpr)
+
+    def test_decode_only_emits_only_the_decode_launch(self):
+        self.assertEqual(self._num_pallas_calls(), 2)  # decode + mixed
+        self.assertEqual(self._num_pallas_calls(chunk_prefill_size=16), 3)
+        self.assertEqual(self._num_pallas_calls(decode_only=True), 1)
+        self.assertEqual(
+            self._num_pallas_calls(chunk_prefill_size=16, decode_only=True), 1)
 
     def test_kernel_has_no_env_dependency(self):
         # The kernel module must not import tpu_inference.envs (self-contained).
