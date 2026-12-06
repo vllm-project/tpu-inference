@@ -26,6 +26,25 @@ from tpu_inference.layers.common.attention_metadata import (
 from tpu_inference.models.common.compiler_options import (
     get_sampling_compiler_options, get_step_fn_compiler_options)
 
+# How often the fused decode loop tests whether every row has finished when
+# CONTINUE_DECODE_EOS_CHECK_INTERVAL <= 0 (no per-step any-EOS exit).
+_ALL_DONE_CHECK_EVERY = 8
+
+
+def _all_done(i, new_mask):
+    """On-device bool scalar: no row is active after step i.
+
+    Evaluated after steps _ALL_DONE_CHECK_EVERY - 1, 2 * _ALL_DONE_CHECK_EVERY
+    - 1, ... and False on the other steps. The test reduces over the batch (an
+    all-reduce across DP ranks), so it runs under a lax.cond on the replicated
+    step counter instead of on every step. Stopping there only skips
+    iterations that would record padding: finished rows no longer advance
+    their positions or sequence lengths.
+    """
+    return jax.lax.cond((i + 1) % _ALL_DONE_CHECK_EVERY == 0,
+                        lambda m: jnp.logical_not(jnp.any(m)),
+                        lambda m: jnp.zeros((), dtype=jnp.bool_), new_mask)
+
 
 def _unpack_attn_metadata(
     attn: AttentionMetadata | GroupedAttentionMetadata,
@@ -401,7 +420,8 @@ def _decode_core_impl(
         eos_flag = carry[-1]
         not_done = i < max_decode_steps
         if continue_decode_eos_check_interval <= 0:
-            return not_done
+            # eos_flag carries "every row is done" in this mode (_all_done).
+            return jnp.logical_and(not_done, jnp.logical_not(eos_flag))
         should_check_eos = (i % continue_decode_eos_check_interval == 0)
         return jnp.logical_and(
             not_done,
@@ -422,11 +442,11 @@ def _decode_core_impl(
             lp_val_buf = lp_val_buf.at[i].set(lp_val_step)
             lp_ranks_buf = lp_ranks_buf.at[i].set(lp_ranks_step)
         if continue_decode_eos_check_interval <= 0:
-            # cond_fn never reads the EOS flag in this mode. Carrying it
-            # unchanged lets the compiler drop the per-step `any_hit_eos`
-            # reduction, which is a cross-DP all-reduce over every device
-            # on each decode iteration.
-            new_eos_flag = eos_flag
+            # No per-step any-EOS exit in this mode, so the compiler can drop
+            # the per-step `any_hit_eos` reduction, a cross-DP all-reduce over
+            # every device on each decode iteration. The flag carries the
+            # periodic all-done test instead.
+            new_eos_flag = _all_done(i, new_mask)
         else:
             new_eos_flag = jnp.logical_or(eos_flag, hit)
         return _pack(i + 1, next_ct, new_mask, new_pos, new_sl, kvc, tb, eb,
