@@ -214,6 +214,9 @@ echo "Using vLLM hash: $(git rev-parse HEAD)"
 
 # Overwrite a few of the vLLM benchmarking scripts with the TPU Inference ones
 cp -r "$root_dir"/tpu_inference/scripts/vllm/benchmarking/*.py "$root_dir"/vllm/benchmarks/
+# Remove the vllm benchmarks/kernels/ package marker so it does not shadow
+# the real 'kernels' pip package that transformers imports.
+rm -f "$root_dir"/vllm/benchmarks/kernels/__init__.py
 echo "Using TPU Inference hash: $(git -C "$root_dir"/tpu_inference rev-parse HEAD)"
 
 checkThroughputAndRouge() {
