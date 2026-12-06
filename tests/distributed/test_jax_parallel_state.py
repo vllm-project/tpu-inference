@@ -23,6 +23,9 @@ class TestJaxParallelState(unittest.TestCase):
     def setUp(self):
         jax_parallel_state._PP = jax_parallel_state.GroupCoordinator(0, 2)
 
+    def tearDown(self):
+        jax_parallel_state._PP = None
+
     @patch("tpu_inference.distributed.jax_parallel_state.transfer")
     def test_init_pp_distributed_environment_ipv4(self, mock_transfer):
         mock_device = MagicMock()

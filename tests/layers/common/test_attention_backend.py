@@ -325,6 +325,7 @@ def test_draft_step_fun_populates_vllm_config_in_wrapper_context(
                         lambda vllm_config, mesh: None)
     monkeypatch.setattr(vllm_model_wrapper, "set_forward_context",
                         lambda **kwargs: nullcontext())
+    monkeypatch.setattr(VllmModelWrapper, "_apply_pp_patch", lambda self: None)
 
     vllm_config = SimpleNamespace(
         quant_config=None,
