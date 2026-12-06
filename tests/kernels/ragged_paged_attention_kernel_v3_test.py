@@ -55,6 +55,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         k_scale: float | None = None,
         v_scale: float | None = None,
         use_causal_mask: bool = True,
+        d_vmem_limit_bytes: int | None = None,
     ):
         rng = np.random.default_rng(1234)
 
@@ -181,6 +182,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             **kwargs,
             m_block_sizes=(bq_sz, bkv_sz, bq_csz, bkv_csz),
             vmem_limit_bytes=vmem_limit_bytes,
+            d_vmem_limit_bytes=d_vmem_limit_bytes,
         )
         output = output[:cu_q_lens[distribution[-1]]]
 
@@ -324,6 +326,31 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             dtype,
             num_pages,
         )
+
+    def test_ragged_paged_attention_decode_vmem_limit(self):
+        """A lower decode VMEM limit leaves the results unchanged."""
+        seq_lens = [(1, 18), (1, 129), (1, 597), (1, 122), (1, 64), (1, 322),
+                    (1, 463), (1, 181)]
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            jnp.bfloat16,
+            jnp.bfloat16,
+            1000,
+            d_vmem_limit_bytes=32 * 1024 * 1024,
+        )
+
+    def test_ragged_paged_attention_decode_vmem_limit_should_be_positive(self):
+        with self.assertRaisesRegex(ValueError, "d_vmem_limit_bytes"):
+            self._test_ragged_paged_attention([(1, 18)], (32, 8),
+                                              128,
+                                              16,
+                                              jnp.bfloat16,
+                                              jnp.bfloat16,
+                                              1000,
+                                              d_vmem_limit_bytes=0)
 
     @parameterized.product(dtype=[jnp.float32, jnp.bfloat16], )
     def test_ragged_paged_attention_prefill_only(self, dtype):
@@ -777,6 +804,17 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
                                                max_num_seqs=256,
                                                pages_per_seq=1024,
                                                case=case)
+
+    def test_case_vmem_limit_bytes(self):
+        limit = self._k.case_vmem_limit_bytes
+        mib = 1024 * 1024
+        RpaCase = self._k.RpaCase
+        self.assertEqual(limit(RpaCase.DECODE, 64 * mib, 24 * mib), 24 * mib)
+        # Never above the overall limit, and only for the decode case.
+        self.assertEqual(limit(RpaCase.DECODE, 16 * mib, 24 * mib), 16 * mib)
+        self.assertEqual(limit(RpaCase.MIXED, 64 * mib, 24 * mib), 64 * mib)
+        self.assertEqual(limit(RpaCase.PREFILL, 64 * mib, 24 * mib), 64 * mib)
+        self.assertEqual(limit(RpaCase.DECODE, 64 * mib, None), 64 * mib)
 
     def test_kernel_has_no_env_dependency(self):
         # The kernel module must not import tpu_inference.envs (self-contained).

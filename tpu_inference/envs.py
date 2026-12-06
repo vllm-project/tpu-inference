@@ -54,6 +54,9 @@ if TYPE_CHECKING:
     RPA_V3_DECODE_BLOCK_SIZES: list[int] = []
     RPA_V3_PREFILL_BLOCK_SIZES: list[int] = []
     RPA_V3_MIXED_BLOCK_SIZES: list[int] = []
+    # Optional operator override for the RPA v3 decode scoped-VMEM limit, in
+    # MiB. 0 (default) = the kernel's default limit for every case.
+    RPA_V3_DECODE_VMEM_LIMIT_MIB: int = 0
     FORCE_MOE_RANDOM_ROUTING: bool = False
     JITTED_MM_MODULE_KEYS: list[str] = []
     REGISTER_MM_MODULE_CUSTOM_PYTREE_CLASSES: list[str] = []
@@ -418,6 +421,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     env_int_list("RPA_V3_PREFILL_BLOCK_SIZES"),
     "RPA_V3_MIXED_BLOCK_SIZES":
     env_int_list("RPA_V3_MIXED_BLOCK_SIZES"),
+    # Scoped-VMEM limit of the RPA v3 decode launch in MiB (0 = unset). The
+    # kernel requests the whole VMEM for every launch by default, which leaves
+    # XLA nothing to keep resident around the decode attention call. Size it
+    # for the decode block sizes in use: a value below what they need fails to
+    # compile. Prefill and mixed launches keep the default limit.
+    "RPA_V3_DECODE_VMEM_LIMIT_MIB":
+    lambda: int(os.getenv("RPA_V3_DECODE_VMEM_LIMIT_MIB") or "0"),
     # Force random expert routing in MoE layers (for testing purposes only)
     "FORCE_MOE_RANDOM_ROUTING":
     env_bool("FORCE_MOE_RANDOM_ROUTING", default=False),

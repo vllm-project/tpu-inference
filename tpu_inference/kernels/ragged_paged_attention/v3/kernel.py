@@ -258,6 +258,15 @@ def get_vmem_estimate_bytes(
     return cdiv(total_bits, 8)
 
 
+def case_vmem_limit_bytes(case, vmem_limit_bytes, d_vmem_limit_bytes):
+    """The scoped-VMEM limit of one case's pallas_call: d_vmem_limit_bytes
+    (capped at vmem_limit_bytes) for DECODE when it is set, otherwise
+    vmem_limit_bytes."""
+    if case == RpaCase.DECODE and d_vmem_limit_bytes is not None:
+        return min(vmem_limit_bytes, d_vmem_limit_bytes)
+    return vmem_limit_bytes
+
+
 def get_kv_cache_shape(
     total_num_pages,
     page_size,
@@ -1348,6 +1357,7 @@ def static_validate_inputs(
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
     vmem_limit_bytes: int | None = None,
+    d_vmem_limit_bytes: int | None = None,
 ):
     """Validate inputs to the RPA kernel statically."""
     if use_causal_mask:
@@ -1483,6 +1493,8 @@ def static_validate_inputs(
 
     if vmem_limit_bytes is not None and vmem_limit_bytes <= 0:
         raise ValueError(f"{vmem_limit_bytes=} must be positive.")
+    if d_vmem_limit_bytes is not None and d_vmem_limit_bytes <= 0:
+        raise ValueError(f"{d_vmem_limit_bytes=} must be positive.")
 
     # No constraints for the following inputs.
     del sm_scale
@@ -1578,6 +1590,7 @@ def get_default_block_sizes(
         "p_block_sizes",
         "m_block_sizes",
         "vmem_limit_bytes",
+        "d_vmem_limit_bytes",
         "debug_mode",
         "disable_bounds_checks",
         "disable_semaphore_checks",
@@ -1620,6 +1633,7 @@ def ragged_paged_attention(
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
     vmem_limit_bytes: int | None = None,
+    d_vmem_limit_bytes: int | None = None,
     # Debug params.
     debug_mode: bool = False,
     disable_bounds_checks: bool = True,
@@ -1657,6 +1671,10 @@ def ragged_paged_attention(
     p_block_sizes: the block sizes for the prefill case.
     m_block_sizes: the block sizes for the mixed case.
     vmem_limit_bytes: the vmem limit for the pallas kernel.
+    d_vmem_limit_bytes: a lower vmem limit for the decode case only (at most
+      vmem_limit_bytes; None keeps vmem_limit_bytes). Leaving the rest of the
+      scoped VMEM free lets XLA keep data resident around the decode call; a
+      value below what the decode blocks need fails to compile.
     debug_mode: if true, RPA does not issue any DMAs or run flash attention but
       print debug info. Need to compile with `--xla_tpu_enable_log_recorder`.
     disable_bounds_checks: if true, disable bounds checks.
@@ -1704,6 +1722,7 @@ def ragged_paged_attention(
         p_block_sizes=p_block_sizes,
         m_block_sizes=m_block_sizes,
         vmem_limit_bytes=vmem_limit_bytes,
+        d_vmem_limit_bytes=d_vmem_limit_bytes,
     )
 
     actual_num_q_heads = q.shape[1]
@@ -1841,7 +1860,8 @@ def ragged_paged_attention(
                 # TODO(jevinjiang): since each sequence depends on the previous
                 # one, we need some extra work to support Megacore mode.
                 dimension_semantics=("arbitrary", ),
-                vmem_limit_bytes=vmem_limit_bytes,
+                vmem_limit_bytes=case_vmem_limit_bytes(case, vmem_limit_bytes,
+                                                       d_vmem_limit_bytes),
                 # Paged attention invokes multiple small DMAs for each pages
                 # instead of a single large DMA. Therefore, the overhead of bounds
                 # checking becomes too significant so we disable it.
