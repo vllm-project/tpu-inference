@@ -650,6 +650,24 @@ class TestHybridCoordinatorHooks:
             propagate_mamba_num_blocks(engine_core, cfg, vllm_config)
         assert hc_mod.get_mamba_num_blocks() is None
 
+    def test_propagate_mamba_num_blocks_rejects_align_split_brain(self):
+        from types import SimpleNamespace
+
+        from tpu_inference.core.hybrid_coordinator import \
+            propagate_mamba_num_blocks
+
+        cfg = _make_mock_hybrid_kv_cache_config(num_attn_blocks=100,
+                                                mamba_num_blocks=None)
+        vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=True,
+                                         mamba_block_size=None),
+            model_config=SimpleNamespace(is_hybrid=False),
+        )
+        engine_core = MagicMock()
+        with pytest.raises(ValueError, match="model_config.is_hybrid"):
+            propagate_mamba_num_blocks(engine_core, cfg, vllm_config)
+        engine_core.collective_rpc.assert_not_called()
+
     def test_executor_mixin_publishes_after_workers_allocate(self):
         import tpu_inference.core.hybrid_coordinator as hc_mod
         from tpu_inference.core.hybrid_coordinator import \

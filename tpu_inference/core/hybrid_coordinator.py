@@ -17,8 +17,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.request import Request, RequestStatus
 
-from tpu_inference.core.mamba_prefix_caching import \
-    mamba_prefix_caching_enabled
+from tpu_inference.core.mamba_prefix_caching import (
+    mamba_prefix_caching_enabled, validate_mamba_prefix_caching_config)
 from tpu_inference.logger import init_logger
 
 logger = init_logger(__name__)
@@ -774,6 +774,9 @@ def propagate_mamba_num_blocks(rpc_owner: Any, kv_cache_config: Any,
     Returns None when the model has no mamba layers."""
     if not any(is_mamba_group(g) for g in kv_cache_config.kv_cache_groups):
         return None
+    validate_mamba_prefix_caching_config(
+        getattr(vllm_config, "cache_config", None),
+        getattr(vllm_config, "model_config", None))
     reported = [
         v for v in rpc_owner.collective_rpc("get_mamba_num_blocks")
         if v is not None
