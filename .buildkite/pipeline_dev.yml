@@ -12,137 +12,102 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Dev pipeline for tpu-inference-dev.
-# Demo/sample steps showing how to run custom tests on tpu7x.
-# Copy and adapt any step for your own experiments.
-#
-# HOW TO TRIGGER THIS PIPELINE
-# ─────────────────────────────
-# Option A — Buildkite UI:
-#   Go to https://buildkite.com/vllm/tpu-inference-dev
-#   Click "New Build", set branch to your branch, click "Create Build".
-#
-# Option B — Buildkite API (requires BUILDKITE_API_TOKEN in your env):
-#   curl -s -X POST \
-#     -H "Authorization: Bearer $BUILDKITE_API_TOKEN" \
-#     -H "Content-Type: application/json" \
-#     "https://api.buildkite.com/v2/organizations/vllm/pipelines/tpu-inference-dev/builds" \
-#     -d "{\"commit\": \"$(git rev-parse HEAD)\", \"branch\": \"$(git rev-parse --abbrev-ref HEAD)\", \"message\": \"my test\"}"
-#
-# HOW TO CUSTOMIZE
-# ─────────────────
-# 1. On your branch, edit this file — use any demo step below as a starting point.
-# 2. Change the command, model, env vars, or queue as needed.
-# 3. Trigger the pipeline — only your branch's file is used.
-
 steps:
-
-  # -----------------------------------------------------------------
-  # Build Step (required by all demo steps below)
-  # -----------------------------------------------------------------
-  - label: ":docker: Build and Push Base Image (tpu7x)"
-    key: tpu7x_build_docker
-    agents:
-      queue: cpu_64_core
-    env:
-      TPU_VERSION: "tpu7x"
-    commands:
-      - bash -c 'source .buildkite/scripts/setup_docker_env.sh && setup_environment "vllm-tpu" "false" "true"'
-
-  # -----------------------------------------------------------------
-  # Demo 1: offline_inference.py
-  # Shows the simplest pattern: run a Python script inside Docker.
-  # Use this as a starting point for any offline batch inference test.
-  # -----------------------------------------------------------------
-  - label: "tpu7x [demo] offline_inference.py"
-    key: tpu7x_demo_offline_inference
-    depends_on: tpu7x_build_docker
-    env:
-      USE_PREBUILT_IMAGE: "1"
-      TPU_VERSION: "tpu7x"
-    agents:
-      queue: tpu_v7x_2_queue
-    commands:
-      - |
-        # Run offline inference with a small model.
-        # --tensor-parallel-size 2: tp=1 is currently unsupported on tpu7x.
-        # Customize --model, --max-model-len, --max-tokens as needed.
-        .buildkite/scripts/run_in_docker.sh bash -c '
-          python3 examples/offline_inference.py \
-            --model Qwen/Qwen3-0.6B \
-            --tensor-parallel-size 2 \
-            --max-model-len 1024 \
-            --max-tokens 128'
-
-  # -----------------------------------------------------------------
-  # Demo 2: vllm serve + vllm bench serve
-  # Shows how to start a server and run a benchmark against it.
-  # Uses --dataset-name random so no dataset file is needed.
-  # -----------------------------------------------------------------
-  - label: "tpu7x [demo] vllm serve + vllm bench serve"
-    key: tpu7x_demo_serve_bench
-    depends_on: tpu7x_build_docker
-    env:
-      USE_PREBUILT_IMAGE: "1"
-      TPU_VERSION: "tpu7x"
-    agents:
-      queue: tpu_v7x_2_queue
-    commands:
-      - |
-        # Customize behaviour via env vars: MODEL, PORT, TENSOR_PARALLEL_SIZE,
-        # MAX_MODEL_LEN, RANDOM_INPUT_LEN, RANDOM_OUTPUT_LEN, NUM_PROMPTS, NUM_WARMUPS.
-        .buildkite/scripts/run_in_docker.sh bash .buildkite/scripts/run_benchmark_demo.sh
-
-  # -----------------------------------------------------------------
-  # Demo 3: DCN-based P/D disaggregation
-  # Mirrors test_25 in pipeline_jax.yml.
-  # Uses run_disagg.sh which delegates to examples/disagg/.
-  # Requires a multi-chip queue (tpu_v7x_8_queue).
-  # -----------------------------------------------------------------
-  - label: "tpu7x [demo] E2E disaggregation (DCN P/D)"
-    key: tpu7x_demo_disagg
-    depends_on: tpu7x_build_docker
-    env:
-      USE_PREBUILT_IMAGE: "1"
-      TPU_VERSION: "tpu7x"
-      # Customize these to change the disagg benchmark behaviour.
-      MODEL: "Qwen/Qwen3-0.6B"
-      INPUT_LEN: 1024
-      OUTPUT_LEN: 128
-      NUM_PROMPTS: 5
-      RANDOM_SEED: 10
-      MAX_CONCURRENCY: 4
-      TEST_MODE: 1
-    agents:
-      queue: tpu_v7x_8_queue
-    commands:
-      - .buildkite/scripts/run_disagg.sh
-
-  # -----------------------------------------------------------------
-  # Demo 4: Ray-based multi-host inference
-  # Mirrors test_26 in pipeline_jax.yml.
-  # Uses run_multihost.sh to serve a large model across 16 chips (2 hosts).
-  # Requires a 16-chip queue (tpu_v7x_16_queue).
-  # -----------------------------------------------------------------
-  - label: "tpu7x [demo] Ray-based multi-host"
-    key: tpu7x_demo_multihost
-    env:
-      TPU_VERSION: "tpu7x"
-    agents:
-      queue: tpu_v7x_16_queue
-    commands:
-      - |
-        MODEL="gs://tpu-commons-ci/qwen/models--Qwen--Qwen3-30B-A3B/snapshots/ad44e777bcd18fa416d9da3bd8f70d33ebb85d39"
-        .buildkite/scripts/run_multihost.sh \
-          "vllm serve \${MODEL} \
-            --port 8000 \
-            --tensor-parallel-size 16 \
-            --trust-remote-code \
-            --max-model-len 1024 \
-            --no-async-scheduling \
-            --load-format=runai_streamer \
-            --no-enable-prefix-caching" \
-          "curl http://localhost:8000/v1/completions \
-            -X POST \
-            -H 'Content-Type: application/json' \
-            -d '{\"model\": \"${MODEL}\", \"prompt\": \"San Francisco is a\", \"max_tokens\": 50}'"
+- label: ':docker: Build base image (tpu6e)'
+  key: tpu6e_build_docker
+  timeout_in_minutes: 60
+  agents:
+    queue: cpu_64_core
+  retry:
+    automatic:
+    - exit_status: '*'
+      limit: 3
+  env:
+    BM_INFRA: 'true'
+    TPU_VERSION: tpu6e
+  commands:
+  - bash -c 'source .buildkite/scripts/setup_docker_env.sh && setup_environment "vllm-tpu"
+    "false" "true"'
+- label: ':kubernetes: tpu6e E2E MLPerf tests for JAX models'
+  key: tpu6e_test_0
+  depends_on: tpu6e_build_docker
+  timeout_in_minutes: 1440
+  agents:
+    queue: kube
+  plugins:
+  - kubernetes:
+      podTemplate: tpu-launcher
+  env:
+    TPU_VERSION: tpu6e
+    MODEL_IMPL_TYPE: auto
+    SHAPE: ct6e-standard-1t/1x1
+    USE_PREBUILT_IMAGE: '1'
+  commands:
+  - .buildkite/kubernetes/run.sh bash /workspace/tpu_inference/tests/e2e/benchmarking/mlperf.sh
+- label: ':kubernetes: tpu6e JAX unit tests'
+  key: tpu6e_test_7
+  parallelism: 4
+  depends_on: tpu6e_build_docker
+  timeout_in_minutes: 1440
+  agents:
+    queue: kube
+  plugins:
+  - kubernetes:
+      podTemplate: tpu-launcher
+  env:
+    TPU_VERSION: tpu6e
+    MODEL_IMPL_TYPE: auto
+    SHAPE: ct6e-standard-1t/1x1
+    USE_PREBUILT_IMAGE: '1'
+  commands:
+  - ".buildkite/kubernetes/run.sh bash -c '\n  cd /workspace/tpu_inference\n  export\
+    \ COVERAGE_FILE=/tmp/.coverage.unit_$${BUILDKITE_PARALLEL_JOB}.tpu6e\n  # bktec\
+    \ uploads the results itself, over the same OIDC token it plans\n  # with; without\
+    \ the suite token the pytest collector stays quiet\n  # rather than reporting\
+    \ every test a second time.\n  echo aW1wb3J0IGZubWF0Y2gKaW1wb3J0IGdsb2IKaW1wb3J0IGpzb24KaW1wb3J0IG9zCmltcG9ydCBzaGxleAppbXBvcnQgc2lnbmFsCmltcG9ydCBzdWJwcm9jZXNzCmltcG9ydCBzeXMKCkNGRyA9IGpzb24ubG9hZHMoJ3siZXhjbHVkZSI6IFsie3Rlc3RzL2tlcm5lbHMvKiosdGVzdHMvbG9yYS8qKix0ZXN0cy9lMmUvKiosdGVzdHMvbW9kZWxzL2pheC90ZXN0X2RlZXBzZWVrX3YzLnB5LHRlc3RzL29mZmxvYWQvdHB1X29mZmxvYWRfbXVsdGlfcmVxdWVzdF9hY2N1cmFjeV90ZXN0LnB5LHRlc3RzL29mZmxvYWQvdHB1X29mZmxvYWRfYWNjdXJhY3lfdGVzdC5weSx0ZXN0cy9vZmZsb2FkL3RwdV9vZmZsb2FkX3BlcmZvcm1hbmNlX3Rlc3QucHksdGVzdHMvY29yZS90ZXN0X2RwX2dyb3VwX3NhbXBsaW5nX3ByZWZpeF9jYWNoZS5weSx0ZXN0cy9ydW5uZXIvdGVzdF9hc3luY19sb2dwcm9icy5weSx0ZXN0cy9ydW5uZXIvdGVzdF9wcm9jZXNzZWRfbG9ncHJvYnMucHksdGVzdHMvcnVubmVyL3Rlc3RfbW9lX2V4cGVydF9pZHMucHl9Il0sICJpbmNsdWRlIjogWyJ0ZXN0cy8qKi97dGVzdF8qLCpfdGVzdH0ucHkiXSwgInBhcmFsbGVsaXNtIjogNCwgInRlc3RfY21kIjogInB5dGhvbjMgLW0gcHl0ZXN0IC1zIC12IC0tbWF4ZmFpbD01IC0tdGI9c2hvcnQgLS1jb3YtY29uZmlnPS93b3Jrc3BhY2UvdHB1X2luZmVyZW5jZS8uY292ZXJhZ2VyYyAtLWNvdiB0cHVfaW5mZXJlbmNlIC0tY292LXJlcG9ydD0gXCctLWp1bml0LXhtbD17e3Jlc3VsdFBhdGh9fVwnIFwne3t0ZXN0RXhhbXBsZXN9fVwnIiwgInVuc2V0X3ZhcnMiOiBbIkJVSUxES0lURV9BTkFMWVRJQ1NfVE9LRU4iXX0nKQoKCmRlZiBleHBhbmRfYnJhY2VzKHBhdCk6CiAgZGVwdGggPSAwCiAgc3RhcnQgPSAtMQogIHBhcnRzID0gW10KICBjdXIgPSBbXQogIGZvciBpLCBjaCBpbiBlbnVtZXJhdGUocGF0KToKICAgIGlmIGNoID09ICd7JzoKICAgICAgaWYgZGVwdGggPT0gMDoKICAgICAgICBzdGFydCA9IGkKICAgICAgICBwYXJ0cyA9IFtdCiAgICAgICAgY3VyID0gW10KICAgICAgZWxzZToKICAgICAgICBjdXIuYXBwZW5kKGNoKQogICAgICBkZXB0aCArPSAxCiAgICBlbGlmIGNoID09ICd9JzoKICAgICAgZGVwdGggLT0gMQogICAgICBpZiBkZXB0aCA9PSAwIGFuZCBzdGFydCA+PSAwOgogICAgICAgIHBhcnRzLmFwcGVuZCgnJy5qb2luKGN1cikpCiAgICAgICAgcHJlZml4ID0gcGF0WzpzdGFydF0KICAgICAgICBzdWZmaXggPSBwYXRbaSArIDEgOl0KICAgICAgICBvdXQgPSBbXQogICAgICAgIGZvciBwIGluIHBhcnRzOgogICAgICAgICAgb3V0LmV4dGVuZChleHBhbmRfYnJhY2VzKHByZWZpeCArIHAgKyBzdWZmaXgpKQogICAgICAgIHJldHVybiBvdXQKICAgICAgY3VyLmFwcGVuZChjaCkKICAgIGVsaWYgY2ggPT0gJywnIGFuZCBkZXB0aCA9PSAxOgogICAgICBwYXJ0cy5hcHBlbmQoJycuam9pbihjdXIpKQogICAgICBjdXIgPSBbXQogICAgZWxpZiBkZXB0aCA+PSAxOgogICAgICBjdXIuYXBwZW5kKGNoKQogIHJldHVybiBbcGF0XQoKCmRlZiBub3JtKHBhdGgpOgogIHBhdGggPSBwYXRoLnJlcGxhY2Uob3Muc2VwLCAnLycpCiAgd2hpbGUgcGF0aC5zdGFydHN3aXRoKCcuLycpOgogICAgcGF0aCA9IHBhdGhbMjpdCiAgcmV0dXJuIHBhdGgKCgppbmNfcGF0cyA9IFtdCmZvciByYXdfcGF0IGluIENGR1snaW5jbHVkZSddOgogIGluY19wYXRzLmV4dGVuZChleHBhbmRfYnJhY2VzKHJhd19wYXQpKQpleGNfcGF0cyA9IFtdCmZvciByYXdfcGF0IGluIENGR1snZXhjbHVkZSddOgogIGV4Y19wYXRzLmV4dGVuZChleHBhbmRfYnJhY2VzKHJhd19wYXQpKQoKaW5jbHVkZWQgPSBzZXQoKQpmb3IgcGF0IGluIGluY19wYXRzOgogIGZvciBtYXRjaCBpbiBnbG9iLmdsb2IocGF0LCByZWN1cnNpdmU9VHJ1ZSk6CiAgICBpZiBvcy5wYXRoLmlzZmlsZShtYXRjaCk6CiAgICAgIGluY2x1ZGVkLmFkZChub3JtKG1hdGNoKSkKCmV4Y2x1ZGVkID0gc2V0KCkKZm9yIHBhdCBpbiBleGNfcGF0czoKICBmb3IgbWF0Y2ggaW4gZ2xvYi5nbG9iKHBhdCwgcmVjdXJzaXZlPVRydWUpOgogICAgZXhjbHVkZWQuYWRkKG5vcm0obWF0Y2gpKQoKZmlsZXMgPSBbXQpmb3IgcGF0aCBpbiBzb3J0ZWQoaW5jbHVkZWQpOgogIGlmIHBhdGggaW4gZXhjbHVkZWQ6CiAgICBjb250aW51ZQogIHNraXAgPSBGYWxzZQogIGZvciBlcCBpbiBleGNfcGF0czoKICAgIGlmIGVwLmVuZHN3aXRoKCcvKionKSBhbmQgKHBhdGguc3RhcnRzd2l0aChlcFs6LTJdKSBvciBwYXRoID09IGVwWzotM10pOgogICAgICBza2lwID0gVHJ1ZQogICAgICBicmVhawogICAgaWYgZm5tYXRjaC5mbm1hdGNoKHBhdGgsIGVwKToKICAgICAgc2tpcCA9IFRydWUKICAgICAgYnJlYWsKICBpZiBub3Qgc2tpcDoKICAgIGZpbGVzLmFwcGVuZChwYXRoKQoKaWR4ID0gaW50KG9zLmVudmlyb24uZ2V0KCdCVUlMREtJVEVfUEFSQUxMRUxfSk9CJywgJzAnKSBvciAnMCcpCnRvdGFsID0gbWF4KAogICAgMSwKICAgIGludCgKICAgICAgICBvcy5lbnZpcm9uLmdldCgnQlVJTERLSVRFX1BBUkFMTEVMX0pPQl9DT1VOVCcsIHN0cihDRkdbJ3BhcmFsbGVsaXNtJ10pKQogICAgICAgIG9yIHN0cihDRkdbJ3BhcmFsbGVsaXNtJ10pCiAgICApLAopCnNoYXJkID0gZmlsZXNbaWR4Ojp0b3RhbF0KcHJpbnQoCiAgICBmJ1tkZXYtYmt0ZWMtZmFsbGJhY2tdIHNoYXJkIHtpZHh9L3t0b3RhbH06ICcKICAgIGYne2xlbihzaGFyZCl9L3tsZW4oZmlsZXMpfSB0ZXN0IGZpbGVzJywKICAgIGZsdXNoPVRydWUsCikKaWYgbm90IHNoYXJkOgogIHN5cy5leGl0KDApCgpyZXN1bHRfcGF0aCA9IGYnL3RtcC9ia3RlYy1kZXYtanVuaXQte2lkeH0ueG1sJwphcmd2ID0gW10KaGFzX2V4YW1wbGVzID0gRmFsc2UKZm9yIHRvayBpbiBzaGxleC5zcGxpdChDRkdbJ3Rlc3RfY21kJ10pOgogIGlmIHRvayA9PSAne3t0ZXN0RXhhbXBsZXN9fSc6CiAgICBhcmd2LmV4dGVuZChzaGFyZCkKICAgIGhhc19leGFtcGxlcyA9IFRydWUKICBlbGlmICd7e3Rlc3RFeGFtcGxlc319JyBpbiB0b2s6CiAgICBhcmd2LmFwcGVuZCgKICAgICAgICB0b2sucmVwbGFjZSgne3t0ZXN0RXhhbXBsZXN9fScsICcgJy5qb2luKHNoYXJkKSkucmVwbGFjZSgKICAgICAgICAgICAgJ3t7cmVzdWx0UGF0aH19JywgcmVzdWx0X3BhdGgKICAgICAgICApCiAgICApCiAgICBoYXNfZXhhbXBsZXMgPSBUcnVlCiAgZWxzZToKICAgIGFyZ3YuYXBwZW5kKHRvay5yZXBsYWNlKCd7e3Jlc3VsdFBhdGh9fScsIHJlc3VsdF9wYXRoKSkKaWYgbm90IGhhc19leGFtcGxlczoKICBhcmd2LmV4dGVuZChzaGFyZCkKCmVudiA9IGRpY3Qob3MuZW52aXJvbikKZW52LnNldGRlZmF1bHQoJ1BZVEhPTkZBVUxUSEFORExFUicsICcxJykKZW52LnNldGRlZmF1bHQoJ1BZVEhPTlVOQlVGRkVSRUQnLCAnMScpCmZvciB2YXIgaW4gQ0ZHWyd1bnNldF92YXJzJ106CiAgZW52LnBvcCh2YXIsIE5vbmUpCnJjID0gc3VicHJvY2Vzcy5ydW4oYXJndiwgZW52PWVudiwgY2hlY2s9RmFsc2UpLnJldHVybmNvZGUKc2lnX25vdGUgPSAnJwppZiByYyA8IDA6CiAgdHJ5OgogICAgc2lnX25vdGUgPSBmJyAoc2lnbmFsIHtzaWduYWwuU2lnbmFscygtcmMpLm5hbWV9KScKICBleGNlcHQgVmFsdWVFcnJvcjoKICAgIHNpZ19ub3RlID0gZicgKHNpZ25hbCB7LXJjfSknCmVsaWYgcmMgPiAxMjg6CiAgdHJ5OgogICAgc2lnX25vdGUgPSBmJyAoc2lnbmFsIHtzaWduYWwuU2lnbmFscyhyYyAtIDEyOCkubmFtZX0pJwogIGV4Y2VwdCBWYWx1ZUVycm9yOgogICAgc2lnX25vdGUgPSBmJyAoc2lnbmFsIHtyYyAtIDEyOH0pJwpwcmludCgKICAgIGYnW2Rldi1ia3RlYy1mYWxsYmFja10gc2hhcmQge2lkeH0ve3RvdGFsfSBleGl0ZWQgd2l0aCByYz17cmN9e3NpZ19ub3RlfScsCiAgICBmbHVzaD1UcnVlLAopCnN5cy5leGl0KHJjKQo=\
+    \ | base64 -d | python3 -\n  rc=$?\n  if ! (cd /tmp && buildkite-agent artifact\
+    \ upload .coverage.unit_$${BUILDKITE_PARALLEL_JOB}.tpu6e); then\n    echo \"ERROR:\
+    \ coverage of shard $${BUILDKITE_PARALLEL_JOB} was produced but could not be uploaded\"\
+    \ >&2\n    [ \"$$rc\" -eq 0 ] && rc=1\n  fi\n  exit $$rc\n'"
+- label: ':kubernetes: tpu6e Correctness tests for DP (single-host)'
+  key: tpu6e_DP_CorrectnessTest_Single_Host
+  depends_on: tpu6e_build_docker
+  timeout_in_minutes: 1440
+  agents:
+    queue: kube
+  plugins:
+  - kubernetes:
+      podTemplate: tpu-launcher
+  env:
+    TPU_VERSION: tpu6e
+    MODEL_IMPL_TYPE: vllm
+    SHAPE: ct6e-standard-8t/2x4
+    NEW_MODEL_DESIGN: '1'
+    USE_PREBUILT_IMAGE: '1'
+  commands:
+  - ".buildkite/kubernetes/run.sh \\\n  bash -c 'python3 -m pytest -s -v -x /workspace/tpu_inference/tests/e2e/test_data_parallel.py::test_dp_correctness'"
+- label: ':kubernetes: tpu6e Performance benchmarks for meta-llama/Llama-3.1-8B-Instruct'
+  key: tpu6e_meta-llama_Llama-3_1-8B-Instruct_Benchmark
+  depends_on: tpu6e_build_docker
+  timeout_in_minutes: 1440
+  agents:
+    queue: kube
+  plugins:
+  - kubernetes:
+      podTemplate: tpu-launcher
+  env:
+    TPU_VERSION: tpu6e
+    MODEL_IMPL_TYPE: vllm
+    TEST_MODEL: meta-llama/Llama-3.1-8B-Instruct
+    TENSOR_PARALLEL_SIZE: '1'
+    MINIMUM_THROUGHPUT_THRESHOLD: '10.77'
+    INPUT_LEN: '1800'
+    OUTPUT_LEN: '128'
+    PREFIX_LEN: '0'
+    MAX_MODEL_LEN: '2048'
+    MAX_NUM_SEQS: '256'
+    MAX_NUM_BATCHED_TOKENS: '1024'
+    SHAPE: ct6e-standard-1t/1x1
+    USE_PREBUILT_IMAGE: '1'
+  commands:
+  - .buildkite/kubernetes/run.sh bash /workspace/tpu_inference/tests/e2e/benchmarking/benchmark.sh
