@@ -190,6 +190,90 @@ def test_hbm_usage_bytes_non_addressable_devices(_):
     remote.memory_stats.assert_not_called()
 
 
+@patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", False)
+@patch("jax.process_count", return_value=2)
+@patch("jax.process_index", return_value=0)
+def test_hbm_usage_bytes_multihost_device_without_process_index(_pi, _pc):
+    """Handles custom device objects lacking process_index in multi-host mode."""
+
+    class _FakeDevice:
+
+        def __init__(self, stats=None, err=None):
+            self._stats = stats
+            self._err = err
+            self.calls = 0
+
+        def memory_stats(self):
+            self.calls += 1
+            if self._err is not None:
+                raise self._err
+            return self._stats
+
+    remote_like = _FakeDevice(
+        err=RuntimeError("MemoryStats is only supported for addressable PjRt devices")
+    )
+    local1 = _FakeDevice(stats={
+        "bytes_in_use": 90 * GBYTES,
+        "bytes_limit": 128 * GBYTES
+    })
+    local2 = _FakeDevice(stats={
+        "bytes_in_use": 110 * GBYTES,
+        "bytes_limit": 128 * GBYTES
+    })
+
+    usage = hbm_usage_bytes([remote_like, local1, local2])
+
+    assert usage == [
+        (90 * GBYTES, 128 * GBYTES),
+        (90 * GBYTES, 128 * GBYTES),
+        (110 * GBYTES, 128 * GBYTES),
+    ]
+    assert local1.calls == 1
+    assert local2.calls == 1
+
+
+@patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", False)
+@patch("tpu_inference.utils.pathways_hbm_usage_gb",
+       side_effect=RuntimeError("Expected TPU devices"))
+def test_hbm_usage_bytes_fallback_when_estimation_fails(_):
+    """Falls back to default 32GB limit when memory_stats and estimation both fail."""
+    dev1 = MagicMock()
+    dev1.memory_stats.side_effect = RuntimeError("unsupported")
+    dev2 = MagicMock()
+    dev2.memory_stats.side_effect = RuntimeError("unsupported")
+
+    assert hbm_usage_bytes([dev1, dev2]) == [(0, 32 * GBYTES)] * 2
+
+
+@patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", True)
+@patch("jax.live_arrays")
+@patch("jax.devices")
+def test_hbm_usage_bytes_pathways_callable_device(mock_devices,
+                                                  mock_live_arrays):
+    """Tests pathways_hbm_usage_gb when buffer.data.device is a callable method."""
+    mock_jax_device = MagicMock()
+    mock_jax_device.device_kind = "TPU v5p"
+    mock_devices.return_value = [mock_jax_device]
+
+    mock_device1 = MagicMock()
+    mock_device2 = MagicMock()
+    devices = [mock_device1, mock_device2]
+
+    mock_data1 = MagicMock()
+    mock_data1.device = MagicMock(return_value=mock_device1)
+    mock_data1.nbytes = 4096
+
+    mock_shard1 = MagicMock()
+    mock_shard1.data = mock_data1
+
+    mock_array = MagicMock()
+    mock_array.addressable_shards = [mock_shard1]
+    mock_live_arrays.return_value = [mock_array]
+
+    usage = hbm_usage_bytes(devices)
+    assert usage == [(4096, 95 * GBYTES), (0, 95 * GBYTES)]
+
+
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", True)
 @patch("jax.live_arrays")
 @patch("jax.devices")
