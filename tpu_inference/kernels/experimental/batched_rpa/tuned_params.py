@@ -354,6 +354,8 @@ def calculate_block_sizes(
                     threshold = 800
                 case 7:
                     threshold = 1500
+                case 6:
+                    threshold = configs.V6E_PREFILL_COMPUTE_THRESHOLD
                 case _:
                     threshold = 1500
 
