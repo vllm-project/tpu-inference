@@ -142,8 +142,13 @@ cd "$root_dir"/vllm || exit
 echo "Current working directory: $(pwd)"
 echo "Using vLLM hash: $(git rev-parse HEAD)"
 
-# Overwrite a few of the vLLM benchmarking scripts with the TPU Commons ones
-cp -r "$root_dir"/tpu_inference/scripts/vllm/benchmarking/*.py "$root_dir"/vllm/benchmarks/
+# The benchmark client is TPU Inference's own copy, run from where it lives.
+# Run from vllm/benchmarks/ instead, that directory leads sys.path and its
+# kernels/ package shadows the HF `kernels` package transformers imports.
+BENCHMARK_SERVING="$root_dir"/tpu_inference/scripts/vllm/benchmarking/benchmark_serving.py
+# vLLM no longer ships benchmarks/sonnet.txt (vllm #60129); the default
+# dataset_path above still points there, so the copy kept here takes its place.
+cp "$root_dir"/tpu_inference/scripts/vllm/benchmarking/sonnet.txt "$root_dir"/vllm/benchmarks/
 echo "Using TPU Inference hash: $(git -C "$root_dir"/tpu_inference rev-parse HEAD)"
 
 checkThroughput() {
@@ -260,7 +265,7 @@ fi
 
 echo "Starting the benchmark for $test_model..."
 echo "Current working directory: $(pwd)"
-python benchmarks/benchmark_serving.py \
+python "$BENCHMARK_SERVING" \
 --backend vllm \
 --model "$test_model" \
 --dataset-name "$dataset_name" \

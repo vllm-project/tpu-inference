@@ -22,7 +22,7 @@ import jax.numpy as jnp
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1, KVConnectorRole, SupportsHMA)
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 import tpu_inference.distributed.utils as dist_utils
+from tpu_inference.core.hybrid_coordinator import is_mamba_group
 from tpu_inference.distributed.host_kv_pool_hma import HostKVPoolHMA
 from tpu_inference.distributed.kv_transfer import copy_to_host
 
@@ -207,8 +208,7 @@ class TPUConnectorHMAWorker(TPUConnectorWorker):
         self.num_groups = len(runner.kv_cache_config.kv_cache_groups)
         # Mapping of kv cache group id to whether it is mamba or full attn
         self.group_is_mamba: list[bool] = [
-            isinstance(g.kv_cache_spec, MambaSpec)
-            for g in runner.kv_cache_config.kv_cache_groups
+            is_mamba_group(g) for g in runner.kv_cache_config.kv_cache_groups
         ]
 
         # Build layer id to kv cache group id mapping
@@ -354,9 +354,13 @@ class TPUConnectorHMAWorker(TPUConnectorWorker):
                     socket = self._maybe_build_notif_socket(req_meta)
                     self._notify_pull_done(socket, req_id, req_meta.uuid)
                 else:
+                    # Full local prefix-cache hit: nothing was pulled, but
+                    # Prefill holds the KV until notified.
                     logger.info(
                         f"TPUConnectorHMA Worker {self.node_id} Decode --> "
                         f"skip insert | req_id={req_id}")
+                    socket = self._maybe_build_notif_socket(req_meta)
+                    self._notify_pull_done(socket, req_id, req_meta.uuid)
 
     def _prepare_kv_and_wait(self, req_id: str, req_meta: SendMeta):
         local_block_ids = req_meta.local_block_ids
@@ -374,18 +378,13 @@ class TPUConnectorHMAWorker(TPUConnectorWorker):
             self.kv_d2h_executor.submit(self._async_d2h_and_transfer, req_id,
                                         req_meta, kv, local_block_ids)
         else:
-            buffer_idx = -1
             # NOTE(xiang): We need to manually store the kv because:
             # Although we can set use_raw_buffers=True to let kv be safely
             # destroyed after calling await_pull, it could be a stranding
             # buffer if D never pulls it. So we have to set
             # use_raw_buffers=False and store the kv, then the kv buffer
             # will be safely destroyed by either D notifying or expiration.
-            self.reqs_wait_pull[req_id] = [
-                kv, req_meta.expiration_time, buffer_idx
-            ]
-            self.kv_pull_uuid_to_req_id_map[req_meta.uuid] = req_id
-            self.kv_transfer_server.await_pull(req_meta.uuid, kv)
+            self._register_kv_for_pull(req_id, req_meta, kv, buffer_idx=-1)
             self.stats.increment_send(sum(k.nbytes for k in kv))
 
     def _async_d2h_and_transfer(self, req_id: str, req_meta: SendMeta,
@@ -418,11 +417,11 @@ class TPUConnectorHMAWorker(TPUConnectorWorker):
                 break
             time.sleep(0.001)
 
-        self.reqs_wait_pull[req_id] = [
-            dest_buffer, req_meta.expiration_time, buffer_idx
-        ]
-        self.kv_pull_uuid_to_req_id_map[req_meta.uuid] = req_id
-        self.kv_transfer_server.await_pull(req_meta.uuid, updated_dest_buffer)
+        self._register_kv_for_pull(req_id,
+                                   req_meta,
+                                   updated_dest_buffer,
+                                   buffer_idx=buffer_idx,
+                                   pool_buffer=dest_buffer)
 
         total_bytes = sum(b.nbytes for b in updated_dest_buffer)
         logger.info(
@@ -531,7 +530,7 @@ def _select_from_kv_caches_per_group(
 ) -> list[jax.Array]:
     """Read blocks specified by `block_ids_per_group`.
 
-    Returns a flat list of arrays to be transfered. Mamaba 
+    Returns a flat list of arrays to be transferred. Mamba
     layer kv cache is a tuple of arrays and will be flattened.
     """
     indices_per_group = [

@@ -584,6 +584,10 @@ class PhasedBasedProfiler:
         profile_dir: The directory to save the profiles to.
         worker_rank: The rank of the current worker process.
         flush_interval: The number of steps between continuous logger flushes to storage.
+        num_steps_to_profile_for: Optional override for steps to profile per phase.
+        num_decode_steps_to_skip: Optional override for decode steps to skip before profiling.
+        decode_kv_len_threshold: Optional override for decode-only KV length threshold.
+        track_concurrency: Optional bool override for tracking concurrency.
 
     Attributes:
         profiling_n_steps_left: The number of steps left to profile for the current phase.
@@ -601,22 +605,40 @@ class PhasedBasedProfiler:
     def __init__(self,
                  profile_dir: str,
                  worker_rank: int = 0,
-                 flush_interval: int = 100):
+                 flush_interval: int = 100,
+                 num_steps_to_profile_for: int | None = None,
+                 num_decode_steps_to_skip: int | None = None,
+                 decode_kv_len_threshold: int | None = None,
+                 track_concurrency: bool | None = None):
         self.profiling_n_steps_left: int = 0
         self.profile_dir_with_phase_suffix: str = None
-        self.num_steps_to_profile_for: int = int(
-            os.getenv("PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR",
-                      PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR))
-        self.num_decode_steps_to_skip: int = int(
-            os.getenv("PHASED_PROFILER_NUM_DECODE_STEPS_TO_SKIP",
-                      PHASED_PROFILER_NUM_DECODE_STEPS_TO_SKIP))
+        self.num_steps_to_profile_for: int = (
+            int(num_steps_to_profile_for)
+            if num_steps_to_profile_for is not None else int(
+                os.getenv("PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR",
+                          PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR)))
+        self.num_decode_steps_to_skip: int = (
+            int(num_decode_steps_to_skip)
+            if num_decode_steps_to_skip is not None else int(
+                os.getenv("PHASED_PROFILER_NUM_DECODE_STEPS_TO_SKIP",
+                          PHASED_PROFILER_NUM_DECODE_STEPS_TO_SKIP)))
         self.decode_steps_skipped: int = 0
-        self.decode_kv_len_threshold: int = int(
-            os.getenv("PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD",
-                      PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD))
-        self.track_concurrency: bool = os.getenv(
-            "PHASED_PROFILER_TRACK_CONCURRENCY",
-            str(PHASED_PROFILER_TRACK_CONCURRENCY)).lower() in ("1", "true")
+        self.decode_kv_len_threshold: int = (
+            int(decode_kv_len_threshold)
+            if decode_kv_len_threshold is not None else int(
+                os.getenv("PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD",
+                          PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD)))
+        if track_concurrency is not None:
+            if not isinstance(track_concurrency, bool):
+                raise TypeError(
+                    f"track_concurrency must be a bool, got {type(track_concurrency).__name__}"
+                )
+            self.track_concurrency: bool = track_concurrency
+        else:
+            self.track_concurrency: bool = os.getenv(
+                "PHASED_PROFILER_TRACK_CONCURRENCY",
+                str(PHASED_PROFILER_TRACK_CONCURRENCY)).lower() in ("1",
+                                                                    "true")
         self.profile_dir: str = profile_dir
         # NOTE: we purposely don't have AMBIGUOUS here
         self.inference_phases_profiled: set = set()
@@ -926,7 +948,12 @@ class PhasedBasedProfiler:
         "final_logits_indices",
     ],
     meta_fields=[],
-    drop_fields=["draft_lengths_cpu", "req_indices_dp", "req_ids_dp"],
+    drop_fields=[
+        "draft_lengths_cpu",
+        "final_logits_indices_cpu",
+        "req_indices_dp",
+        "req_ids_dp",
+    ],
 )
 @dataclass
 class SpecDecodeMetadata:
@@ -937,6 +964,7 @@ class SpecDecodeMetadata:
     final_logits_indices: jnp.ndarray
 
     draft_lengths_cpu: Any = field(init=False, default=None)
+    final_logits_indices_cpu: Any = field(init=False, default=None)
     req_indices_dp: dict = field(init=False, default_factory=dict)
     req_ids_dp: dict = field(init=False, default_factory=dict)
 
@@ -970,21 +998,45 @@ def host_extract_sampled_tokens(
 
 def get_eos_token_id(model_config: Any) -> tuple[int, ...]:
     """Extract EOS token ID from the model configuration with fallback."""
-    eos_token_id = model_config.get_vocab_size() - 1
-    if hasattr(model_config, "hf_config"):
-        eos_token_id = getattr(model_config.hf_config, "eos_token_id",
-                               eos_token_id)
-        if eos_token_id is None:
-            eos_token_id = model_config.get_vocab_size() - 1
+    eos_ids: list[int] = []
 
-    if isinstance(eos_token_id, int):
-        return (eos_token_id, )
-    elif isinstance(eos_token_id, list):
-        return tuple(eos_token_id)
-    elif eos_token_id is None:
-        return ()
-    else:
-        return tuple(eos_token_id)
+    def _add_eos(val: Any) -> None:
+        if isinstance(val, int) and not isinstance(val, bool):
+            if val not in eos_ids:
+                eos_ids.append(val)
+        elif isinstance(val, (list, tuple, set)):
+            for item in val:
+                if isinstance(item, int) and not isinstance(item, bool):
+                    if item not in eos_ids:
+                        eos_ids.append(item)
+
+    if hasattr(model_config, "hf_config"):
+        _add_eos(getattr(model_config.hf_config, "eos_token_id", None))
+
+    if hasattr(model_config, "hf_text_config"):
+        _add_eos(getattr(model_config.hf_text_config, "eos_token_id", None))
+
+    if hasattr(model_config, "try_get_generation_config"):
+        try:
+            gen_cfg = model_config.try_get_generation_config()
+            if isinstance(gen_cfg, dict):
+                _add_eos(gen_cfg.get("eos_token_id"))
+        except Exception:
+            pass
+
+    if eos_ids:
+        return tuple(eos_ids)
+
+    if hasattr(model_config, "get_vocab_size"):
+        try:
+            vocab_size = model_config.get_vocab_size()
+            if isinstance(vocab_size,
+                          int) and not isinstance(vocab_size, bool):
+                return (vocab_size - 1, )
+        except Exception:
+            pass
+
+    return ()
 
 
 def get_pad_token_id(model_config: Any) -> int:

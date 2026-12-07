@@ -21,13 +21,14 @@ import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
 from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.runner import utils as runner_utils
 from tpu_inference.runner.utils import SpecDecodeMetadata
 from tpu_inference.spec_decode.jax.eagle3 import Eagle3Proposer
-from tpu_inference.utils import device_array
+from tpu_inference.spec_decode.methods import uses_eagle
+from tpu_inference.spec_decode.ngram_proposer import NgramProposer
+from tpu_inference.utils import device_array, safe_device_get
 
 if TYPE_CHECKING:
     from tpu_inference.layers.common.attention_metadata import \
@@ -83,8 +84,8 @@ class SpeculativeDecodingManager:
         hidden_states: Optional[jnp.ndarray] = None,
     ) -> None:
         if async_scheduling:
-            assert self.runner.speculative_config.use_eagle(
-            ), "async scheduling is only supported with eagle3 spec decoding"
+            assert uses_eagle(self.runner.speculative_config), (
+                "async scheduling is only supported with eagle3 spec decoding")
         if self.runner.speculative_config.method == "ngram":
             assert isinstance(self.runner.drafter, NgramProposer)
             # For n-gram based proposer, the drafter run on host
@@ -101,8 +102,7 @@ class SpeculativeDecodingManager:
                 self.runner.input_batch.num_tokens_no_spec,
                 self.runner.input_batch.token_ids_cpu)
             self._draft_token_ids = [tokens[:num_spec] for tokens in proposed]
-        elif self.runner.speculative_config.use_eagle(
-        ) or self.runner.speculative_config.method == "dflash":
+        elif uses_eagle(self.runner.speculative_config):
             assert input_ids is not None
             if self.runner.speculative_config.method == "dflash":
                 self._draft_token_ids = self.propose_dflash_draft_token_ids(
@@ -202,6 +202,7 @@ class SpeculativeDecodingManager:
             is_in_prefill,
             num_rejected_tokens,
             num_reqs_dp,
+            req_indices_dp=spec_decode_metadata.req_indices_dp,
         )
 
         self.runner.kv_caches, draft_token_ids = self.runner.drafter.propose(
@@ -218,7 +219,7 @@ class SpeculativeDecodingManager:
                 draft_token_ids = jnp.expand_dims(draft_token_ids, 1)
             return draft_token_ids[:, :num_spec]
         else:
-            draft_token_ids = np.array(draft_token_ids)
+            draft_token_ids = np.array(safe_device_get(draft_token_ids))
             if draft_token_ids.ndim == 1:
                 draft_token_ids = np.expand_dims(draft_token_ids, axis=-1)
             return draft_token_ids[:, :num_spec].tolist()
@@ -241,17 +242,15 @@ class SpeculativeDecodingManager:
             # When multiple KV cache groups are used (e.g., in hybrid models),
             # attn_metadata becomes a dict mapping layer names to AttentionMetadata.
             # Since all groups share the same seq_lens and input_positions, any would work for those.
-            # However, we specifically look for an attention layer key to get the correct
-            # block_tables structure, just in case the draft model (which is all attention) needs it.
-            attn_key = None
-            for key in attn_metadata.keys():
-                if ".self_attn." in key:
-                    attn_key = key
-                    break
-            if attn_key is not None:
-                attn_metadata = attn_metadata[attn_key]
-            else:
-                attn_metadata = next(iter(attn_metadata.values()))
+            # However, we specifically look for the draft layer or an attention layer key to get
+            # the correct block_tables structure for the draft model (which is all attention).
+            attn_key = (
+                "draft_layer.0" if "draft_layer.0" in attn_metadata else next(
+                    (k for k in attn_metadata
+                     if k.startswith("draft_layer.") or ".self_attn." in k),
+                    None))
+            attn_metadata = (attn_metadata[attn_key] if attn_key is not None
+                             else next(iter(attn_metadata.values())))
 
         req_ids = self.runner.input_batch.req_ids
         max_num_seqs = attn_metadata.seq_lens.shape[0]
@@ -285,7 +284,9 @@ class SpeculativeDecodingManager:
             sharding=(PartitionSpec(ShardingAxisName.ATTN_DATA)))
 
         if self.runner.speculative_config.method == "mtp":
-            aux_hidden_states_for_drafter = (hidden_states, )
+            aux_hidden_states_for_drafter = (tuple(aux_hidden_states)
+                                             if aux_hidden_states else
+                                             (hidden_states, ))
         else:
             aux_hidden_states_for_drafter = aux_hidden_states
 
@@ -298,6 +299,7 @@ class SpeculativeDecodingManager:
             is_in_prefill,
             num_rejected_tokens,
             num_reqs_dp,
+            req_indices_dp=spec_decode_metadata.req_indices_dp,
         )
 
         self.runner.kv_caches, draft_token_ids = self.runner.drafter.propose(
@@ -314,7 +316,7 @@ class SpeculativeDecodingManager:
                 draft_token_ids = jnp.expand_dims(draft_token_ids, 1)
             return draft_token_ids[:, :num_spec]
         else:
-            draft_token_ids = np.array(draft_token_ids)
+            draft_token_ids = np.array(safe_device_get(draft_token_ids))
             if draft_token_ids.ndim == 1:
                 draft_token_ids = np.expand_dims(draft_token_ids, axis=-1)
             return draft_token_ids[:, :num_spec].tolist()
@@ -413,6 +415,7 @@ class SpeculativeDecodingManager:
         padded_bonus_logits_indices = np.concatenate(out_bonus_logits_indices)
         padded_num_draft_tokens = np.concatenate(out_draft_lengths)
         padded_num_draft_tokens_cpu = padded_num_draft_tokens
+        padded_logits_indices_cpu = padded_logits_indices
         # CPU -> TPU copy.
         (padded_num_draft_tokens, padded_logits_indices,
          padded_target_logits_indices,
@@ -430,6 +433,7 @@ class SpeculativeDecodingManager:
             final_logits_indices=padded_logits_indices,
         )
         metadata.draft_lengths_cpu = padded_num_draft_tokens_cpu
+        metadata.final_logits_indices_cpu = padded_logits_indices_cpu
         metadata.req_indices_dp = req_indices_dp
         metadata.req_ids_dp = req_ids_dp
         return metadata

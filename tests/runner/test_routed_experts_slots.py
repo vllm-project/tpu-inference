@@ -33,11 +33,18 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from vllm.distributed.aux_output_connector.connector import (
-    AuxOutputConnectorMetadata, AuxOutputSchedulerConnector)
+    AuxOutputConnectorMetadata, InlineAuxOutputSchedulerConnector)
+from vllm.v1.core.single_type_kv_cache_manager import (FullAttentionManager,
+                                                       MambaManager,
+                                                       SlidingWindowManager)
+from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig,
+                                        KVCacheGroup, MambaSpec)
 
 from tpu_inference.runner.routed_experts import (RoutedExpertsStepEntry,
                                                  TPUAuxOutputWorker,
+                                                 get_routed_experts_attn_gid,
                                                  reconstruct_slots)
 from tpu_inference.runner.tpu_runner import (
     _routed_experts_step_entries, _snapshot_block_ids_for_routed_experts)
@@ -377,13 +384,32 @@ def _worker(num_blocks=16, dp_size=1):
                               dp_size=dp_size)
 
 
+def _connector(hash_block_size=_BLOCK_SIZE):
+    # The inline-rows connector, which upstream builds whenever
+    # AuxOutputConfig.object_key_prefix is unset (vllm-project/vllm#57968).
+    manager = SimpleNamespace(block_size=_BLOCK_SIZE, block_pool=None)
+    kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(full_attention_group_id=0,
+                                    single_type_managers=[manager]),
+        block_pool=SimpleNamespace(hash_block_size=hash_block_size),
+        kv_cache_config=SimpleNamespace(num_blocks=16))
+    num_objects = 16 * (_BLOCK_SIZE // hash_block_size)
+    return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
+
+
 class _Request:
     """The request fields the upstream scheduler connector reads."""
 
-    def __init__(self, req_id, num_prompt_tokens, prompt_start=0):
+    def __init__(self,
+                 req_id,
+                 num_prompt_tokens,
+                 prompt_start=0,
+                 num_computed_tokens=0):
         self.request_id = req_id
+        self.num_prompt_tokens = num_prompt_tokens
         self.num_tokens = num_prompt_tokens
         self.num_output_tokens = 0
+        self.num_computed_tokens = num_computed_tokens
         self.block_hashes = []
         self.sampling_params = SimpleNamespace(
             routed_experts_prompt_start=prompt_start)
@@ -398,10 +424,12 @@ class _Request:
 
 
 def _schedule(connector, requests, num_scheduled):
-    return connector.build_connector_meta(
-        SimpleNamespace(num_scheduled_tokens=num_scheduled),
-        {r.request_id: r
-         for r in requests})
+    req_by_id = {r.request_id: r for r in requests}
+    meta = connector.build_connector_meta(
+        SimpleNamespace(num_scheduled_tokens=num_scheduled), req_by_id)
+    for req_id, count in num_scheduled.items():
+        req_by_id[req_id].num_computed_tokens += count
+    return meta
 
 
 def _entry(req_id, start, end, num_accepted, block_ids, dp_rank=0):
@@ -418,7 +446,7 @@ class TestTPUAuxOutputWorker:
     ``take_output``: rows cover [emit start, num_tokens - 1)."""
 
     def test_chunked_prefill_then_decode(self):
-        connector = AuxOutputSchedulerConnector()
+        connector = _connector()
         worker = _worker()
         req = _Request("r0", num_prompt_tokens=6)
         blocks = [1, 2]
@@ -444,7 +472,7 @@ class TestTPUAuxOutputWorker:
                                       _rows(6, 7))
 
     def test_prompt_start_skips_leading_rows(self):
-        connector = AuxOutputSchedulerConnector()
+        connector = _connector()
         worker = _worker()
         req = _Request("r0", num_prompt_tokens=5, prompt_start=3)
 
@@ -455,14 +483,14 @@ class TestTPUAuxOutputWorker:
                                       _rows(3, 5))
 
     def test_prefix_hit_reads_rows_computed_by_earlier_request(self):
-        connector = AuxOutputSchedulerConnector()
+        connector = _connector()
         worker = _worker()
         a = _Request("a", num_prompt_tokens=4)
         worker.begin_step(_schedule(connector, [a], {"a": 4}))
         worker.process_step(["a"], [_entry("a", 0, 4, 4, [3])])
 
         # b hits a's cached block 3 and only executes position 4.
-        b = _Request("b", num_prompt_tokens=5)
+        b = _Request("b", num_prompt_tokens=5, num_computed_tokens=4)
         worker.begin_step(_schedule(connector, [a, b], {"b": 1}))
         out = worker.process_step(["b"], [_entry("b", 4, 5, 1, [3, 5])])
         b.append_token()
@@ -511,3 +539,64 @@ class TestTPUAuxOutputWorker:
 
         worker.begin_step(AuxOutputConnectorMetadata(1, {"r1": 0}, {}, ()))
         assert set(worker._requests) == {"r1"}
+
+
+class TestGetRoutedExpertsAttnGid:
+    """``get_routed_experts_attn_gid`` finds the full-attention group via
+    ``group.manager_cls``."""
+
+    def test_hybrid_mamba_then_full_attention(self):
+        mamba_spec = MambaSpec(shapes=((4, 16), ),
+                               dtypes=(torch.bfloat16, ),
+                               block_size=16)
+        attn_spec = AttentionSpec(block_size=16,
+                                  num_kv_heads=4,
+                                  head_size=64,
+                                  dtype=torch.bfloat16)
+        groups = [
+            KVCacheGroup.from_layers(
+                {f"m.{i}": MambaManager.layer_config(mamba_spec)})
+            for i in range(3)
+        ] + [
+            KVCacheGroup.from_layers(
+                {"attn.0": FullAttentionManager.layer_config(attn_spec)})
+        ]
+        cfg = KVCacheConfig(num_blocks=8,
+                            kv_cache_tensors=[],
+                            kv_cache_groups=groups)
+        assert get_routed_experts_attn_gid(cfg) == 3
+
+    def test_sliding_window_then_full_attention(self):
+        attn_spec = AttentionSpec(block_size=16,
+                                  num_kv_heads=4,
+                                  head_size=64,
+                                  dtype=torch.bfloat16)
+        groups = [
+            KVCacheGroup.from_layers({
+                "swa.0":
+                SlidingWindowManager.layer_config(attn_spec, sliding_window=64)
+            }),
+            KVCacheGroup.from_layers(
+                {"attn.0": FullAttentionManager.layer_config(attn_spec)}),
+        ]
+        cfg = KVCacheConfig(num_blocks=8,
+                            kv_cache_tensors=[],
+                            kv_cache_groups=groups)
+        assert get_routed_experts_attn_gid(cfg) == 1
+
+    def test_missing_full_attention_raises(self):
+        attn_spec = AttentionSpec(block_size=16,
+                                  num_kv_heads=4,
+                                  head_size=64,
+                                  dtype=torch.bfloat16)
+        groups = [
+            KVCacheGroup.from_layers({
+                "swa.0":
+                SlidingWindowManager.layer_config(attn_spec, sliding_window=64)
+            }),
+        ]
+        cfg = KVCacheConfig(num_blocks=8,
+                            kv_cache_tensors=[],
+                            kv_cache_groups=groups)
+        with pytest.raises(ValueError, match="full-attention KV cache group"):
+            get_routed_experts_attn_gid(cfg)

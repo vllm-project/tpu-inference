@@ -22,32 +22,41 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Source the shared pipeline config file.
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/configs/pipeline_config.sh"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/kube_suites.sh"
 
 determine_job_priority() {
   local priority=""
+  local workload_priority=""
   echo "--- Determining job priority" >&2
   if [[ "${NIGHTLY:-0}" == "1" ]]; then
-    # Nightly build (Lowest priority)
+    # Nightly build (Lowest priority). Unclassed on kube, level with the
+    # vllm-torchtpu nightlies it shares the TPU queues with, which record no
+    # class either.
     priority="$PRIORITY_NIGHTLY"
     echo "Build type: Nightly - Priority: $priority" >&2
   elif [[ "$BUILDKITE_PIPELINE_SLUG" == "tpu-vllm-integration" ]]; then
     # Integration pipeline
     priority="$PRIORITY_INTEGRATION"
+    workload_priority="integration"
     echo "Build type: Integration - Priority: $priority" >&2
-  elif [[ "$BUILDKITE_PULL_REQUEST" != "false" && -n "$BUILDKITE_PULL_REQUEST" ]]; then
+  elif [[ "${BUILDKITE_PULL_REQUEST:-false}" != "false" && -n "${BUILDKITE_PULL_REQUEST:-}" ]]; then
     local labels="${BUILDKITE_PULL_REQUEST_LABELS:-}"
     if grep -qx "oncall-fix" <<< "${labels//,/$'\n'}"; then
       # PR that fixes a CI or nightly breakage (Highest priority)
       priority="$PRIORITY_ONCALL_FIX"
+      workload_priority="oncall-fix"
       echo "Build type: On-call fix (PR #$BUILDKITE_PULL_REQUEST) - Priority: $priority" >&2
     else
       # Pre-merge PR tests
       priority="$PRIORITY_PRE_MERGE"
+      workload_priority="pre-merge"
       echo "Build type: Pre-merge (PR #$BUILDKITE_PULL_REQUEST) - Priority: $priority" >&2
     fi
-  elif [[ "$BUILDKITE_BRANCH" == "main" && "$BUILDKITE_PULL_REQUEST" == "false" ]]; then
+  elif [[ "${BUILDKITE_BRANCH:-}" == "main" && "${BUILDKITE_PULL_REQUEST:-false}" == "false" ]]; then
     # Post-merge tests on main
     priority="$PRIORITY_POST_MERGE"
+    workload_priority="post-merge"
     echo "Build type: Post-merge (Main branch) - Priority: $priority" >&2
   else
     # Default priority for other branches or manual builds
@@ -55,15 +64,31 @@ determine_job_priority() {
     echo "Build type: General - Priority: $priority" >&2
   fi
 
-  echo "$priority"
+  echo "$priority $workload_priority"
 }
 
-JOB_PRIORITY=$(determine_job_priority)
+job_priorities=$(determine_job_priority)
+read -r JOB_PRIORITY WORKLOAD_PRIORITY <<< "$job_priorities"
 export JOB_PRIORITY
 buildkite-agent meta-data set "JOB_PRIORITY" "$JOB_PRIORITY"
+# The kube launcher submits every workload of the build at this Kueue priority
+# class (ci-infra launch.py). None leaves them unclassed, at 0.
+if [[ -n "$WORKLOAD_PRIORITY" ]]; then
+  buildkite-agent meta-data set "WORKLOAD_PRIORITY" "$WORKLOAD_PRIORITY"
+fi
 if [[ "$JOB_PRIORITY" == "$PRIORITY_ONCALL_FIX" ]]; then
   buildkite-agent annotate --style warning --context oncall-fix \
     "Runs at on-call priority (\`oncall-fix\` label): ahead of every other build, including main."
+fi
+# One concurrency group per author for the TPU steps of their PR builds; see
+# PR_TPU_JOBS_PER_AUTHOR. Keyed on the commit author's email, which every
+# webhook build carries: the Buildkite creator is missing whenever the GitHub
+# account is not linked to a Buildkite user.
+if [[ "${BUILDKITE_PULL_REQUEST:-false}" != "false" && -n "${BUILDKITE_PULL_REQUEST:-}" ]]; then
+  pr_author="${BUILDKITE_BUILD_AUTHOR_EMAIL:-${BUILDKITE_BUILD_CREATOR_EMAIL:-}}"
+  if [[ -n "$pr_author" ]]; then
+    export PR_TPU_CONCURRENCY_GROUP="tpu-pr/${pr_author,,}"
+  fi
 fi
 
 # --- Skip build if only docs, icons, or CODEOWNERS changed ---
@@ -185,48 +210,6 @@ set_jax_envs() {
     esac
 }
 
-# One generation of pipeline_jax_kube.yml: the kube shapes in place of the bare
-# queues set_jax_envs names.
-set_kube_jax_envs() {
-    case $1 in
-        v6)
-            export TPU_VERSION="tpu6e"
-            export KUBE_SHAPE_SINGLE="ct6e-standard-1t/1x1"
-            export KUBE_SHAPE_MULTI="ct6e-standard-8t/2x4"
-            export TENSOR_PARALLEL_SIZE_SINGLE=1
-            ;;
-        v7)
-            export TPU_VERSION="tpu7x"
-            export KUBE_SHAPE_SINGLE="tpu7x-standard-1t/1x1x1"
-            export KUBE_SHAPE_MULTI="tpu7x-standard-4t/2x2x1"
-            export TENSOR_PARALLEL_SIZE_SINGLE=2
-            ;;
-        unset)
-            unset TPU_VERSION KUBE_SHAPE_SINGLE KUBE_SHAPE_MULTI TENSOR_PARALLEL_SIZE_SINGLE
-            ;;
-    esac
-}
-
-# One kube lane. models and features keep a file per model or feature in
-# .buildkite/<lane>/kube/, beside its bare-metal file, and go up together as
-# one pipeline the way upload_models_and_features.sh sends the bare-metal ones:
-# each file's own steps: line dropped and the rest concatenated. The other
-# lanes are a single file each.
-upload_kube_lane() {
-    local lane="$1"
-    local dir=".buildkite/${lane}/kube"
-    if [[ ! -d "${dir}" ]]; then
-        upload_with_priority ".buildkite/pipeline_${lane}_kube.yml" "$JOB_PRIORITY"
-        return
-    fi
-    echo "--- :pipeline: Uploading ${dir}/*.yml with priority ${JOB_PRIORITY:-PRIORITY_DEFAULT}"
-    {
-        echo "priority: ${JOB_PRIORITY:-PRIORITY_DEFAULT}"
-        echo "steps:"
-        grep -hv '^steps:' "${dir}"/*.yml
-    } | buildkite-agent pipeline upload
-}
-
 # The kube files in place of upload_pipeline's. A scheduled kube run sets
 # CI_LANES to some of jax, models, features, parallelism and rl, and runs the
 # one generation its schedule names (TPU_VERSION and the KUBE_SHAPE_* env); any
@@ -237,6 +220,11 @@ upload_kube_pipeline() {
         for lane in ${CI_LANES}; do
             case "${lane}" in
                 jax)
+                    if [[ "${TPU_VERSION:-tpu6e}" == "tpu7x" ]]; then
+                        export TESTS_GROUP_LABEL="${TESTS_GROUP_LABEL:-[jax] TPU7x Tests Group}"
+                    else
+                        export TESTS_GROUP_LABEL="${TESTS_GROUP_LABEL:-[jax] TPU6e Tests Group}"
+                    fi
                     upload_with_priority .buildkite/pipeline_jax_kube.yml "$JOB_PRIORITY"
                     if [[ "${TPU_VERSION:-tpu6e}" == "tpu6e" ]]; then
                         upload_with_priority .buildkite/pipeline_pypi_kube.yml "$JOB_PRIORITY"
@@ -260,15 +248,20 @@ upload_kube_pipeline() {
       set_kube_jax_envs v7
       upload_with_priority .buildkite/pipeline_jax_kube.yml "$JOB_PRIORITY"
       set_kube_jax_envs unset
-      upload_with_priority .buildkite/nightly_releases.yml "$JOB_PRIORITY"
       upload_with_priority .buildkite/pipeline_pypi_kube.yml "$JOB_PRIORITY"
     fi
-    # nightly_verify.yml runs only on nightly and tag builds. On kube its suites
-    # run as separate CI_LANES builds, one generation each, and the support
-    # matrices are built on bare metal only.
+    # Nightly and tag builds: nightly_verify.yml, as on bare metal. Its "Upload
+    # Tests" step sends up the kube suites (upload_kube_nightly_suites).
     if [[ "${NIGHTLY:-0}" == "1" || -n "${BUILDKITE_TAG:-}" ]]; then
-      buildkite-agent annotate --style warning --context ci-fleet-gaps \
-        "Not in this kube build: nightly_verify.yml. Its models, features, parallelism and rl suites run on kube as CI_LANES builds; the support matrices are bare-metal only."
+      # The P/D benchmark, once a day: it is a v7x workload whatever the
+      # generation, and the vllm and flax_nnx nightlies would run it again on
+      # the same code. Each upload lands above the ones before it, so this sits
+      # below nightly_verify.yml's wait and the support matrices do not wait out
+      # its hours; its steps have depends_on, so the wait does not hold them.
+      if [ "${MODEL_IMPL_TYPE:-auto}" == "auto" ]; then
+        upload_with_priority .buildkite/pipeline_disagg_kube.yml "$JOB_PRIORITY"
+      fi
+      upload_with_priority .buildkite/nightly_verify.yml "$JOB_PRIORITY"
     fi
 }
 
@@ -289,7 +282,6 @@ upload_pipeline() {
       set_jax_envs unset
 
       # buildkite-agent pipeline upload .buildkite/pipeline_torch.yml
-      upload_with_priority .buildkite/nightly_releases.yml "$JOB_PRIORITY"
       upload_with_priority .buildkite/pipeline_pypi.yml "$JOB_PRIORITY"
     fi
 
@@ -383,11 +375,11 @@ EOF
 
 fi
 
-# A scheduled kube build gates nothing yet, so it notifies no one: a lane
-# (CI_LANES set), or a shadow of the bare integration run (CI_FLEET=kube on its
-# schedule), whose failures the bare run already reports.
+# A scheduled kube build notifies no one unless its schedule sets
+# KUBE_OWNS_NIGHTLY=1: a lane (CI_LANES set), a shadow of the bare integration
+# run, or a nightly the bare-metal nightly still reports for.
 if [[ -z "${CI_LANES:-}" ]] && \
-   [[ "${CI_FLEET:-}" != "kube" || "$BUILDKITE_SOURCE" != "schedule" ]]; then
+   [[ "${CI_FLEET:-}" != "kube" || "$BUILDKITE_SOURCE" != "schedule" || "${KUBE_OWNS_NIGHTLY:-0}" == "1" ]]; then
   upload_with_priority "$NOTIFY_FILE" "$JOB_PRIORITY"
 fi
 rm "$NOTIFY_FILE"
@@ -399,9 +391,11 @@ if [[ $BUILDKITE_PIPELINE_SLUG == "tpu-vllm-integration" ]]; then
     buildkite-agent meta-data set "VLLM_COMMIT_HASH" "${VLLM_COMMIT_HASH}"
     echo "Using vllm commit hash: $(buildkite-agent meta-data get "VLLM_COMMIT_HASH")"
     choose_ci_fleet
-    # The pin moves on the bare run's results. A kube run shadows it and must
-    # not promote a vLLM commit the bare run has not passed.
-    if [[ "${CI_FLEET}" != "kube" ]]; then
+    # The pin moves on the results of the run that owns the integration: bare
+    # metal, unless the kube schedule sets KUBE_OWNS_NIGHTLY=1. A kube run
+    # without it shadows the bare one and must not promote a vLLM commit the
+    # bare run has not passed.
+    if [[ "${CI_FLEET}" != "kube" || "${KUBE_OWNS_NIGHTLY:-0}" == "1" ]]; then
       # Note: upload are inserted in reverse order, so promote LKG should upload before tests
       upload_with_priority .buildkite/integration_promote.yml "$JOB_PRIORITY"
     fi
@@ -438,12 +432,19 @@ else
     echo "Sleeping for 5 seconds to ensure GitHub API is updated..."
     sleep 5
 
-    API_URL="https://api.github.com/repos/vllm-project/tpu-inference/pulls/$BUILDKITE_PULL_REQUEST"
+    # Derive owner/repo from BUILDKITE_REPO (HTTPS or SSH) so PR checks work
+    # both before and after the tpu-inference -> vllm-jax rename; curl -L
+    # follows HTTP 301 redirects while the pipeline still uses the legacy URL.
+    REPO_SLUG="${BUILDKITE_REPO:-https://github.com/vllm-project/tpu-inference.git}"
+    REPO_SLUG="${REPO_SLUG%/}"
+    REPO_SLUG="${REPO_SLUG%.git}"
+    REPO_SLUG="${REPO_SLUG#*github.com[:/]}"
+    API_URL="https://api.github.com/repos/${REPO_SLUG}/pulls/$BUILDKITE_PULL_REQUEST"
     echo "Fetching PR details from: $API_URL"
 
     # Fetch the response body and save to a temporary file
     GITHUB_PR_RESPONSE_FILE="github_api_logs.json"
-    curl -s "$API_URL" -o "$GITHUB_PR_RESPONSE_FILE"
+    curl -fsSL "$API_URL" -o "$GITHUB_PR_RESPONSE_FILE"
     
     # Upload the full response body as a Buildkite artifact
     echo "Uploading GitHub API response as artifact..."
