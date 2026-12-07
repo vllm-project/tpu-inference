@@ -74,6 +74,23 @@ def mock_get_pp_group():
         yield
 
 
+@pytest.fixture
+def mock_vllm_parallel_init():
+    """Keeps init_device() from touching vLLM's process-wide parallel state.
+
+    init_device() calls vLLM's init_distributed_environment and
+    ensure_model_parallel_initialized. When an earlier test in the same process
+    already initialized that state, the second one calls vLLM's get_pp_group,
+    which VllmModelWrapper rebinds to the JAX one for the whole process, and
+    that fails unless a JAX PP group already exists. The result then depends
+    on which tests ran before this file.
+    """
+    target = 'tpu_inference.worker.tpu_worker'
+    with patch(f'{target}.init_distributed_environment') as mock_init_dist, \
+         patch(f'{target}.ensure_model_parallel_initialized') as mock_ensure_mp:
+        yield mock_init_dist, mock_ensure_mp
+
+
 class TestPPConfig:
     """Test suite for the PPConfig class."""
 
@@ -378,7 +395,8 @@ class TestTPUWorker:
     @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_init_device_with_provided_devices(
             self, mock_ensure_kv_transfer_initialized, mock_jax, mock_utils,
-            mock_runner_cls, mock_vllm_config, mock_get_pp_group):
+            mock_runner_cls, mock_vllm_config, mock_get_pp_group,
+            mock_vllm_parallel_init):
         """Tests init_device when devices are provided during construction."""
         mock_devices = ['tpu:0', 'tpu:1']
         worker = TPUWorker(vllm_config=mock_vllm_config,
@@ -404,7 +422,7 @@ class TestTPUWorker:
     @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_init_device_autodetects_devices(
             self, mock_ensure_kv_transfer_initialized, mock_jax, mock_utils,
-            mock_runner_cls, mock_vllm_config):
+            mock_runner_cls, mock_vllm_config, mock_vllm_parallel_init):
         """Tests init_device when devices are auto-detected via JAX."""
         worker = TPUWorker(
             vllm_config=mock_vllm_config,
@@ -774,7 +792,8 @@ class TestTPUWorker:
     def test_init_device_with_ray(self, mock_ensure_kv_transfer_initialized,
                                   mock_jax_parallel_state, mock_jax,
                                   mock_utils, mock_runner_cls,
-                                  mock_vllm_config, mock_get_pp_group):
+                                  mock_vllm_config, mock_get_pp_group,
+                                  mock_vllm_parallel_init):
         """Tests init_device behavior with Ray multi-host backend."""
         mock_vllm_config.parallel_config.pipeline_parallel_size = 2
         worker = TPUWorker(vllm_config=mock_vllm_config,
