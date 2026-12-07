@@ -19,6 +19,7 @@ the three checkpoint tensors through the layer's weight loaders, and compare
 the forward pass with ``x @ dequant(W).T``.
 """
 
+import functools
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -29,7 +30,9 @@ import pytest
 import torch
 from flax import nnx
 from jax.sharding import Mesh
+from jax.sharding import PartitionSpec as P
 
+from tpu_inference.kernels.wna16_matmul import kernel as wna16_kernel
 from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
 from tpu_inference.layers.jax.linear import (JaxLinear,
                                              JaxMergedColumnParallelLinear)
@@ -269,6 +272,75 @@ class TestWNA16Load:
         assert _rel_err(y, expected) < 1e-2
 
 
+@pytest.fixture
+def fused_kernel(monkeypatch):
+    """Enable the fused wide-group kernel (interpret mode off TPU)."""
+    monkeypatch.setenv("ENABLE_WNA16_MATMUL_KERNEL", "1")
+    monkeypatch.setattr(
+        wna16_kernel, "wna16_matmul",
+        functools.partial(wna16_kernel.wna16_matmul,
+                          interpret=jax.default_backend() != "tpu"))
+
+
+class TestWNA16FusedKernel:
+
+    @pytest.mark.parametrize("strategy,group_size", [("group", 128),
+                                                     ("group", 256),
+                                                     ("channel", None)])
+    def test_linear_forward_matches_dequant(self, rngs, mesh, fused_kernel,
+                                            strategy, group_size):
+        n_in, out = 512, 256
+        config = CompressedTensorsConfig(
+            _w4a16_config(group_size=group_size, strategy=strategy))
+        rng = np.random.default_rng(4)
+        tensors, dequant = _random_w4a16(rng, out, n_in, group_size or n_in)
+        with jax.set_mesh(mesh), patch.object(wna16,
+                                              "_mxu_column_size",
+                                              return_value=128):
+            layer = JaxLinear(n_in,
+                              out,
+                              rngs,
+                              use_bias=False,
+                              quant_config=config,
+                              prefix="mlp.down_proj")
+            assert layer.quant_method.fused_kernel is not None
+            _load(layer, tensors)
+            assert layer.quant_method.process_weights_after_loading(layer)
+            # Repacked once at load: eight codes per int32 word.
+            assert layer.weight.dtype == jnp.int32
+            assert layer.weight.shape == (n_in // 4, out // 2)
+            assert layer.weight_scale.ndim == 3
+            x = jnp.asarray(rng.standard_normal((5, n_in)), dtype=jnp.bfloat16)
+            y = layer(x)
+        expected = np.asarray(x, np.float32) @ dequant.T
+        assert y.shape == (5, out)
+        assert _rel_err(y, expected) < 1e-2
+
+    def test_merged_forward_matches_dequant(self, rngs, mesh, fused_kernel):
+        n_in, sizes = 256, [256, 512]
+        config = CompressedTensorsConfig(_w4a16_config(group_size=128))
+        rng = np.random.default_rng(5)
+        shards = [_random_w4a16(rng, size, n_in, 128) for size in sizes]
+        with jax.set_mesh(mesh), patch.object(wna16,
+                                              "_mxu_column_size",
+                                              return_value=128):
+            layer = JaxMergedColumnParallelLinear(n_in,
+                                                  sizes,
+                                                  rngs,
+                                                  use_bias=False,
+                                                  quant_config=config,
+                                                  prefix="mlp.gate_proj")
+            for shard_id in (1, 0):
+                _load(layer, shards[shard_id][0], shard_id=shard_id)
+            assert layer.quant_method.process_weights_after_loading(layer)
+            x = jnp.asarray(rng.standard_normal((3, n_in)), dtype=jnp.bfloat16)
+            y = layer(x)
+        dequant = np.concatenate([d for _, d in shards], axis=0)
+        expected = np.asarray(x, np.float32) @ dequant.T
+        assert y.shape == (3, sum(sizes))
+        assert _rel_err(y, expected) < 1e-2
+
+
 class TestWNA16KernelSelection:
     """The kernel is used exactly when gmm_v2 would dequantize in VMEM."""
 
@@ -284,19 +356,42 @@ class TestWNA16KernelSelection:
             assert wna16._uses_kernel(group_size) is expected
 
     @staticmethod
-    def _method(group_size, in_sharding):
+    def _method(group_size, in_sharding, mxu=256, out=128):
         layer = SimpleNamespace(prefix="mlp.down_proj", einsum_str="mn,np->mp")
         cfg = SimpleNamespace(batch_features=(),
                               in_features=(256, ),
-                              out_features=(128, ),
-                              output_sizes=[128],
-                              in_features_sharding=(in_sharding, ))
-        with patch.object(wna16, "_mxu_column_size", return_value=256):
+                              out_features=(out, ),
+                              output_sizes=[out],
+                              in_features_sharding=(in_sharding, ),
+                              weight_sharding=P(in_sharding, None),
+                              mesh=None)
+        with patch.object(wna16, "_mxu_column_size", return_value=mxu):
             return WNA16LinearMethod(layer, cfg, group_size)
 
     def test_channelwise_on_sharded_input_is_rejected(self):
         with pytest.raises(NotImplementedError, match="input dim is sharded"):
             self._method(None, "model")
+
+    @pytest.mark.parametrize("group_size,expected", [
+        (32, None),
+        (128, (128, 256, 256)),
+        (None, (0, 256, 256)),
+    ])
+    def test_fused_kernel_takes_wide_groups(self, monkeypatch, group_size,
+                                            expected):
+        monkeypatch.setenv("ENABLE_WNA16_MATMUL_KERNEL", "1")
+        method = self._method(group_size, "model", mxu=128, out=256)
+        assert method.fused_kernel == expected
+        assert method.use_kernel is (expected is None)
+
+    def test_fused_kernel_is_off_by_default(self, monkeypatch):
+        monkeypatch.delenv("ENABLE_WNA16_MATMUL_KERNEL", raising=False)
+        assert self._method(128, None, mxu=128, out=256).fused_kernel is None
+
+    def test_fused_kernel_skips_unsupported_shapes(self, monkeypatch):
+        monkeypatch.setenv("ENABLE_WNA16_MATMUL_KERNEL", "1")
+        # 128 output columns: no 256-wide tile, the XLA path stays.
+        assert self._method(128, None, mxu=128).fused_kernel is None
 
     def test_grouped_on_sharded_input_uses_the_kernel(self):
         assert self._method(GROUP_SIZE, "model").use_kernel
