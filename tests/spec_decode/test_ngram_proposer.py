@@ -29,16 +29,13 @@ MAX_N = 4
 K = 3
 
 
-def _vllm_config(max_num_seqs=MAX_NUM_SEQS,
-                 max_model_len=MAX_MODEL_LEN,
-                 data_parallel_size=1):
+def _vllm_config(max_num_seqs=MAX_NUM_SEQS, max_model_len=MAX_MODEL_LEN):
     return SimpleNamespace(
         speculative_config=SimpleNamespace(prompt_lookup_min=MIN_N,
                                            prompt_lookup_max=MAX_N,
                                            num_speculative_tokens=K),
         model_config=SimpleNamespace(max_model_len=max_model_len),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
-        parallel_config=SimpleNamespace(data_parallel_size=data_parallel_size),
     )
 
 
@@ -122,23 +119,28 @@ def test_propose_after_init():
 
 
 @pytest.mark.parametrize(
-    "cpu_count, numba_threads, data_parallel_size, expected",
+    "cpu_count, numba_threads, multiprocess_dp, expected",
     [
-        (64, 64, 1, 8),  # capped
-        (8, 8, 1, 4),  # half of the logical cores
-        (64, 64, 4, 2),  # DP engine processes share the threads
-        (64, 64, 16, 1),  # never less than one
-        (64, 2, 1, 2),  # numba was started with fewer threads
-        (1, 1, 1, 1),
-        (None, 64, 1, 1),  # cpu count unknown
+        (64, 64, None, 8),  # capped
+        (8, 8, None, 4),  # half of the logical cores
+        (64, 64, "0", 8),  # single-process DP: still one proposer
+        (64, 64, "1", 1),  # one proposer per DP engine process
+        (64, 2, None, 2),  # numba was started with fewer threads
+        (1, 1, None, 1),
+        (None, 64, None, 1),  # cpu count unknown
     ])
-def test_thread_budget(cpu_count, numba_threads, data_parallel_size, expected):
+def test_thread_budget(monkeypatch, cpu_count, numba_threads, multiprocess_dp,
+                       expected):
+    if multiprocess_dp is None:
+        monkeypatch.delenv("TPU_MULTIPROCESS_DP", raising=False)
+    else:
+        monkeypatch.setenv("TPU_MULTIPROCESS_DP", multiprocess_dp)
+
     with patch.object(ngram_proposer.os, "cpu_count", return_value=cpu_count), \
          patch.object(numba.config, "NUMBA_NUM_THREADS", numba_threads), \
          patch.object(ngram_proposer, "batch_propose_numba"), \
          patch.object(ngram_proposer, "set_num_threads"):
-        proposer = NgramProposer(
-            _vllm_config(data_parallel_size=data_parallel_size))
+        proposer = NgramProposer(_vllm_config())
 
     assert proposer.num_numba_thread_available == expected
 
@@ -167,6 +169,28 @@ def test_threads_used_for_a_batch(num_tokens_threshold, num_requests,
     assert set_num_threads.call_args_list == [
         call(expected_threads),
         call(numba.get_num_threads())
+    ]
+
+
+def test_finished_requests_do_not_count_towards_the_threshold():
+    """The runner passes its whole buffer, and the slots past the live
+    requests keep the token counts of requests that have finished."""
+    max_num_reqs, num_requests = 8, 2
+    proposer = NgramProposer(_vllm_config(max_num_seqs=max_num_reqs))
+    proposer.num_numba_thread_available = 4
+    token_ids_cpu = np.zeros((max_num_reqs, MAX_MODEL_LEN), dtype=np.int32)
+    num_tokens_no_spec = np.full(max_num_reqs,
+                                 proposer.num_tokens_threshold,
+                                 dtype=np.int32)
+    num_tokens_no_spec[:num_requests] = 6
+
+    with patch.object(ngram_proposer, "batch_propose_numba"), \
+         patch.object(ngram_proposer, "set_num_threads") as set_num_threads:
+        proposer.propose(K, [[1]] * num_requests, num_tokens_no_spec,
+                         token_ids_cpu)
+
+    assert set_num_threads.call_args_list == [
+        call(1), call(numba.get_num_threads())
     ]
 
 

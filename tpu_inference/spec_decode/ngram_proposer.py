@@ -8,8 +8,11 @@ import os
 
 import numpy as np
 import torch
-from numba import config, get_num_threads, jit, njit, prange, set_num_threads
+from numba import config as numba_config
+from numba import get_num_threads, jit, njit, prange, set_num_threads
 from vllm.config import VllmConfig
+
+from tpu_inference import envs
 
 
 class NgramProposer:
@@ -41,21 +44,23 @@ class NgramProposer:
         self.num_tokens_threshold = 8192
         cpu_count = os.cpu_count()
         # Max number of threads for numba parallel processing.
-        if cpu_count:
+        if cpu_count and not envs.TPU_MULTIPROCESS_DP:
             # Divide by 2 to use physical cores
             # and not logical cores (hyper-threading).
             # Cap the number of threads to 8 to avoid using too many threads
             # since other components like frontend (incl tokenization)
             # and Structured Outputs also use multiple threads.
             # Numba rejects more threads than it was started with.
-            num_threads = min(8, cpu_count // 2, config.NUMBA_NUM_THREADS)
             # Tensor parallelism runs inside one process on TPU, so it does
-            # not put more proposers on the host. Multi-process data
-            # parallelism does: each DP rank is an engine process with its
-            # own proposer, so the ranks share the threads.
-            num_threads //= vllm_config.parallel_config.data_parallel_size
-            self.num_numba_thread_available = max(1, num_threads)
+            # not put more proposers on the host.
+            self.num_numba_thread_available = max(
+                1, min(8, cpu_count // 2, numba_config.NUMBA_NUM_THREADS))
         else:
+            # The CPU count is unknown, or this is multi-process data
+            # parallelism, which does put more proposers on the host: each DP
+            # rank is an engine process with its own. An engine cannot count
+            # them (vLLM resets data_parallel_size to 1 in the engines of a
+            # non-MoE model), so each one keeps a single thread.
             self.num_numba_thread_available = 1
 
         # Trigger Numba JIT compilation for N-gram proposer, so that the first
@@ -111,7 +116,10 @@ class NgramProposer:
             # Ensure we use at least one thread.
             # If total tokens is small, using multiple threads
             # may slow down due to overhead.
-            total_tokens = np.sum(num_tokens_no_spec)
+            # Count only the requests that are proposed for: the array
+            # covers every slot of the runner's batch, and the slots past
+            # the live requests keep the counts of finished ones.
+            total_tokens = int(num_tokens_no_spec[valid_ngram_requests].sum())
             if total_tokens >= self.num_tokens_threshold:
                 final_num_threads = max(
                     1, min(self.num_numba_thread_available,
