@@ -40,6 +40,11 @@ _MAX_COL_TILE = 2048
 _MAX_ROW_TILE = 256
 # Activation block budget (bytes, one buffer); deep K tiles get fewer rows.
 _MAX_X_TILE_BYTES = 4 * 1024 * 1024
+# Scoped VMEM for the kernel. Worst case at the tile caps: double-buffered
+# weight (4 MiB), x (8 MiB) and output (2 MiB) blocks, the f32 accumulator
+# (2 MiB) and the unpacked bfloat16 quarter tiles (8 MiB). This is above the
+# 16 MiB default on v5e and within the VMEM of every TPU generation (v7x 64).
+_VMEM_LIMIT_BYTES = 48 * 1024 * 1024
 
 
 def get_tile_sizes(in_features: int, out_features: int,
@@ -215,7 +220,8 @@ def wna16_matmul(x: jax.Array,
             pltpu.VMEM((tm, 128), jnp.float32),
         ],
         compiler_params=None if interpret else pltpu.CompilerParams(
-            dimension_semantics=("parallel", "parallel", "arbitrary")),
+            dimension_semantics=("parallel", "parallel", "arbitrary"),
+            vmem_limit_bytes=_VMEM_LIMIT_BYTES),
         interpret=interpret,
     )(xp, w_packed, w_scale)
     return out[:m] if mp != m else out
