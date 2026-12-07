@@ -1555,10 +1555,6 @@ def fused_moe_func(
 
     assert gating_output.shape == (num_tokens, global_num_experts)
 
-    if keep_token_sharding and (num_tokens % get_mesh_shape_product(
-            mesh, ShardingAxisName.EXPERT_DATA)):
-        keep_token_sharding = False
-
     if use_ep and envs.MOE_RAGGED_A2A:
         ignored = [
             name for name, active in (
@@ -1570,6 +1566,11 @@ def fused_moe_func(
                  envs.MOE_FOLD_ROUTING_INTO_DISPATCH),
                 ("TPU_MOE_LOWTOK", envs.TPU_MOE_LOWTOK),
                 ("TPU_MOE_SINGLE_SORT", envs.TPU_MOE_SINGLE_SORT),
+                ("enable_rs_kernel", enable_rs_kernel),
+                ("moe_chunk_size", moe_chunk_size),
+                ("onehot_moe_permute_threshold", onehot_moe_permute_threshold),
+                ("ragged_gather_reduce_version",
+                 ragged_gather_reduce_version is not None),
                 ("fp8 all-gather", all_gather_fp8),
             ) if active
         ]
@@ -1608,6 +1609,9 @@ def fused_moe_func(
         hash_based_topk_indices=hash_based_topk_indices,
         expert_score_correction_bias=expert_score_correction_bias,
         num_valid_tokens=num_valid_tokens)
+    if keep_token_sharding and (num_tokens % get_mesh_shape_product(
+            mesh, ShardingAxisName.EXPERT_DATA)):
+        keep_token_sharding = False
     out_token_axes = _out_token_axes(scatter_results, keep_token_sharding)
     # All gathering topk_indices and topk_weights if attention dp is used.
     # MOE_FOLD_ROUTING_INTO_DISPATCH gathers them in the token all-gather.

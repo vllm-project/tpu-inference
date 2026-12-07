@@ -196,6 +196,8 @@ def _run(mesh,
          w1_bias=None,
          w2_bias=None,
          **kwargs):
+    # Reference parity tests default to dropless (capacity_factor=0.0).
+    kwargs.setdefault("capacity_factor", 0.0)
     keep_sp = kwargs.get("keep_token_sharding", False)
     scatter = kwargs.get("scatter_results", True)
     rank, _ = fused_moe_ragged_a2a.split_axes(mesh,
@@ -247,10 +249,22 @@ def test_slice_plan_is_expert_major_and_clamps_overflow():
     (64, 64, 10, 8, 0.0, False, 64 * 64 * 10),
     (64, 64, 10, 8, 2.0, True, 1280),
     (1, 8, 2, 4, 0.0, True, 16),
+    (1, 2, 2, 2, 1.5, True, 16),  # ceil(3.0) = 3 -> clamped up to _ROW_ALIGN
+    (5, 4, 3, 4, 1.5, True, 32),  # ceil(22.5) = 23 -> aligned to 32
 ])
 def test_receive_capacity(t, shards, topk, local, factor, distinct, want):
     assert fused_moe_ragged_a2a.receive_capacity(
         t, shards, topk, local, factor, distinct_experts=distinct) == want
+
+
+@pytest.mark.parametrize("n", [0, 16, 2049])
+def test_sort_and_invert_small_and_large(n):
+    """Covers empty, packed single sort (<=2048), and argsort (>2048) paths."""
+    keys = jax.random.randint(jax.random.key(0), (n, ), 0, 17, jnp.int32)
+    order, inv_order = fused_moe_ragged_a2a._sort_and_invert(keys, 16)
+    expected = np.argsort(np.asarray(keys), kind="stable")
+    np.testing.assert_array_equal(order, expected)
+    np.testing.assert_array_equal(order[inv_order], np.arange(n))
 
 
 def test_split_axes_for_dp_sp_and_unscattered_meshes():
@@ -293,6 +307,7 @@ def test_fused_moe_func_dispatch(enabled):
     w1 = jnp.zeros((8, 8, 16), jnp.bfloat16)
     w2 = jnp.zeros((8, 8, 8), jnp.bfloat16)
     sentinel = jnp.ones_like(x)
+    nvalid = jnp.array(3, jnp.int32)
 
     def call():
         return fused_moe_gmm.fused_moe_func.__wrapped__(
@@ -311,6 +326,9 @@ def test_fused_moe_func_dispatch(enabled):
             activation="silu",
             scoring_fn="softmax",
             scatter_results=False,
+            defer_all_reduce=True,
+            keep_token_sharding=True,
+            num_valid_tokens=nvalid,
             quantize_lhs=False,
         )
 
@@ -321,8 +339,11 @@ def test_fused_moe_func_dispatch(enabled):
                               side_effect=RuntimeError("GMM_EP path")):
         if enabled:
             assert call() is sentinel
-            assert ra2a.call_args.kwargs["capacity_factor"] == 0.0
+            assert ra2a.call_args.kwargs["capacity_factor"] == 2.0
             assert ra2a.call_args.kwargs["scatter_results"] is False
+            assert ra2a.call_args.kwargs["defer_all_reduce"] is True
+            assert ra2a.call_args.kwargs["keep_token_sharding"] is True
+            assert ra2a.call_args.kwargs["num_valid_tokens"] is nvalid
             assert ra2a.call_args.kwargs["quantize_lhs"] is False
         else:
             with pytest.raises(RuntimeError, match="GMM_EP path"):

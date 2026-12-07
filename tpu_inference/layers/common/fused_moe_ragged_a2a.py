@@ -274,7 +274,7 @@ def fused_moe_ragged_a2a(
     mesh: Mesh,
     activation: str,
     scoring_fn: str,
-    capacity_factor: float = 0.0,
+    capacity_factor: float = 2.0,
     scatter_results: bool = True,
     defer_all_reduce: bool = False,
     keep_token_sharding: bool = False,
