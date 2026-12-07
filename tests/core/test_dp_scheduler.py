@@ -2649,3 +2649,52 @@ class TestLocalLoadUpdateMatchesVllm:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestMergePackedLogprobs:
+    """DPScheduler.update_from_output merges the ranks' packed_logprobs."""
+
+    @staticmethod
+    def _batch(num_rows, starts, base):
+        # Row r holds token id base + r so rows can be traced after merging.
+        ids = np.arange(base, base + num_rows).reshape(-1, 1)
+        return LogprobsLists(ids,
+                             ids.astype(np.float32) / 10,
+                             np.arange(base, base + num_rows), starts)
+
+    @staticmethod
+    def _engine_output(num_outputs, packed_logprobs):
+        return SimpleNamespace(outputs=[object()] * num_outputs,
+                               packed_logprobs=packed_logprobs)
+
+    def test_no_rank_has_logprobs(self):
+        merge = dp_scheduler_module._merge_packed_logprobs
+        assert merge(
+            [self._engine_output(2, None),
+             self._engine_output(1, None)]) is None
+
+    def test_offsets_each_rank_by_rows_already_merged(self):
+        merge = dp_scheduler_module._merge_packed_logprobs
+        # Rank 0: two outputs, one row each. Rank 1 has no logprobs. Rank 2:
+        # three outputs; the first has two rows (spec decode), the second
+        # none.
+        rank0 = self._batch(2, [0, 1], base=100)
+        rank2 = self._batch(3, [0, 2, 2], base=200)
+        merged = merge([
+            self._engine_output(2, rank0),
+            self._engine_output(1, None),
+            self._engine_output(3, rank2),
+        ])
+
+        assert merged.cu_num_generated_tokens == [0, 1, 2, 2, 4, 4]
+        np.testing.assert_array_equal(merged.logprob_token_ids[:, 0],
+                                      [100, 101, 200, 201, 202])
+        np.testing.assert_array_equal(merged.sampled_token_ranks,
+                                      [100, 101, 200, 201, 202])
+        # Each merged output reads back exactly its rank's rows.
+        expected_rows = [[100], [101], [], [200, 201], [], [202]]
+        for output_idx, rows in enumerate(expected_rows):
+            sliced = merged.slice_request(output_idx)
+            np.testing.assert_array_equal(sliced.logprob_token_ids[:, 0], rows)
+            np.testing.assert_allclose(sliced.logprobs[:, 0],
+                                       np.array(rows, np.float32) / 10)
