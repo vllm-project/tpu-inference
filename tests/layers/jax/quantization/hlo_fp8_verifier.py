@@ -27,13 +27,17 @@ not compiler-version-specific fusion or instruction naming conventions.
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
-_FP8_DTYPES = frozenset({"f8e4m3fn", "f8e5m2"})
-_ALL_DTYPE_TOKENS = frozenset({
+_FP8_DTYPES = frozenset({
     "f8e4m3fn",
     "f8e5m2",
+    "f8e4m3fnuz",
+    "f8e5m2fnuz",
+})
+_ALL_DTYPE_TOKENS = _FP8_DTYPES | frozenset({
     "bf16",
     "f16",
     "f32",
@@ -48,8 +52,13 @@ _ALL_DTYPE_TOKENS = frozenset({
     "u64",
     "pred",
 })
-_DTYPE_PATTERN = (
-    r"(?:f8e4m3fn|f8e5m2|bf16|f16|f32|f64|s8|u8|s16|u16|s32|u32|s64|u64|pred)")
+_DTYPE_PATTERN = ("(?:" +
+                  "|".join(sorted(_ALL_DTYPE_TOKENS, key=len, reverse=True)) +
+                  ")")
+_FP8_MENTION_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(_FP8_DTYPES, key=len, reverse=True)) + r")\b",
+    flags=re.IGNORECASE,
+)
 _NON_COMPUTE_CUSTOM_CALL_TARGETS = frozenset({
     "sharding",
     "spmdauto",
@@ -71,17 +80,17 @@ _NON_COMPUTE_CUSTOM_CALL_TARGETS = frozenset({
     "pad",
 })
 # Only explicitly allowlisted compute custom-call targets may be counted as
-# verified FP8 compute; any other FP8 custom-call fails closed as opaque.
+# verified FP8 compute; any other FP8 custom-call (including Pallas
+# `tpu_custom_call`) fails closed as opaque unless explicitly allowlisted via
+# `extra_compute_custom_calls`.
 _COMPUTE_CUSTOM_CALL_TARGETS = frozenset({
-    "cublasltmatmul",
-    "cublasltmatmul8",
-    "__cublas$lt$matmul$f8",
-    "__cudnn$convforward",
     "raggeddot",
 })
 
 _COMP_NAME_RE = re.compile(
     r"^(?:ENTRY\s+)?(%?[A-Za-z_][A-Za-z0-9_.\-$]*)\s*\(")
+_SHORT_COMP_HEADER_RE = re.compile(
+    r"^(?:ENTRY\s+)?(%?[A-Za-z_][A-Za-z0-9_.\-$]*)\s*\{$")
 _OP_RE = re.compile(r"^(?:ROOT\s+)?(%?[A-Za-z0-9_.\-$]+)\s*=\s*(.+?)\s+\b"
                     r"(dot|ragged-dot|convolution|fusion|custom-call)\(")
 _DEF_TYPE_RE = re.compile(
@@ -111,9 +120,13 @@ def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
 
 
 def _parse_comp_header(line: str) -> tuple[str, str] | None:
-    """Parse HLO computation header supporting arbitrarily nested tuple params."""
+    """Parse HLO computation header supporting both full `(params) -> ret {`
+    and short `ENTRY main.3 {` forms."""
     if not line.endswith("{"):
         return None
+    m_short = _SHORT_COMP_HEADER_RE.match(line)
+    if m_short:
+        return m_short.group(1).lstrip("%"), ""
     m = _COMP_NAME_RE.match(line)
     if not m:
         return None
@@ -211,13 +224,39 @@ def _extract_operand_dtypes(operand_str: str,
 
 def _rhs_operand_open_paren(rhs: str) -> int:
     """Find the opening '(' of the instruction's operand list, skipping any
-    leading tuple return type like `(f32[8,8], bf16[8,8]) tuple(%a, %b)`."""
-    s = rhs.lstrip()
-    offset = len(rhs) - len(s)
-    if s.startswith("("):
-        _, close_rel = _extract_balanced_parens(s, 0)
-        return rhs.find("(", offset + close_rel + 1)
-    return rhs.find("(", offset)
+    leading tuple return type and tiled layout annotations such as
+    `bf16[64,64]{1,0:T(8,128)} dot(%a, %b)` or
+    `(f32[8,8]{1,0:T(8,128)}, bf16[8,8]) tuple(%a, %b)`."""
+    n = len(rhs)
+    i = 0
+    while i < n and rhs[i].isspace():
+        i += 1
+    if i >= n:
+        return -1
+
+    # Skip the return type (tuple or shaped array + optional `{layout}`).
+    if rhs[i] == "(":
+        _, close_idx = _extract_balanced_parens(rhs, i)
+        i = close_idx + 1
+    else:
+        # Walk past dtype, `[dims]`, and `{minor_to_major:T(8,128)...}` until
+        # whitespace separates the return type from the opcode.
+        brace_depth = 0
+        bracket_depth = 0
+        while i < n:
+            ch = rhs[i]
+            if ch == "[":
+                bracket_depth += 1
+            elif ch == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif ch.isspace() and brace_depth == 0 and bracket_depth == 0:
+                break
+            i += 1
+    return rhs.find("(", i)
 
 
 def _connected_body_lines(body: list[str]) -> list[str]:
@@ -279,7 +318,10 @@ def _index_params(params_str: str, ssa_map: dict[str, str]) -> None:
                 "%")] = ssa_map[f"%{pn.lstrip('%')}"] = pdt
 
 
-def _classify_custom_call_target(trailing: str) -> str:
+def _classify_custom_call_target(
+    trailing: str,
+    compute_targets: frozenset[str] = _COMPUTE_CUSTOM_CALL_TARGETS,
+) -> str:
     """Classify custom-call target as 'noncompute', 'compute', or 'opaque'."""
     m_t = re.search(r'custom_call_target\s*=\s*"([^"]+)"', trailing)
     if not m_t:
@@ -288,7 +330,7 @@ def _classify_custom_call_target(trailing: str) -> str:
     norm = re.sub(r"[^a-z0-9]", "", raw)
     if norm in _NON_COMPUTE_CUSTOM_CALL_TARGETS:
         return "noncompute"
-    if raw in _COMPUTE_CUSTOM_CALL_TARGETS or norm in _COMPUTE_CUSTOM_CALL_TARGETS:
+    if raw in compute_targets or norm in compute_targets:
         return "compute"
     return "opaque"
 
@@ -321,6 +363,14 @@ class HloFp8VerificationReport:
         allow_dequant_fusions: bool = False,
         allow_opaque_fusions: bool = False,
     ) -> None:
+        """Assert that the HLO contains at least `min_fp8_ops` verified native
+        FP8 compute ops and no disallowed dequant/opaque fusions.
+
+        Note: Outside fusions, an unfused `convert(f8->bf16)` followed by
+        `dot(bf16, bf16)` is counted in `bf16_compute_ops` rather than
+        `dequant_to_bf16_fusions_excluded`; callers expecting N FP8 matmuls
+        should pass `min_fp8_ops=N` so a mixed native + dequant module fails.
+        """
         if not allow_opaque_fusions and self.opaque_fp8_fusions_excluded > 0:
             raise AssertionError(
                 f"Fail-closed: {self.opaque_fp8_fusions_excluded} opaque/unresolved "
@@ -342,10 +392,14 @@ def _has_fp8(dtypes: list[str]) -> bool:
     return any(dt in _FP8_DTYPES for dt in dtypes)
 
 
-def verify_compiled_hlo_fp8(hlo_text: str) -> HloFp8VerificationReport:
+def verify_compiled_hlo_fp8(
+    hlo_text: str,
+    extra_compute_custom_calls: Collection[str] = (),
+) -> HloFp8VerificationReport:
     """Parse compiled XLA HLO text and classify native FP8 vs fake dequant-to-BF16 ops."""
-    raw_mentions = len(
-        re.findall(r"\b(?:f8e4m3fn|f8e5m2)\b", hlo_text, flags=re.IGNORECASE))
+    raw_mentions = len(_FP8_MENTION_RE.findall(hlo_text))
+    allowed_compute_targets = _COMPUTE_CUSTOM_CALL_TARGETS | frozenset(
+        t.lower() for t in extra_compute_custom_calls)
     lines = _logical_hlo_lines(hlo_text)
 
     comp_bodies: dict[str, list[str]] = {}
@@ -383,7 +437,6 @@ def verify_compiled_hlo_fp8(hlo_text: str) -> HloFp8VerificationReport:
                     "%")] = local_ssa[f"%{vn.lstrip('%')}"] = vdt
 
         connected_lines = _connected_body_lines(body)
-        saw_compute = False
         saw_fp8_compute = False
         saw_non_fp8_compute = False
         saw_opaque = False
@@ -398,7 +451,8 @@ def verify_compiled_hlo_fp8(hlo_text: str) -> HloFp8VerificationReport:
                 m_o.end() - 1)
             b_trailing = bline[b_close + 1:]
             if bop == "custom-call":
-                cc_kind = _classify_custom_call_target(b_trailing)
+                cc_kind = _classify_custom_call_target(
+                    b_trailing, allowed_compute_targets)
                 if cc_kind == "noncompute":
                     continue
                 if cc_kind == "opaque":
@@ -419,14 +473,12 @@ def verify_compiled_hlo_fp8(hlo_text: str) -> HloFp8VerificationReport:
                 if child_kind == "opaque":
                     saw_opaque = True
                     continue
-                saw_compute = True
                 leaves.extend(child_leaves)
                 if child_kind == "fp8_compute":
                     saw_fp8_compute = True
                 else:
                     saw_non_fp8_compute = True
                 continue
-            saw_compute = True
             bdtypes = _extract_operand_dtypes(b_operands, local_ssa)
             leaves.append(bdtypes)
             if _has_fp8(bdtypes):
@@ -435,19 +487,15 @@ def verify_compiled_hlo_fp8(hlo_text: str) -> HloFp8VerificationReport:
                 saw_non_fp8_compute = True
 
         # Strictly fail-closed: any opaque inner op overrides native FP8 credit;
-        # a fusion containing a dequant-to-BF16 dot alongside an FP8 dot is
-        # flagged as dequant_to_bf16_dot rather than silently hidden.
+        # a fusion containing a dequant-to-BF16 dot (alone or alongside an FP8
+        # dot) is flagged as dequant_to_bf16_dot rather than silently hidden.
         if saw_opaque:
             return "opaque", leaves
-        if saw_non_fp8_compute and not saw_fp8_compute:
-            return "dequant_to_bf16_dot", leaves
-        if saw_non_fp8_compute and saw_fp8_compute:
+        if saw_non_fp8_compute:
             return "dequant_to_bf16_dot", leaves
         if saw_fp8_compute:
             return "fp8_compute", leaves
-        if not saw_compute:
-            return "noncompute_only", []
-        return "dequant_to_bf16_dot", leaves
+        return "noncompute_only", []
 
     fp8_dots = fp8_convolutions = fp8_fusions = fp8_custom_calls = 0
     w8a8_ops = w8a16_ops = bf16_ops = f32_ops = 0
@@ -455,8 +503,6 @@ def verify_compiled_hlo_fp8(hlo_text: str) -> HloFp8VerificationReport:
     dequant_samples: list[dict[str, Any]] = []
     opaque_samples: list[dict[str, Any]] = []
 
-    ssa_types: dict[str, str] = {}
-    in_fusion_callee = False
     fusion_callee_names: set[str] = set()
     for body in comp_bodies.values():
         for bline in body:
@@ -466,108 +512,105 @@ def verify_compiled_hlo_fp8(hlo_text: str) -> HloFp8VerificationReport:
                 if m_fc:
                     fusion_callee_names.add(m_fc.group(1).lstrip("%"))
 
-    for line in lines:
-        hdr = _parse_comp_header(line)
-        if hdr is not None:
-            cname, params_str = hdr
-            in_fusion_callee = cname in fusion_callee_names
-            ssa_types = {}
-            _index_params(params_str, ssa_types)
+    for cname, body in comp_bodies.items():
+        if cname in fusion_callee_names:
             continue
-        if line == "}":
-            in_fusion_callee = False
-            ssa_types = {}
-            continue
-        if in_fusion_callee:
-            continue
+        ssa_types: dict[str, str] = {}
+        _index_params(comp_params.get(cname, ""), ssa_types)
+        # Index all SSA definition types first, then scan only ROOT-reachable
+        # instructions so dead FP8 dots in ENTRY/non-fusion bodies are ignored.
+        for bline in body:
+            m_def = _DEF_TYPE_RE.match(bline)
+            if m_def:
+                vn, vdt = m_def.group(1), m_def.group(2).lower()
+                ssa_types[vn] = ssa_types[vn.lstrip(
+                    "%")] = ssa_types[f"%{vn.lstrip('%')}"] = vdt
 
-        m_def = _DEF_TYPE_RE.match(line)
-        if m_def:
-            vn, vdt = m_def.group(1), m_def.group(2).lower()
-            ssa_types[vn] = ssa_types[vn.lstrip(
-                "%")] = ssa_types[f"%{vn.lstrip('%')}"] = vdt
+        for line in _connected_body_lines(body):
+            m_op = _OP_RE.match(line)
+            if not m_op:
+                continue
+            opcode = m_op.group(3).lower()
+            operand_str, close_idx = _extract_balanced_parens(
+                line,
+                m_op.end() - 1)
+            trailing = line[close_idx + 1:]
+            operand_dtypes = _extract_operand_dtypes(operand_str, ssa_types)
 
-        m_op = _OP_RE.match(line)
-        if not m_op:
-            continue
-        opcode = m_op.group(3).lower()
-        operand_str, close_idx = _extract_balanced_parens(line, m_op.end() - 1)
-        trailing = line[close_idx + 1:]
-        operand_dtypes = _extract_operand_dtypes(operand_str, ssa_types)
+            if opcode == "custom-call":
+                cc_kind = _classify_custom_call_target(
+                    trailing, allowed_compute_targets)
+                if cc_kind == "noncompute":
+                    continue
+                if cc_kind == "opaque":
+                    if _has_fp8(operand_dtypes):
+                        opaque_excl += 1
+                        opaque_samples.append({
+                            "callee": "<unrecognized_custom_call>",
+                            "line": line[:200]
+                        })
+                    continue
 
-        if opcode == "custom-call":
-            cc_kind = _classify_custom_call_target(trailing)
-            if cc_kind == "noncompute":
-                continue
-            if cc_kind == "opaque":
-                if _has_fp8(operand_dtypes):
-                    opaque_excl += 1
-                    opaque_samples.append({
-                        "callee": "<unrecognized_custom_call>",
-                        "line": line[:200]
-                    })
+            if opcode == "fusion":
+                m_calls = re.search(
+                    r"calls\s*=\s*(%?[A-Za-z_][A-Za-z0-9_.\-$]*)", trailing)
+                if not m_calls:
+                    if _has_fp8(operand_dtypes):
+                        opaque_excl += 1
+                        opaque_samples.append({
+                            "callee": "<missing_calls>",
+                            "line": line[:200]
+                        })
+                    continue
+                callee = m_calls.group(1)
+                kind, leaves = _classify_fusion_callee(callee)
+                if kind == "noncompute_only":
+                    if _has_fp8(operand_dtypes):
+                        noncompute_excl += 1
+                    continue
+                if kind == "opaque":
+                    if _has_fp8(operand_dtypes):
+                        opaque_excl += 1
+                        opaque_samples.append({
+                            "callee": callee,
+                            "line": line[:200]
+                        })
+                    continue
+                if kind == "dequant_to_bf16_dot":
+                    if _has_fp8(operand_dtypes):
+                        dequant_excl += 1
+                        dequant_samples.append({
+                            "callee": callee,
+                            "line": line[:200]
+                        })
+                    continue
+                fp8_fusions += 1
+                for leaf_dts in leaves:
+                    fp8_cnt = sum(1 for d in leaf_dts if d in _FP8_DTYPES)
+                    if fp8_cnt >= 2:
+                        w8a8_ops += 1
+                    elif fp8_cnt == 1 and any(d in {"bf16", "f16", "f32"}
+                                              for d in leaf_dts):
+                        w8a16_ops += 1
                 continue
 
-        if opcode == "fusion":
-            m_calls = re.search(r"calls\s*=\s*(%?[A-Za-z_][A-Za-z0-9_.\-$]*)",
-                                trailing)
-            if not m_calls:
-                if _has_fp8(operand_dtypes):
-                    opaque_excl += 1
-                    opaque_samples.append({
-                        "callee": "<missing_calls>",
-                        "line": line[:200]
-                    })
-                continue
-            callee = m_calls.group(1)
-            kind, leaves = _classify_fusion_callee(callee)
-            if kind == "noncompute_only":
-                if _has_fp8(operand_dtypes):
-                    noncompute_excl += 1
-                continue
-            if kind == "opaque":
-                if _has_fp8(operand_dtypes):
-                    opaque_excl += 1
-                    opaque_samples.append({
-                        "callee": callee,
-                        "line": line[:200]
-                    })
-                continue
-            if kind == "dequant_to_bf16_dot":
-                if _has_fp8(operand_dtypes):
-                    dequant_excl += 1
-                    dequant_samples.append({
-                        "callee": callee,
-                        "line": line[:200]
-                    })
-                continue
-            fp8_fusions += 1
-            for leaf_dts in leaves:
-                fp8_cnt = sum(1 for d in leaf_dts if d in _FP8_DTYPES)
+            if _has_fp8(operand_dtypes):
+                if opcode in ("dot", "ragged-dot"):
+                    fp8_dots += 1
+                elif opcode == "convolution":
+                    fp8_convolutions += 1
+                else:
+                    fp8_custom_calls += 1
+                fp8_cnt = sum(1 for d in operand_dtypes if d in _FP8_DTYPES)
                 if fp8_cnt >= 2:
                     w8a8_ops += 1
                 elif fp8_cnt == 1 and any(d in {"bf16", "f16", "f32"}
-                                          for d in leaf_dts):
+                                          for d in operand_dtypes):
                     w8a16_ops += 1
-            continue
-
-        if _has_fp8(operand_dtypes):
-            if opcode in ("dot", "ragged-dot"):
-                fp8_dots += 1
-            elif opcode == "convolution":
-                fp8_convolutions += 1
-            else:
-                fp8_custom_calls += 1
-            fp8_cnt = sum(1 for d in operand_dtypes if d in _FP8_DTYPES)
-            if fp8_cnt >= 2:
-                w8a8_ops += 1
-            elif fp8_cnt == 1 and any(d in {"bf16", "f16", "f32"}
-                                      for d in operand_dtypes):
-                w8a16_ops += 1
-        elif "bf16" in operand_dtypes:
-            bf16_ops += 1
-        elif "f32" in operand_dtypes:
-            f32_ops += 1
+            elif "bf16" in operand_dtypes:
+                bf16_ops += 1
+            elif "f32" in operand_dtypes:
+                f32_ops += 1
 
     return HloFp8VerificationReport(
         fp8_dots=fp8_dots,

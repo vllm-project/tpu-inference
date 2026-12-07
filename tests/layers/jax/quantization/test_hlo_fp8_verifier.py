@@ -182,26 +182,156 @@ def test_fail_closed_opaque_cyclic_and_mixed_fusions():
 
 
 def test_dead_code_fp8_dot_in_fusion_ignored():
-    """Unreachable (non-ROOT-connected) fp8 dot inside a dequant fusion must NOT fool verifier."""
-    hlo = """
-    HloModule dead_fp8
+    """Dead FP8 dots (inside a noncompute fusion or ENTRY) must NOT count,
+    while a dead bf16 dot next to a live FP8 dot must NOT poison native credit."""
+    # Case 1: dead FP8 dot next to a non-compute convert ROOT. Without
+    # ROOT-reachability filtering, this fusion would be falsely credited as FP8.
+    hlo_dead_fp8 = """
+    HloModule dead_fp8_only
     %sneaky (p0: f8e4m3fn[8,8], p1: f8e4m3fn[8,8]) -> bf16[8,8] {
       %p0 = f8e4m3fn[8,8] parameter(0)
       %p1 = f8e4m3fn[8,8] parameter(1)
       %unused = f32[8,8] dot(%p0, %p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
-      %a = bf16[8,8] convert(%p0)
-      %b = bf16[8,8] convert(%p1)
-      ROOT %real = bf16[8,8] dot(%a, %b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT %real = bf16[8,8] convert(%p0)
     }
     ENTRY %main (x: f8e4m3fn[8,8], w: f8e4m3fn[8,8]) -> bf16[8,8] {
       %x = f8e4m3fn[8,8] parameter(0)
       %w = f8e4m3fn[8,8] parameter(1)
+      %dead_entry = f32[8,8] dot(%x, %w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
       ROOT %f = bf16[8,8] fusion(%x, %w), kind=kOutput, calls=%sneaky
     }
     """
-    rep = verify_compiled_hlo_fp8(hlo)
+    rep = verify_compiled_hlo_fp8(hlo_dead_fp8)
     assert rep.verified_fp8_compute_ops == 0
+    assert rep.noncompute_fp8_fusions_excluded == 1
+    assert rep.dequant_to_bf16_fusions_excluded == 0
+    with pytest.raises(AssertionError):
+        rep.assert_native_fp8(min_fp8_ops=1)
+
+    # Case 2 (reverse): dead bf16 dot next to a live native FP8 dot must pass.
+    hlo_dead_bf16 = """
+    HloModule dead_bf16_live_fp8
+    %live_fp8 (p0: f8e4m3fn[8,8], p1: f8e4m3fn[8,8]) -> f32[8,8] {
+      %p0 = f8e4m3fn[8,8] parameter(0)
+      %p1 = f8e4m3fn[8,8] parameter(1)
+      %a = bf16[8,8] convert(%p0)
+      %b = bf16[8,8] convert(%p1)
+      %unused_bf16 = bf16[8,8] dot(%a, %b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT %real = f32[8,8] dot(%p0, %p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY %main (x: f8e4m3fn[8,8], w: f8e4m3fn[8,8]) -> f32[8,8] {
+      %x = f8e4m3fn[8,8] parameter(0)
+      %w = f8e4m3fn[8,8] parameter(1)
+      ROOT %f = f32[8,8] fusion(%x, %w), kind=kOutput, calls=%live_fp8
+    }
+    """
+    rep_live = verify_compiled_hlo_fp8(hlo_dead_bf16)
+    assert rep_live.verified_fp8_compute_ops == 1
+    assert rep_live.dequant_to_bf16_fusions_excluded == 0
+    rep_live.assert_native_fp8(min_fp8_ops=1)
+
+
+def test_noncompute_fp8_fusion_excluded_and_native_passes():
+    """A kLoop elementwise fusion with FP8 operands (convert/multiply only) must
+    be counted in `noncompute_fp8_fusions_excluded` and NOT fail `assert_native_fp8`."""
+    hlo = """
+    HloModule noncompute_kloop_and_native_dot
+    %quant_scale_kloop (p0: f8e4m3fn[8,8], s: f32[8,8]) -> f8e4m3fn[8,8] {
+      %p0 = f8e4m3fn[8,8] parameter(0)
+      %s = f32[8,8] parameter(1)
+      %up = f32[8,8] convert(%p0)
+      %scaled = f32[8,8] multiply(%up, %s)
+      ROOT %out = f8e4m3fn[8,8] convert(%scaled)
+    }
+    %native_dot (p0: f8e4m3fn[8,8], p1: f8e4m3fn[8,8]) -> f32[8,8] {
+      %p0 = f8e4m3fn[8,8] parameter(0)
+      %p1 = f8e4m3fn[8,8] parameter(1)
+      ROOT %d = f32[8,8] dot(%p0, %p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY %main (x: f8e4m3fn[8,8], w: f8e4m3fn[8,8], s: f32[8,8]) -> f32[8,8] {
+      %x = f8e4m3fn[8,8] parameter(0)
+      %w = f8e4m3fn[8,8] parameter(1)
+      %s = f32[8,8] parameter(2)
+      %xs = f8e4m3fn[8,8] fusion(%x, %s), kind=kLoop, calls=%quant_scale_kloop
+      ROOT %y = f32[8,8] fusion(%xs, %w), kind=kCustom, calls=%native_dot
+    }
+    """
+    rep = verify_compiled_hlo_fp8(hlo)
+    assert rep.verified_fp8_compute_ops == 1
+    assert rep.noncompute_fp8_fusions_excluded == 1
+    assert rep.dequant_to_bf16_fusions_excluded == 0
+    assert rep.opaque_fp8_fusions_excluded == 0
+    rep.assert_native_fp8(min_fp8_ops=1)
+
+
+def test_tpu_tiled_layouts_in_fusion_and_entry():
+    """Compiled TPU HLO with tiled layouts like `{1,0:T(8,128)(2,1)}` must not
+    break operand-paren or dependency-edge parsing."""
+    hlo = """
+    HloModule tpu_tiled_layouts
+    %tiled_fp8_fusion (p0: f8e4m3fn[64,64], p1: f8e4m3fn[64,64]) -> (bf16[64,64], f32[64,64]) {
+      %p0 = f8e4m3fn[64,64]{1,0:T(8,128)(2,1)S(1)} parameter(0)
+      %p1 = f8e4m3fn[64,64]{1,0:T(8,128)(2,1)} parameter(1)
+      %dead_a = bf16[64,64]{1,0:T(8,128)} convert(%p0)
+      %dead_dot = bf16[64,64]{1,0:T(8,128)} dot(%dead_a, %dead_a), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      %d = f32[64,64]{1,0:T(8,128)} dot(%p0, %p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      %out_bf16 = bf16[64,64]{1,0:T(8,128)} convert(%d)
+      ROOT %ret = (bf16[64,64]{1,0:T(8,128)}, f32[64,64]{1,0:T(8,128)}) tuple(%out_bf16, %d)
+    }
+    ENTRY %main (x: f8e4m3fn[64,64], w: f8e4m3fn[64,64]) -> (bf16[64,64], f32[64,64]) {
+      %x = f8e4m3fn[64,64]{1,0:T(8,128)(2,1)} parameter(0)
+      %w = f8e4m3fn[64,64]{1,0:T(8,128)(2,1)} parameter(1)
+      ROOT %f = (bf16[64,64]{1,0:T(8,128)}, f32[64,64]{1,0:T(8,128)}) fusion(%x, %w), kind=kCustom, calls=%tiled_fp8_fusion
+    }
+    """
+    rep = verify_compiled_hlo_fp8(hlo)
+    assert rep.verified_fp8_compute_ops == 1
+    assert rep.w8a8_ops == 1
+    assert rep.dequant_to_bf16_fusions_excluded == 0
+    assert rep.opaque_fp8_fusions_excluded == 0
+    rep.assert_native_fp8(min_fp8_ops=1)
+
+
+def test_assert_native_fp8_flags_extra_targets_and_fnuz_dtypes():
+    """Cover allow_dequant_fusions, allow_opaque_fusions, extra_compute_custom_calls,
+    and fnuz FP8 dtypes."""
+    hlo = """
+    HloModule flags_and_fnuz
+    %deq (p0: f8e4m3fnuz[8,8], p1: f8e5m2fnuz[8,8]) -> bf16[8,8] {
+      %p0 = f8e4m3fnuz[8,8] parameter(0)
+      %p1 = f8e5m2fnuz[8,8] parameter(1)
+      %a = bf16[8,8] convert(%p0)
+      %b = bf16[8,8] convert(%p1)
+      ROOT %d = bf16[8,8] dot(%a, %b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY %main (x: f8e4m3fnuz[8,8], w: f8e5m2fnuz[8,8]) -> (f32[8,8], bf16[8,8], f32[8,8]) {
+      %x = f8e4m3fnuz[8,8] parameter(0)
+      %w = f8e5m2fnuz[8,8] parameter(1)
+      %ok = f32[8,8] dot(%x, %w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      %bad = bf16[8,8] fusion(%x, %w), kind=kOutput, calls=%deq
+      %cc = f32[8,8] custom-call(%x, %w), custom_call_target="tpu_custom_call"
+      ROOT %t = (f32[8,8], bf16[8,8], f32[8,8]) tuple(%ok, %bad, %cc)
+    }
+    """
+    rep = verify_compiled_hlo_fp8(hlo)
+    assert rep.fp8_dots == 1
     assert rep.dequant_to_bf16_fusions_excluded == 1
+    assert rep.opaque_fp8_fusions_excluded == 1
+    with pytest.raises(AssertionError):
+        rep.assert_native_fp8()
+    with pytest.raises(AssertionError):
+        rep.assert_native_fp8(allow_opaque_fusions=True)
+    with pytest.raises(AssertionError):
+        rep.assert_native_fp8(allow_dequant_fusions=True)
+    rep.assert_native_fp8(min_fp8_ops=1,
+                          allow_dequant_fusions=True,
+                          allow_opaque_fusions=True)
+
+    rep_allow_cc = verify_compiled_hlo_fp8(
+        hlo, extra_compute_custom_calls=("tpu_custom_call", ))
+    assert rep_allow_cc.fp8_custom_calls == 1
+    assert rep_allow_cc.opaque_fp8_fusions_excluded == 0
+    rep_allow_cc.assert_native_fp8(min_fp8_ops=2, allow_dequant_fusions=True)
 
 
 def test_realistic_quant_regression_passes_numerical_tests_but_caught_by_verifier(
@@ -245,10 +375,11 @@ def test_realistic_quant_regression_passes_numerical_tests_but_caught_by_verifie
                              dtype=np.float32)
     np.testing.assert_allclose(y_regressed, y_native, rtol=1e-2, atol=1e-2)
 
-    hlo_native = w8a8_linear_native.lower(
-        x_bf16, w_q, w_scale).compiler_ir("hlo").as_hlo_text()
-    hlo_regressed = w8a8_linear_silent_bf16_regression.lower(
-        x_bf16, w_q, w_scale).compiler_ir("hlo").as_hlo_text()
+    lowered_native = w8a8_linear_native.lower(x_bf16, w_q, w_scale)
+    lowered_regressed = w8a8_linear_silent_bf16_regression.lower(
+        x_bf16, w_q, w_scale)
+    hlo_native = lowered_native.compiler_ir("hlo").as_hlo_text()
+    hlo_regressed = lowered_regressed.compiler_ir("hlo").as_hlo_text()
 
     rep_native = verify_compiled_hlo_fp8(hlo_native)
     rep_regressed = verify_compiled_hlo_fp8(hlo_regressed)
@@ -257,6 +388,19 @@ def test_realistic_quant_regression_passes_numerical_tests_but_caught_by_verifie
     assert rep_regressed.raw_fp8_mentions > 0
     with pytest.raises(AssertionError):
         rep_regressed.assert_native_fp8(min_fp8_ops=1)
+
+    # Also verify compiled HLO (`.compile().as_text()`), which contains real
+    # XLA fusions (e.g., kLoop convert/scale fusions on CPU/TPU).
+    compiled_native_rep = verify_compiled_hlo_fp8(
+        lowered_native.compile().as_text())
+    compiled_regressed_rep = verify_compiled_hlo_fp8(
+        lowered_regressed.compile().as_text())
+    assert compiled_native_rep.opaque_fp8_fusions_excluded == 0
+    assert compiled_regressed_rep.verified_fp8_compute_ops == 0
+    if jax.default_backend() == "cpu":
+        # XLA:CPU emulates FP8 matmul via kLoop convert-to-f32 fusions; verify
+        # they are classified cleanly as noncompute_only rather than opaque.
+        assert compiled_native_rep.noncompute_fp8_fusions_excluded >= 1
 
 
 def test_compiler_version_name_invariance():
