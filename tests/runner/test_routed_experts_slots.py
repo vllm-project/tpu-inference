@@ -29,14 +29,13 @@ follow model layer order, so a hybrid model whose first layer is linear
 attention (Qwen3.5, ``full_attention_interval=4``) gets
 ``[linear, linear, linear, full]``.
 """
-import inspect
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from vllm.distributed.aux_output_connector.connector import (
-    AuxOutputConnectorMetadata, AuxOutputSchedulerConnector)
+    AuxOutputConnectorMetadata, InlineAuxOutputSchedulerConnector)
 from vllm.v1.core.single_type_kv_cache_manager import (FullAttentionManager,
                                                        MambaManager,
                                                        SlidingWindowManager)
@@ -386,21 +385,16 @@ def _worker(num_blocks=16, dp_size=1):
 
 
 def _connector(hash_block_size=_BLOCK_SIZE):
-    params = inspect.signature(AuxOutputSchedulerConnector).parameters
-    if "kv_cache_manager" in params:
-        manager = SimpleNamespace(block_size=_BLOCK_SIZE, block_pool=None)
-        kv_cache_manager = SimpleNamespace(
-            coordinator=SimpleNamespace(full_attention_group_id=0,
-                                        single_type_managers=[manager]),
-            block_pool=SimpleNamespace(hash_block_size=hash_block_size),
-            kv_cache_config=SimpleNamespace(num_blocks=16))
-        if "num_objects" in params:
-            num_objects = 16 * (_BLOCK_SIZE // hash_block_size)
-            return AuxOutputSchedulerConnector(kv_cache_manager, num_objects)
-        return AuxOutputSchedulerConnector(kv_cache_manager)
-    if params:
-        return AuxOutputSchedulerConnector(hash_block_size)
-    return AuxOutputSchedulerConnector()
+    # The inline-rows connector, which upstream builds whenever
+    # AuxOutputConfig.object_key_prefix is unset (vllm-project/vllm#57968).
+    manager = SimpleNamespace(block_size=_BLOCK_SIZE, block_pool=None)
+    kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(full_attention_group_id=0,
+                                    single_type_managers=[manager]),
+        block_pool=SimpleNamespace(hash_block_size=hash_block_size),
+        kv_cache_config=SimpleNamespace(num_blocks=16))
+    num_objects = 16 * (_BLOCK_SIZE // hash_block_size)
+    return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
 
 
 class _Request:
