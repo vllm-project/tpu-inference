@@ -38,6 +38,8 @@ _MAX_WEIGHT_TILE_BYTES = 2 * 1024 * 1024
 # Widest output tile; bounds the float32 accumulator to _MAX_ROW_TILE x 2048.
 _MAX_COL_TILE = 2048
 _MAX_ROW_TILE = 256
+# Activation block budget (bytes, one buffer); deep K tiles get fewer rows.
+_MAX_X_TILE_BYTES = 4 * 1024 * 1024
 
 
 def get_tile_sizes(in_features: int, out_features: int,
@@ -192,7 +194,10 @@ def wna16_matmul(x: jax.Array,
     else:
         assert w_scale.shape == (1, n), w_scale.shape
         s_spec = pl.BlockSpec((1, tn), lambda i, j, kk: (0, j))
-    tm = min(_MAX_ROW_TILE, -(-m // 8) * 8)
+    if m == 0:
+        return jnp.zeros((0, n), x.dtype)
+    row_cap = max(8, _MAX_X_TILE_BYTES // (tk * x.dtype.itemsize) // 8 * 8)
+    tm = min(_MAX_ROW_TILE, row_cap, -(-m // 8) * 8)
     mp = -(-m // tm) * tm
     xp = jnp.pad(x, ((0, mp - m), (0, 0))) if mp != m else x
     out = pl.pallas_call(
