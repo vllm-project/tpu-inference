@@ -12,34 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Dev pipeline for tpu-inference-dev.
-# Demo/sample steps showing how to run custom tests on tpu7x.
-# Copy and adapt any step for your own experiments.
+# DEV ONLY - DO NOT MERGE.
+# Validates the releases/v0.35.0 fix "Make tpu_worker init_device tests
+# independent of earlier tests".
 #
-# HOW TO TRIGGER THIS PIPELINE
-# ─────────────────────────────
-# Option A — Buildkite UI:
-#   Go to https://buildkite.com/vllm/tpu-inference-dev
-#   Click "New Build", set branch to your branch, click "Create Build".
-#
-# Option B — Buildkite API (requires BUILDKITE_API_TOKEN in your env):
-#   curl -s -X POST \
-#     -H "Authorization: Bearer $BUILDKITE_API_TOKEN" \
-#     -H "Content-Type: application/json" \
-#     "https://api.buildkite.com/v2/organizations/vllm/pipelines/tpu-inference-dev/builds" \
-#     -d "{\"commit\": \"$(git rev-parse HEAD)\", \"branch\": \"$(git rev-parse --abbrev-ref HEAD)\", \"message\": \"my test\"}"
-#
-# HOW TO CUSTOMIZE
-# ─────────────────
-# 1. On your branch, edit this file — use any demo step below as a starting point.
-# 2. Change the command, model, env vars, or queue as needed.
-# 3. Trigger the pipeline — only your branch's file is used.
+# Step 1 re-runs the exact file list, in the same order and with the same -x,
+# of the "tpu7x JAX unit tests" shard that failed in tpu-inference-ci #2744
+# (job 01a24dd0-8775) on tests/worker/tpu_worker_test.py::TestTPUWorker::
+# test_init_device_with_provided_devices (NameError: name '_PP' is not defined).
+# Step 2 runs tests/worker/tpu_worker_test.py alone, in a fresh process.
 
 steps:
 
-  # -----------------------------------------------------------------
-  # Build Step (required by all demo steps below)
-  # -----------------------------------------------------------------
   - label: ":docker: Build and Push Base Image (tpu7x)"
     key: tpu7x_build_docker
     agents:
@@ -49,13 +33,8 @@ steps:
     commands:
       - bash -c 'source .buildkite/scripts/setup_docker_env.sh && setup_environment "vllm-tpu" "false" "true"'
 
-  # -----------------------------------------------------------------
-  # Demo 1: offline_inference.py
-  # Shows the simplest pattern: run a Python script inside Docker.
-  # Use this as a starting point for any offline batch inference test.
-  # -----------------------------------------------------------------
-  - label: "tpu7x [demo] offline_inference.py"
-    key: tpu7x_demo_offline_inference
+  - label: "tpu7x [dev] unit shard of #2744 that failed (same files, same order)"
+    key: tpu7x_dev_unit_shard_2744
     depends_on: tpu7x_build_docker
     env:
       USE_PREBUILT_IMAGE: "1"
@@ -64,23 +43,52 @@ steps:
       queue: tpu_v7x_2_queue
     commands:
       - |
-        # Run offline inference with a small model.
-        # --tensor-parallel-size 2: tp=1 is currently unsupported on tpu7x.
-        # Customize --model, --max-model-len, --max-tokens as needed.
         .buildkite/scripts/run_in_docker.sh bash -c '
-          python3 examples/offline_inference.py \
-            --model Qwen/Qwen3-0.6B \
-            --tensor-parallel-size 2 \
-            --max-model-len 1024 \
-            --max-tokens 128'
+          cd /workspace/tpu_inference
+          python3 -m pytest -s -v -x \
+            tests/layers/vllm/test_compressed_tensors_w4a4_nvfp4.py \
+            tests/layers/vllm/test_compressed_tensors_w8a8_fp8.py \
+            tests/layers/vllm/test_compressed_tensors_w8a8_int8.py \
+            tests/layers/common/test_pcp_attention_interface.py \
+            tests/models/jax/test_llama3.py \
+            tests/layers/common/test_quantization.py \
+            tests/models/jax/test_llama_eagle3.py \
+            tests/layers/jax/test_linear.py \
+            tests/layers/vllm/test_compressed_tensors_moe_w4a8.py \
+            tests/offload/tpu_offload_connector_scheduler_test.py \
+            tests/layers/jax/quantization/test_unquantized.py \
+            tests/layers/vllm/backends/test_flash_attn.py \
+            tests/layers/common/test_attention_backend.py \
+            tests/layers/vllm/test_gdn_attention_op.py \
+            tests/models/jax/test_qwen3_dflash.py \
+            tests/layers/common/test_moe_quantize_lhs.py \
+            tests/worker/tpu_worker_test.py \
+            tests/layers/jax/test_conv.py \
+            tests/test_video_input_plumbing.py \
+            tests/runner/test_decode_loop.py \
+            tests/layers/jax/attention/test_llama4_attention.py \
+            tests/layers/vllm/ops/test_scaled_dot_product_attention.py \
+            tests/layers/common/test_moe_topk_weights_float32.py \
+            tests/layers/common/test_ragged_conv1d.py \
+            tests/distributed/test_tpu_connector.py \
+            tests/runner/test_compilation_manager.py \
+            tests/layers/common/test_utils.py \
+            tests/layers/common/test_grouped_attention_metadata.py \
+            tests/runner/test_input_batch.py \
+            tests/runner/test_kv_cache.py \
+            tests/runner/test_persistent_batch_manager.py \
+            tests/layers/jax/sample/test_sampling_metadata.py \
+            tests/layers/test_jax.py \
+            tests/offload/test_raiden_offload_connector.py \
+            tests/layers/vllm/test_moe.py \
+            tests/runner/test_diffusion_config.py \
+            tests/runner/test_continuous_block_pool.py \
+            tests/distributed/test_distributed_utils.py \
+            tests/core/test_disagg_utils.py \
+            tests/layers/common/test_dcp_correctness.py'
 
-  # -----------------------------------------------------------------
-  # Demo 2: vllm serve + vllm bench serve
-  # Shows how to start a server and run a benchmark against it.
-  # Uses --dataset-name random so no dataset file is needed.
-  # -----------------------------------------------------------------
-  - label: "tpu7x [demo] vllm serve + vllm bench serve"
-    key: tpu7x_demo_serve_bench
+  - label: "tpu7x [dev] tests/worker/tpu_worker_test.py alone"
+    key: tpu7x_dev_tpu_worker_test_alone
     depends_on: tpu7x_build_docker
     env:
       USE_PREBUILT_IMAGE: "1"
@@ -89,60 +97,6 @@ steps:
       queue: tpu_v7x_2_queue
     commands:
       - |
-        # Customize behaviour via env vars: MODEL, PORT, TENSOR_PARALLEL_SIZE,
-        # MAX_MODEL_LEN, RANDOM_INPUT_LEN, RANDOM_OUTPUT_LEN, NUM_PROMPTS, NUM_WARMUPS.
-        .buildkite/scripts/run_in_docker.sh bash .buildkite/scripts/run_benchmark_demo.sh
-
-  # -----------------------------------------------------------------
-  # Demo 3: DCN-based P/D disaggregation
-  # Mirrors test_25 in pipeline_jax.yml.
-  # Uses run_disagg.sh which delegates to examples/disagg/.
-  # Requires a multi-chip queue (tpu_v7x_8_queue).
-  # -----------------------------------------------------------------
-  - label: "tpu7x [demo] E2E disaggregation (DCN P/D)"
-    key: tpu7x_demo_disagg
-    depends_on: tpu7x_build_docker
-    env:
-      USE_PREBUILT_IMAGE: "1"
-      TPU_VERSION: "tpu7x"
-      # Customize these to change the disagg benchmark behaviour.
-      MODEL: "Qwen/Qwen3-0.6B"
-      INPUT_LEN: 1024
-      OUTPUT_LEN: 128
-      NUM_PROMPTS: 5
-      RANDOM_SEED: 10
-      MAX_CONCURRENCY: 4
-      TEST_MODE: 1
-    agents:
-      queue: tpu_v7x_8_queue
-    commands:
-      - .buildkite/scripts/run_disagg.sh
-
-  # -----------------------------------------------------------------
-  # Demo 4: Ray-based multi-host inference
-  # Mirrors test_26 in pipeline_jax.yml.
-  # Uses run_multihost.sh to serve a large model across 16 chips (2 hosts).
-  # Requires a 16-chip queue (tpu_v7x_16_queue).
-  # -----------------------------------------------------------------
-  - label: "tpu7x [demo] Ray-based multi-host"
-    key: tpu7x_demo_multihost
-    env:
-      TPU_VERSION: "tpu7x"
-    agents:
-      queue: tpu_v7x_16_queue
-    commands:
-      - |
-        MODEL="gs://tpu-commons-ci/qwen/models--Qwen--Qwen3-30B-A3B/snapshots/ad44e777bcd18fa416d9da3bd8f70d33ebb85d39"
-        .buildkite/scripts/run_multihost.sh \
-          "vllm serve \${MODEL} \
-            --port 8000 \
-            --tensor-parallel-size 16 \
-            --trust-remote-code \
-            --max-model-len 1024 \
-            --no-async-scheduling \
-            --load-format=runai_streamer \
-            --no-enable-prefix-caching" \
-          "curl http://localhost:8000/v1/completions \
-            -X POST \
-            -H 'Content-Type: application/json' \
-            -d '{\"model\": \"${MODEL}\", \"prompt\": \"San Francisco is a\", \"max_tokens\": 50}'"
+        .buildkite/scripts/run_in_docker.sh bash -c '
+          cd /workspace/tpu_inference
+          python3 -m pytest -s -v tests/worker/tpu_worker_test.py'
