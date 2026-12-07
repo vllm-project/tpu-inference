@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     NUM_SLICES: int = 1
     RAY_USAGE_STATS_ENABLED: bool = False
     ENABLE_QUANTIZED_MATMUL_KERNEL: bool = False
+    ENABLE_WNA16_MATMUL_KERNEL: bool = False
     REQUANTIZE_BLOCK_SIZE: int | None = None
     REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     BF16_LINEAR_REQUANTIZE_PATTERNS: list[str] = []
@@ -322,6 +323,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     env_bool("RAY_USAGE_STATS_ENABLED"),
     "ENABLE_QUANTIZED_MATMUL_KERNEL":
     env_bool("ENABLE_QUANTIZED_MATMUL_KERNEL"),
+    # Serve W4A16 linear layers whose group size is at least the MXU width
+    # (and channelwise ones) with the fused wna16_matmul kernel.
+    "ENABLE_WNA16_MATMUL_KERNEL":
+    env_bool("ENABLE_WNA16_MATMUL_KERNEL"),
     # Specify block quantization size
     "REQUANTIZE_BLOCK_SIZE":
     lambda: int(block_size) if
