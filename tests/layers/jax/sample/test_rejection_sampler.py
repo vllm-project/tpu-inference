@@ -24,7 +24,9 @@ import numpy as np
 import pytest
 
 from tpu_inference.layers.jax.sample.rejection_sampler import (
-    PLACEHOLDER_TOKEN_ID, RejectionSampler, _compute_probs)
+    PLACEHOLDER_TOKEN_ID, RejectionSampler, _compute_probs,
+    _greedy_rejection_sample_with_segment,
+    _random_rejection_sample_with_segment)
 from tpu_inference.layers.jax.sample.sampling_metadata import \
     TPUSupportedSamplingMetadata
 
@@ -1743,3 +1745,58 @@ class TestComputeProbsStaticFilterFlags:
         np.testing.assert_array_equal(
             fn(logits, num_draft_tokens, metadata(*needs)),
             fn(logits, num_draft_tokens, metadata()))
+
+
+class TestTrailingPaddingFullBucket:
+    """Trailing padded token slots beyond `sum(num_draft_tokens)` must not
+    corrupt request `batch_size - 1` when `num_reqs == padded_num_reqs`."""
+
+    @pytest.mark.parametrize("do_sampling", [False, True])
+    def test_full_bucket_trailing_padding_preserves_last_request_bonus(
+            self, do_sampling):
+        batch_size = 8
+        k = 3
+        total_tokens = 32  # 24 real draft slots + 8 trailing padding slots
+        vocab_size = 64
+
+        num_draft_tokens = jnp.full((batch_size, ), k, dtype=jnp.int32)
+        target_probs = np.zeros((total_tokens, vocab_size), dtype=np.float32)
+        target_probs[:, 10] = 1.0  # argmax = 10 everywhere
+        draft_token_ids = np.full(total_tokens, 10, dtype=np.int32)
+        # Trailing padding slots [24:32] contain mismatched dummy tokens.
+        draft_token_ids[batch_size * k:] = 0
+        bonus_token_ids = jnp.arange(20, 20 + batch_size, dtype=jnp.int32)
+
+        if do_sampling:
+            output = _random_rejection_sample_with_segment(
+                jnp.array(draft_token_ids),
+                None,
+                jnp.array(target_probs),
+                num_draft_tokens,
+                bonus_token_ids,
+                jax.random.PRNGKey(0),
+            )
+        else:
+            output = _greedy_rejection_sample_with_segment(
+                jnp.array(draft_token_ids),
+                jnp.array(target_probs),
+                num_draft_tokens,
+                bonus_token_ids,
+            )
+
+        out_np = np.asarray(output)
+        np.testing.assert_array_equal(
+            out_np[:batch_size * k],
+            np.full(batch_size * k, 10, dtype=np.int32),
+        )
+        # All 8 requests (including request B - 1) had all K drafts accepted
+        # and must receive their bonus tokens.
+        np.testing.assert_array_equal(out_np[total_tokens:],
+                                      np.asarray(bonus_token_ids))
+        # Trailing padding slots must remain PLACEHOLDER_TOKEN_ID (-1).
+        np.testing.assert_array_equal(
+            out_np[batch_size * k:total_tokens],
+            np.full(total_tokens - batch_size * k,
+                    PLACEHOLDER_TOKEN_ID,
+                    dtype=np.int32),
+        )

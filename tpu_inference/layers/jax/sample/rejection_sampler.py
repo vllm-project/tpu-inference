@@ -294,7 +294,7 @@ def _compute_probs(
     Apply top-k, top-p, and temperature to logits and compute probabilities.
     """
     total_tokens = logits.shape[0]
-    segment_ids, _ = _get_segment_info(num_draft_tokens, total_tokens)
+    segment_ids, _, _ = _get_segment_info(num_draft_tokens, total_tokens)
 
     # Expand sampling params from [batch_size] to [num_tokens]
     top_k = sampling_metadata.top_k[segment_ids]
@@ -324,7 +324,7 @@ def _compute_probs(
 
 
 def _get_segment_info(num_draft_tokens: jax.Array, total_tokens: int):
-    """Helper to create segment IDs and per-segment indices."""
+    """Helper to create segment IDs, per-segment indices, and active-slot mask."""
     batch_size = num_draft_tokens.shape[0]
 
     # `segment_ids` assigns a unique ID to each token, corresponding to its
@@ -340,8 +340,13 @@ def _get_segment_info(num_draft_tokens: jax.Array, total_tokens: int):
     broadcast_starts = jnp.repeat(segment_starts,
                                   num_draft_tokens,
                                   total_repeat_length=total_tokens)
-    group_indices = jnp.arange(total_tokens) - broadcast_starts
-    return segment_ids, group_indices
+    slot_positions = jnp.arange(total_tokens)
+    group_indices = slot_positions - broadcast_starts
+    # `jnp.repeat(..., total_repeat_length=total_tokens)` fills trailing padding
+    # slots beyond `sum(num_draft_tokens)` with `batch_size - 1`; track active
+    # slots explicitly so padding never corrupts sequence `batch_size - 1`.
+    valid_slot = slot_positions < jnp.sum(num_draft_tokens)
+    return segment_ids, group_indices, valid_slot
 
 
 def _sample_recovered_tokens(
@@ -443,8 +448,8 @@ def _random_rejection_sample_with_segment(
     uniform_key, recover_key = jax.random.split(key)
 
     # --- Step 1: Get Segment Info ---
-    segment_ids, group_indices = _get_segment_info(num_draft_tokens,
-                                                   total_tokens)
+    segment_ids, group_indices, valid_slot = _get_segment_info(
+        num_draft_tokens, total_tokens)
 
     # --- Step 2: Acceptance/Rejection Logic ---
     # Reject padded (-1) draft slots from `Scheduler` `pad_spec_decode`;
@@ -470,7 +475,7 @@ def _random_rejection_sample_with_segment(
     accepted = valid_draft & (ratio >= uniform_probs)
 
     # --- Step 3: Find First Rejection ---
-    rejections = ~accepted
+    rejections = valid_slot & ~accepted
     large_value = total_tokens
     rejection_indices = jnp.where(rejections, group_indices, large_value)
 
@@ -498,9 +503,11 @@ def _random_rejection_sample_with_segment(
         total_repeat_length=total_tokens)
 
     main_tokens = jnp.where(
-        group_indices < first_rejection_idx_broadcast, draft_token_ids,
-        jnp.where(group_indices == first_rejection_idx_broadcast,
-                  recovered_token_ids, PLACEHOLDER_TOKEN_ID))
+        valid_slot & (group_indices < first_rejection_idx_broadcast),
+        draft_token_ids,
+        jnp.where(
+            valid_slot & (group_indices == first_rejection_idx_broadcast),
+            recovered_token_ids, PLACEHOLDER_TOKEN_ID))
 
     # --- Step 6: Handle Bonus Tokens ---
     all_accepted = first_rejection_idx_per_segment == large_value
@@ -555,13 +562,14 @@ def _greedy_rejection_sample_with_segment(
     # --- Step 1: Create Segment IDs and Per-Segment Indices ---
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
-    segment_ids, group_indices = _get_segment_info(num_draft_tokens,
-                                                   total_tokens)
+    segment_ids, group_indices, valid_slot = _get_segment_info(
+        num_draft_tokens, total_tokens)
 
     # --- Step 2: Find the First Mismatch in Each Segment ---
 
-    # Find all mismatches between draft and target tokens.
-    mismatches = draft_token_ids != target_logits_argmax
+    # Find all mismatches between draft and target tokens (ignore trailing
+    # padding slots so they never steal sequence `batch_size - 1`'s bonus).
+    mismatches = valid_slot & (draft_token_ids != target_logits_argmax)
 
     # To find the *first* mismatch, we use a trick with segment_min.
     # We create an array where mismatched positions hold their `group_index`
@@ -600,8 +608,9 @@ def _greedy_rejection_sample_with_segment(
     # - If `group_index < first_mismatch_idx`, the draft was correct.
     # - If `group_index == first_mismatch_idx`, this is the correction token.
     # - If `group_index > first_mismatch_idx`, the token is invalid (-1).
-    main_tokens = jnp.where(group_indices <= first_mismatch_idx_broadcast,
-                            target_logits_argmax, PLACEHOLDER_TOKEN_ID)
+    main_tokens = jnp.where(
+        valid_slot & (group_indices <= first_mismatch_idx_broadcast),
+        target_logits_argmax, PLACEHOLDER_TOKEN_ID)
 
     # --- Step 4: Handle Bonus Tokens ---
 
