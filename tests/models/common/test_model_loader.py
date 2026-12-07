@@ -730,10 +730,16 @@ class TestGetModel:
         real_jit = jax.jit
         captured_out_shardings = []
 
-        def spy_jit(fn, *args, **kwargs):
-            if getattr(fn, "__name__", None) == "run_model_impl":
-                captured_out_shardings.append(kwargs.get("out_shardings"))
-            return real_jit(fn, *args, **kwargs)
+        def spy_jit(*args, **kwargs):
+
+            def _wrap(f):
+                if getattr(f, "__name__", None) == "run_model_impl":
+                    captured_out_shardings.append(kwargs.get("out_shardings"))
+                return real_jit(f, *args[1:], **kwargs)
+
+            if args and callable(args[0]):
+                return _wrap(args[0])
+            return _wrap
 
         with jax.set_mesh(mesh), patch(
                 "tpu_inference.models.common.model_loader._get_model_architecture",
