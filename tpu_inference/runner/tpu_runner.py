@@ -1383,18 +1383,24 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         # This allows a multi-modal model to be used as text-only, assuming the user
         # passes the following to vLLM (on the CLI):
         # --limit-mm-per-prompt '{"image": 0, "video": 0}'
+        # The same holds for --language-model-only: vLLM then treats every
+        # modality limit as 0 and does not build the encoder (it is a
+        # StageMissingLayer), so precompiling or calling it would fail.
         disable_mm_from_limits = False
         if self.model_config.is_multimodal_model:
-            mm_limits = self.model_config.multimodal_config.limit_per_prompt
+            mm_config = self.model_config.multimodal_config
+            mm_limits = mm_config.limit_per_prompt
             # According to https://github.com/vllm-project/vllm/blob/21d2b53f88d99f9ab369444f6d53ed2b9c260e4f/vllm/config/multimodal.py#L79-L95
             # if a modality limit is missing, we should treat count as 999. So here we disable multi-modality only when all limits are set to 0.
-            if mm_limits and all(limit.count == 0
-                                 for limit in mm_limits.values()):
+            if mm_config.language_model_only or (
+                    mm_limits
+                    and all(limit.count == 0 for limit in mm_limits.values())):
                 disable_mm_from_limits = True
 
             if disable_mm_from_limits:
                 logger.warning(
-                    f"Disabling multi-modality for model because limits are set to 0. {mm_limits=}"
+                    "Disabling multi-modality for model because limits are "
+                    f"set to 0 or language_model_only is set. {mm_limits=}"
                 )
 
         self.is_multimodal_model = (self.model_config.is_multimodal_model
