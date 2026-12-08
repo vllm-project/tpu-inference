@@ -319,6 +319,8 @@ class TestPrecompileSpecDecodeExtendLogitsDtypes:
             model_config=SimpleNamespace(dtype=model_dtype),
             vllm_config=SimpleNamespace(parallel_config=None),
         )
+        manager._compile_futures = []
+        manager._warmup_tasks = []
         return manager
 
     @pytest.mark.parametrize("model_dtype", [jnp.bfloat16, jnp.float32])
@@ -393,6 +395,8 @@ class TestPrecompileSpecDecodeDPSharding:
         )
         manager = CompilationManager.__new__(CompilationManager)
         manager.runner = runner
+        manager._compile_futures = []
+        manager._warmup_tasks = []
         manager._get_logits_dtype = lambda: jnp.float32
         manager._should_skip_padding_combination = lambda *args, **kwargs: False
         return manager
@@ -503,3 +507,117 @@ class TestPrecompileSpecDecodeDPSharding:
             ShardingAxisName.ATTN_DATA, None)
         assert spec_token_ids.sharding.spec == PartitionSpec(
             ShardingAxisName.ATTN_DATA)
+
+
+class TestSpecDecodePrecompileReleasesDummyInputs:
+    """A warm-up task keeps its dummy inputs on the device until it is flushed.
+
+    The speculative decoding helpers take full-vocabulary logits, so the
+    inputs of one logits size must be flushed before the next size is created.
+    Otherwise they pile up next to the KV cache and exhaust the HBM.
+    """
+
+    FULL_VOCAB_HELPERS = [
+        "_precompile_rejection_sampler",
+        "_precompile_process_and_extend_logits",
+        "_precompile_extend_logits_simple",
+        "_precompile_select_from_array_spec_decode",
+    ]
+
+    def _make_manager(self):
+        devices = np.array(jax.devices()[:1]).reshape(
+            (1, ) * len(MESH_AXIS_NAMES))
+        mesh = Mesh(devices, MESH_AXIS_NAMES)
+        manager = CompilationManager.__new__(CompilationManager)
+        manager.runner = SimpleNamespace(
+            mesh=mesh,
+            rank=0,
+            vocab_size=256,
+            num_logits_paddings=[8, 16, 32],
+            num_reqs_paddings=[4, 8],
+            rng_params_for_sampling=jnp.zeros((2, ), dtype=jnp.uint32),
+            rejection_sampler=mock.MagicMock(),
+            _select_from_array_fn=mock.MagicMock(),
+            model_config=SimpleNamespace(dtype=jnp.bfloat16),
+            vllm_config=SimpleNamespace(
+                parallel_config=None,
+                sharding_config=SimpleNamespace(prefill_cp_size=1)),
+            speculative_config=SimpleNamespace(method="ngram"),
+        )
+        return manager
+
+    def _sizes_pending_at_once(self, manager, precompile, size_kwarg):
+        """Runs `precompile`. Returns the sizes it added tasks for and, for
+        each task, how many distinct sizes were waiting for a flush."""
+        pending, seen, counts = [], set(), []
+
+        def run_compilation(_name, _fn, *_args, **kwargs):
+            pending.append(kwargs[size_kwarg])
+            seen.add(kwargs[size_kwarg])
+            counts.append(len(set(pending)))
+
+        manager._run_compilation = run_compilation
+        manager._flush_compilations = pending.clear
+        precompile()
+        return seen, counts
+
+    @pytest.mark.parametrize("helper", FULL_VOCAB_HELPERS[:3])
+    def test_one_logits_size_pending_at_a_time(self, helper):
+        manager = self._make_manager()
+
+        seen, counts = self._sizes_pending_at_once(manager,
+                                                   getattr(manager, helper),
+                                                   "num_logits")
+
+        assert seen == {8, 16, 32}
+        assert max(counts) == 1
+
+    def test_select_from_array_one_array_size_pending_at_a_time(self):
+        manager = self._make_manager()
+
+        def precompile():
+            manager._precompile_select_from_array_helper(
+                name="select_bonus_logits",
+                source_paddings=[8, 16, 32],
+                indices_paddings=[4, 8],
+                hidden_dim=256,
+                compile_only=False)
+
+        seen, counts = self._sizes_pending_at_once(manager, precompile,
+                                                   "array_size")
+
+        assert seen == {8, 16, 32}
+        assert max(counts) == 1
+
+    def test_select_from_array_compile_only_does_not_flush(self):
+        # Compile-only tasks hold shapes, not arrays, so there is nothing to
+        # release, and a flush would cut the parallel compilation short.
+        manager = self._make_manager()
+        manager._run_compilation = lambda *args, **kwargs: None
+        manager._flush_compilations = mock.MagicMock()
+
+        manager._precompile_select_from_array_helper(
+            name="select all logits",
+            source_paddings=[8, 16, 32],
+            indices_paddings=[4, 8],
+            hidden_dim=256,
+            compile_only=True)
+
+        manager._flush_compilations.assert_not_called()
+
+    def test_flushes_after_each_full_vocab_helper(self):
+        manager = self._make_manager()
+        events = []
+        for helper in self.FULL_VOCAB_HELPERS + [
+                "_precompile_extract_last_sampled_tokens",
+                "_precompile_extract_draft_token_ids",
+        ]:
+            setattr(manager,
+                    helper,
+                    lambda helper=helper: events.append(helper))
+        manager._flush_compilations = lambda: events.append("flush")
+
+        manager._precompile_speculative_decoding()
+
+        for helper in self.FULL_VOCAB_HELPERS:
+            assert events[events.index(helper) + 1] == "flush"

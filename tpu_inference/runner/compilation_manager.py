@@ -1025,6 +1025,10 @@ class CompilationManager:
         """
         logger.info(f"Compiling select_from_array for {name}.")
         for array_size in source_paddings:
+            if not compile_only:
+                # Release the previous size's dummy arrays (see
+                # _precompile_speculative_decoding).
+                self._flush_compilations()
             for indices_count in indices_paddings:
                 if check_should_skip_padding and self._should_skip_padding_combination(
                         array_size, indices_count, only_equal_paddings):
@@ -1357,6 +1361,7 @@ class CompilationManager:
         dp_sharding = NamedSharding(self.runner.mesh,
                                     PartitionSpec(ShardingAxisName.ATTN_DATA))
         for num_logits in self.runner.num_logits_paddings:
+            self._flush_compilations()
             for num_reqs in self.runner.num_reqs_paddings:
                 if num_reqs > num_logits:
                     continue
@@ -1425,6 +1430,7 @@ class CompilationManager:
         logits_sharding = NamedSharding(
             self.runner.mesh, PartitionSpec(ShardingAxisName.ATTN_DATA, None))
         for num_logits in self.runner.num_logits_paddings:
+            self._flush_compilations()
             for num_reqs in self.runner.num_reqs_paddings:
                 if num_reqs > num_logits:
                     continue
@@ -1447,12 +1453,21 @@ class CompilationManager:
     def _precompile_speculative_decoding(self) -> None:
         logger.info(
             "Compiling speculative_decoding with different input shapes.")
+        # A warm-up task keeps its dummy inputs on the device until it is
+        # flushed, and the inputs here are full-vocabulary logits. Flush after
+        # each helper, and inside the helpers before each logits size, so
+        # that they do not pile up next to the KV cache and exhaust the HBM.
         self._precompile_rejection_sampler()
+        self._flush_compilations()
         self._precompile_extract_last_sampled_tokens()
         self._precompile_extract_draft_token_ids()
+        self._flush_compilations()
         self._precompile_process_and_extend_logits()
+        self._flush_compilations()
         self._precompile_extend_logits_simple()
+        self._flush_compilations()
         self._precompile_select_from_array_spec_decode()
+        self._flush_compilations()
         if self.runner.speculative_config.method == "eagle3":
             self._precompile_eagle3_helpers()
         elif self.runner.speculative_config.method == "dflash":
@@ -1605,6 +1620,7 @@ class CompilationManager:
         dp_sharding = NamedSharding(self.runner.mesh,
                                     PartitionSpec(ShardingAxisName.ATTN_DATA))
         for num_logits in self.runner.num_logits_paddings:
+            self._flush_compilations()
             for num_reqs in self.runner.num_reqs_paddings:
                 if self._should_skip_padding_combination(num_logits,
                                                          num_reqs,
