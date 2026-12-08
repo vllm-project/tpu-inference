@@ -42,6 +42,24 @@ from tpu_inference.utils import t2j, to_jax_dtype
 logger = init_logger(__name__)
 
 
+def keep_checkpoint_int4_groups(strategy, environ) -> bool:
+    """Whether to keep a group-quantized int4 checkpoint's weights and group
+    scales as they are, instead of re-quantizing them.
+
+    Without a requantization setting, re-quantizing uses one block per output
+    row (per-channel int4): a second, coarser rounding on top of the
+    checkpoint's. On Qwen4-35B-A3B W4A16 (group 128) it cut GSM8K-100 from
+    0.91 to 0.62. Explicit DISABLE_WEIGHT_REQUANTIZATION /
+    MOE_REQUANTIZE_WEIGHT_DTYPE / MOE_REQUANTIZE_BLOCK_SIZE settings win.
+    """
+    if "DISABLE_WEIGHT_REQUANTIZATION" in environ:
+        return environ["DISABLE_WEIGHT_REQUANTIZATION"].lower() in ("1", "true")
+    if environ.get("MOE_REQUANTIZE_WEIGHT_DTYPE") or environ.get(
+            "MOE_REQUANTIZE_BLOCK_SIZE"):
+        return False
+    return str(getattr(strategy, "value", strategy)) == "group"
+
+
 class VllmCompressedTensorsW4A8MoEMethod(CompressedTensorsMoEMethod,
                                          VllmQuantConfig):
     """
@@ -263,6 +281,8 @@ class VllmCompressedTensorsW4A8MoEMethod(CompressedTensorsMoEMethod,
                 weight_block_size=(1, self.group_size),
                 desired_quant_dtype=desired_quant_dtype,
                 requant_block_size=requant_block_size,
+                disable_weight_requantization=keep_checkpoint_int4_groups(
+                    self.weight_quant.strategy, os.environ),
             )
 
         # Use the new fast requantization logic with TPU-side unpacking
