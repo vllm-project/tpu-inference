@@ -721,7 +721,8 @@ def process_quantized_moe_weights(
         requant_block_size: Optional block size for requantization.
         source_mesh: Optional mesh where weights currently reside.
         disable_weight_requantization: Keep the checkpoint's quantized weights
-            and block scales as they are. None: DISABLE_WEIGHT_REQUANTIZATION.
+            and block scales as they are. None reads the
+            DISABLE_WEIGHT_REQUANTIZATION env var.
 
     Returns:
         The processed FusedMoEWeights.

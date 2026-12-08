@@ -33,31 +33,54 @@ from tpu_inference.layers.common.moe import MoEBackend
 from tpu_inference.layers.common.process_weights.moe_weights import (
     FusedMoEWeights, process_quantized_moe_weights, shard_moe_weights_to_tpu)
 from tpu_inference.layers.common.quantization import u32_unpack_i4
+from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.layers.vllm.interface.moe import (
     select_moe_backend_from_fused_moe_config, vllm_moe_apply)
 from tpu_inference.layers.vllm.quantization.configs import VllmQuantConfig
 from tpu_inference.logger import init_logger
-from tpu_inference.utils import t2j, to_jax_dtype
+from tpu_inference.utils import get_mesh_shape_product, t2j, to_jax_dtype
 
 logger = init_logger(__name__)
 
 
-def keep_checkpoint_int4_groups(strategy, environ) -> bool:
+def keep_checkpoint_int4_groups(strategy, group_size: int,
+                                moe_backend: MoEBackend, num_w2_groups: int,
+                                tp_size: int) -> bool:
     """Whether to keep a group-quantized int4 checkpoint's weights and group
     scales as they are, instead of re-quantizing them.
 
     Without a requantization setting, re-quantizing uses one block per output
     row (per-channel int4): a second, coarser rounding on top of the
-    checkpoint's. On Qwen4-35B-A3B W4A16 (group 128) it cut GSM8K-100 from
-    0.91 to 0.62. Explicit DISABLE_WEIGHT_REQUANTIZATION /
-    MOE_REQUANTIZE_WEIGHT_DTYPE / MOE_REQUANTIZE_BLOCK_SIZE settings win.
+    checkpoint's. On Qwen4-35B-A3B W4A16 (group 128, GMM_TP on one v6e chip)
+    it cut GSM8K-100 from 0.91 to 0.62.
+
+    An explicit DISABLE_WEIGHT_REQUANTIZATION wins. Any other MoE
+    requantization setting (MOE_REQUANTIZE_WEIGHT_DTYPE,
+    MOE_REQUANTIZE_BLOCK_SIZE, MOE_REQUANTIZE_CLIP_PERCENTILE) keeps the
+    requantization path. Otherwise the groups are kept only where the backend
+    can take them:
+    - GMM_EP: always (scales are sharded over experts only).
+    - GMM_TP: when w2's group count shards evenly over the tensor-parallel
+      axis (w2's scale is sharded along its group axis).
+    - FUSED_MOE: when the group size is a multiple of 256 (the fused kernel's
+      sub-channel size).
+    - Other backends: never.
     """
-    if "DISABLE_WEIGHT_REQUANTIZATION" in environ:
-        return environ["DISABLE_WEIGHT_REQUANTIZATION"].lower() in ("1", "true")
-    if environ.get("MOE_REQUANTIZE_WEIGHT_DTYPE") or environ.get(
-            "MOE_REQUANTIZE_BLOCK_SIZE"):
+    explicit = envs.env_bool("DISABLE_WEIGHT_REQUANTIZATION", default=None)()
+    if explicit is not None:
+        return explicit
+    if (envs.MOE_REQUANTIZE_WEIGHT_DTYPE or envs.MOE_REQUANTIZE_BLOCK_SIZE
+            or envs.MOE_REQUANTIZE_CLIP_PERCENTILE is not None):
         return False
-    return str(getattr(strategy, "value", strategy)) == "group"
+    if str(getattr(strategy, "value", strategy)) != "group":
+        return False
+    if moe_backend == MoEBackend.GMM_EP:
+        return True
+    if moe_backend == MoEBackend.GMM_TP:
+        return num_w2_groups == 1 or num_w2_groups % tp_size == 0
+    if moe_backend == MoEBackend.FUSED_MOE:
+        return group_size % 256 == 0
+    return False
 
 
 class VllmCompressedTensorsW4A8MoEMethod(CompressedTensorsMoEMethod,
@@ -252,13 +275,23 @@ class VllmCompressedTensorsW4A8MoEMethod(CompressedTensorsMoEMethod,
         requant_block_size = int(envs.MOE_REQUANTIZE_BLOCK_SIZE
                                  ) if envs.MOE_REQUANTIZE_BLOCK_SIZE else None
 
+        keep_groups = keep_checkpoint_int4_groups(
+            self.weight_quant.strategy,
+            self.group_size,
+            self.moe_backend,
+            num_w2_groups=layer.w2_weight_scale.shape[-1],
+            tp_size=get_mesh_shape_product(self.mesh,
+                                           ShardingAxisName.MLP_TENSOR))
+
         activation_str = "swigluoai" if layer.activation == MoEActivation.SWIGLUOAI else ""
 
-        @jax.jit(static_argnames=("desired_quant_dtype", "requant_block_size"))
+        @jax.jit(static_argnames=("desired_quant_dtype", "requant_block_size",
+                                  "disable_weight_requantization"))
         def unpack_and_process(
             weights: FusedMoEWeights,
             desired_quant_dtype: jnp.dtype | None,
             requant_block_size: int | None,
+            disable_weight_requantization: bool,
         ) -> FusedMoEWeights:
 
             w13_unpacked = u32_unpack_i4(weights.w13_weight)
@@ -281,8 +314,7 @@ class VllmCompressedTensorsW4A8MoEMethod(CompressedTensorsMoEMethod,
                 weight_block_size=(1, self.group_size),
                 desired_quant_dtype=desired_quant_dtype,
                 requant_block_size=requant_block_size,
-                disable_weight_requantization=keep_checkpoint_int4_groups(
-                    self.weight_quant.strategy, os.environ),
+                disable_weight_requantization=disable_weight_requantization,
             )
 
         # Use the new fast requantization logic with TPU-side unpacking
@@ -290,6 +322,7 @@ class VllmCompressedTensorsW4A8MoEMethod(CompressedTensorsMoEMethod,
             weights,
             desired_quant_dtype,
             requant_block_size,
+            keep_groups,
         )
 
         weights = torch_view(weights)
