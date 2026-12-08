@@ -793,20 +793,25 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
         self.assertEqual(bs["bq_csz"], 1)
 
     @parameterized.parameters(
-        # (tpu_version, num_kv_heads, head_dim, pages_per_seq, expected bkv)
-        (6, 1, 128, 1024, 2048),  # peak size 32768 tokens -> capped
-        (6, 8, 128, 1024, 2048),  # peak size 4096 tokens -> capped
-        (6, 1, 128, 64, 1024),  # max_model_len 1024 < cap
-        (5, 1, 128, 1024, 16384),  # v5e keeps the peak size (max_kv 16384)
+        # (tpu_version, kv_dtype, num_kv_heads, head_dim, pages_per_seq,
+        #  expected bkv)
+        (6, jnp.bfloat16, 1, 128, 1024, 2048),  # peak 32768 -> capped
+        (6, jnp.bfloat16, 8, 128, 1024, 2048),  # peak 4096 -> capped
+        (6, jnp.bfloat16, 16, 256, 1024, 1024),  # peak 1024 < cap
+        (6, jnp.bfloat16, 1, 128, 64, 1024),  # max_model_len 1024 < cap
+        (5, jnp.bfloat16, 1, 128, 1024, 16384),  # v5e: peak (max_kv 16384)
+        # Quantized KV keeps the peak size (not measured with the cap).
+        (6, jnp.float8_e4m3fn, 2, 256, 2048, 16384),
+        (6, jnp.int4, 8, 128, 2048, 16384),
     )
-    def test_v5_v6_decode_kv_block(self, tpu_version, num_kv_heads, head_dim,
-                                   pages_per_seq, expected):
+    def test_v5_v6_decode_kv_block(self, tpu_version, kv_dtype, num_kv_heads,
+                                   head_dim, pages_per_seq, expected):
         with mock.patch.object(self._k,
                                "get_tpu_version",
                                return_value=tpu_version):
             bs = self._k.get_default_block_sizes(
                 jnp.bfloat16,
-                jnp.bfloat16,
+                kv_dtype,
                 actual_num_q_heads=8 * num_kv_heads,
                 actual_num_kv_heads=num_kv_heads,
                 head_dim=head_dim,
