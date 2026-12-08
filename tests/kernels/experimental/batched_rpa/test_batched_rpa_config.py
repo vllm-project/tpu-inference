@@ -137,9 +137,9 @@ def test_v6e_prefill_block_sizes(num_q_heads, num_kv_heads, expected_bq_c_sz):
         _, prefill_blocks = tuned_params.calculate_block_sizes(
             model_cfg, _v6e_serve_cfg(), tpu_info.vmem_capacity_bytes)
     assert prefill_blocks == configs.BlockSizes(
-        bq_sz=configs.V6E_PREFILL_MAX_BQ_SZ,
+        bq_sz=256,
         bq_c_sz=expected_bq_c_sz,
-        bkv_sz=configs.V6E_PREFILL_MAX_BKV_SZ,
+        bkv_sz=512,
         batch_size=2,
     )
 
@@ -164,3 +164,40 @@ def test_v6e_prefill_caps_only_cover_the_measured_combination():
         _create_mock_tpu_info(7, chip_version="v7x")) == (None, None)
     assert _v6e_serve_cfg().prefill_tile_caps(
         _create_mock_tpu_info(5, chip_version="v5p")) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "serve_overrides",
+    [
+        dict(kv_layout=configs.KVLayout.SEQ_ALONG_LANE),
+        dict(dtype_q=jnp.float8_e4m3fn,
+             dtype_kv=jnp.float8_e4m3fn,
+             quantize_p=True),
+    ],
+    ids=["seq_along_lane", "8bit_matmuls"],
+)
+def test_v6e_unmeasured_combinations_keep_generic_threshold(serve_overrides):
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=32,
+        num_kv_heads=8,
+        head_dim=128,
+        mask_value=-1e9,
+    )
+    serve_cfg = _v6e_serve_cfg(**serve_overrides)
+    v6e_info = _v6e_tpu_info()
+    # Same hardware parameters, but generation 7 uses the generic 1500
+    # threshold and no tile caps.
+    generic_info = _v6e_tpu_info()
+    generic_info.generation = 7
+    generic_info.chip_version = "v7x"
+
+    with patch("jax.experimental.pallas.tpu.get_tpu_info",
+               return_value=v6e_info):
+        _, v6e_prefill = tuned_params.calculate_block_sizes(
+            model_cfg, serve_cfg, v6e_info.vmem_capacity_bytes)
+    with patch("jax.experimental.pallas.tpu.get_tpu_info",
+               return_value=generic_info):
+        _, generic_prefill = tuned_params.calculate_block_sizes(
+            model_cfg, serve_cfg, generic_info.vmem_capacity_bytes)
+
+    assert v6e_prefill == generic_prefill

@@ -311,9 +311,10 @@ SFS_PREFILL_MAX_BKV_SZ_16BIT = 512
 #
 # The threshold is not the optimum for few heads: 8/1 on B measured c32 41,
 # c64 43, c128 47 (the pick), c256 46. Only bf16 matmuls with the default KV
-# layout were measured, so the caps apply to that combination only; the
-# threshold applies to every v6e prefill. bkv must stay a multiple of the bkv
-# stride (256 here).
+# layout were measured, so both the caps and the threshold apply only to
+# 16-bit matmuls with HEAD_ALONG_SUBLANE (leaving SEQ_ALONG_LANE and 8-bit
+# matmuls uncapped at the generic 1500 threshold). bkv must stay a multiple of
+# the bkv stride (256 here).
 V6E_PREFILL_MAX_BQ_SZ = 256
 V6E_PREFILL_MAX_BKV_SZ = 512
 V6E_PREFILL_COMPUTE_THRESHOLD = 4096
