@@ -1386,28 +1386,26 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         # The same holds for --language-model-only: vLLM then treats every
         # modality limit as 0 and does not build the encoder (it is a
         # StageMissingLayer), so precompiling or calling it would fail.
-        disable_mm_from_limits = False
+        disable_mm = False
         if self.model_config.is_multimodal_model:
             mm_config = self.model_config.multimodal_config
             mm_limits = mm_config.limit_per_prompt
             # According to https://github.com/vllm-project/vllm/blob/21d2b53f88d99f9ab369444f6d53ed2b9c260e4f/vllm/config/multimodal.py#L79-L95
             # if a modality limit is missing, we should treat count as 999. So here we disable multi-modality only when all limits are set to 0.
-            if mm_config.language_model_only or (
-                    mm_limits
-                    and all(limit.count == 0 for limit in mm_limits.values())):
-                disable_mm_from_limits = True
+            if mm_config.language_model_only or (mm_limits and all(
+                    limit.count == 0 for limit in mm_limits.values())):
+                disable_mm = True
 
-            if disable_mm_from_limits:
+            if disable_mm:
                 logger.warning(
                     "Disabling multi-modality for model because limits are "
-                    f"set to 0 or language_model_only is set. {mm_limits=}"
-                )
+                    f"set to 0 or language_model_only is set. {mm_limits=}")
 
         self.is_multimodal_model = (self.model_config.is_multimodal_model
                                     and self.embed_multimodal_fn is not None
                                     and hasattr(self.model_config.hf_config,
                                                 "architectures")
-                                    and not disable_mm_from_limits)
+                                    and not disable_mm)
 
         # Clear JIT compilation caches from weight loading to free XLA
         # program reservations (bytes_reserved) on TPU HBM.

@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 from vllm.config import (CacheConfig, ModelConfig, ParallelConfig,
                          SchedulerConfig, SpeculativeConfig, VllmConfig)
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import BaseDummyOptions, MultiModalConfig
 from vllm.distributed.aux_output_connector.connector import \
     AuxOutputConnectorMetadata
 
@@ -1777,7 +1777,8 @@ class TestTPUJaxRunnerDisableMM:
                                        trust_remote_code=False,
                                        seed=0,
                                        dtype='bfloat16')
-            model_config.multimodal_config = MagicMock()
+            # spec: fails if vLLM's MultiModalConfig drops a field read here.
+            model_config.multimodal_config = MagicMock(spec=MultiModalConfig)
             model_config.multimodal_config.limit_per_prompt = limit_per_prompt
             model_config.multimodal_config.language_model_only = language_model_only
 
