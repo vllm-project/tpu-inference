@@ -27,6 +27,7 @@ from jax.sharding import PartitionSpec
 
 from tpu_inference.layers.common.binary_search import topk_mask, topp_mask
 from tpu_inference.layers.common.sharding import ShardingAxisName
+from tpu_inference.layers.jax.sample.sampling import _prefiltered_top_k
 from tpu_inference.layers.jax.sample.sampling_metadata import \
     TPUSupportedSamplingMetadata
 
@@ -145,25 +146,49 @@ class RejectionSampler:
                 target_logits = target_logits + 0 * jnp.sum(
                     cache_collision_dummy)
 
-            if do_sampling:
-                target_probs = _compute_probs(target_logits, num_draft_tokens,
-                                              metadata)
-            else:
-                target_probs = target_logits
-
             if key is not None:
                 axis_id = jax.lax.axis_index(ShardingAxisName.ATTN_DATA)
                 key = jax.random.fold_in(key, axis_id)
 
-            return rejection_sample(
-                draft_token_ids,
-                num_draft_tokens,
-                draft_probs,
-                target_probs,
-                bonus_token_ids,
-                do_sampling,
-                key=key,
-            )
+            def _run_full_vocab(_):
+                target_probs = (_compute_probs(target_logits, num_draft_tokens,
+                                               metadata)
+                                if do_sampling else target_logits)
+                return rejection_sample(
+                    draft_token_ids,
+                    num_draft_tokens,
+                    draft_probs,
+                    target_probs,
+                    bonus_token_ids,
+                    do_sampling,
+                    key=key,
+                )
+
+            if (do_sampling and draft_probs is None and metadata.needs_top_k
+                    and key is not None):
+                can_cand = _can_use_candidate_rejection(
+                    draft_probs, num_draft_tokens, metadata)
+
+                def _run_cand(_):
+                    toks, incomplete = _candidate_random_rejection_sample(
+                        draft_token_ids,
+                        num_draft_tokens,
+                        target_logits,
+                        bonus_token_ids,
+                        metadata,
+                        key,
+                    )
+                    return jax.lax.cond(incomplete,
+                                        _run_full_vocab,
+                                        lambda _: toks,
+                                        operand=None)
+
+                return jax.lax.cond(can_cand,
+                                    _run_cand,
+                                    _run_full_vocab,
+                                    operand=None)
+
+            return _run_full_vocab(None)
 
         data = PartitionSpec(ShardingAxisName.ATTN_DATA)
 
@@ -283,6 +308,140 @@ class RejectionSampler:
                 start_idx = end_idx
 
         return outputs
+
+
+_MAX_CANDIDATE_TOP_K = 64
+_CANDIDATE_CAPACITY = 128
+
+
+def _can_use_candidate_rejection(
+    draft_probs: Optional[jax.Array],
+    num_draft_tokens: jax.Array,
+    sampling_metadata: TPUSupportedSamplingMetadata,
+) -> jax.Array:
+    """True when every active row can run in O(T * C) candidate space."""
+    if draft_probs is not None or not sampling_metadata.needs_top_k:
+        return jnp.array(False)
+    if sampling_metadata.top_k is None:
+        return jnp.array(False)
+    # Padded request slots carry num_draft_tokens == 0 and default top_k == 0.
+    has_draft = num_draft_tokens > 0
+    row_ok = (~has_draft) | ((sampling_metadata.top_k >= 1) &
+                             (sampling_metadata.top_k <= _MAX_CANDIDATE_TOP_K))
+    return jnp.all(row_ok)
+
+
+def _topp_mask_sorted_candidates(
+    cand_logits: jax.Array,
+    top_p: jax.Array,
+) -> jax.Array:
+    """Exact top-p masking on descending-sorted candidates `[T, C]`."""
+    probs = jax.nn.softmax(cand_logits, axis=-1)
+    cum_probs = jnp.cumsum(probs, axis=-1)
+    exceeds = cum_probs >= top_p[:, None]
+    last_idx = cand_logits.shape[-1] - 1
+    cutoff_idx = jnp.where(jnp.any(exceeds, axis=-1),
+                           jnp.argmax(exceeds, axis=-1), last_idx)
+    threshold = jnp.take_along_axis(cand_logits, cutoff_idx[:, None], axis=-1)
+    keep = (cand_logits >= threshold) | (top_p[:, None] >= 1.0)
+    return jnp.where(keep, cand_logits, -jnp.inf)
+
+
+def _candidate_random_rejection_sample(
+    draft_token_ids: jax.Array,
+    num_draft_tokens: jax.Array,
+    target_logits: jax.Array,
+    bonus_token_ids: jax.Array,
+    sampling_metadata: TPUSupportedSamplingMetadata,
+    key: jax.random.PRNGKey,
+) -> tuple[jax.Array, jax.Array]:
+    """Fast O(T * C) random rejection sampling over top-128 candidates.
+
+    Avoids full-vocabulary binary-search top-k/top-p, softmax, and Gumbel-Max
+    recovery when all active requests use `1 <= top_k <= 64` and `draft_probs`
+    is None. Returns `(output_token_ids, incomplete)` where `incomplete`
+    triggers an exact full-vocabulary fallback if >128 tokens tie at the top-k
+    cutoff.
+    """
+    total_tokens, vocab_size = target_logits.shape
+    batch_size = num_draft_tokens.shape[0]
+    cap = min(_CANDIDATE_CAPACITY, vocab_size)
+
+    logits_f32 = target_logits.astype(jnp.float32)
+    if vocab_size >= 4096 and total_tokens > 0:
+        cand_logits, cand_ids = _prefiltered_top_k(logits_f32, cap)
+    else:
+        cand_logits, cand_ids = jax.lax.top_k(logits_f32, cap)
+
+    segment_ids, group_indices = _get_segment_info(num_draft_tokens,
+                                                   total_tokens)
+    top_k = sampling_metadata.top_k[segment_ids]
+    top_p = sampling_metadata.top_p[segment_ids]
+    temperatures = sampling_metadata.temperature[segment_ids]
+
+    safe_k = jnp.clip(top_k, 1, cap)
+    kth_val = jnp.take_along_axis(cand_logits, (safe_k - 1)[:, None], axis=-1)
+    # Tie-overflow check on active draft tokens: if the cap-th candidate
+    # reaches the k-th value and cap < vocab_size, more than `cap` tokens may
+    # tie at the cutoff, so fall back to the full-vocabulary path.
+    active_tok = group_indices < num_draft_tokens[segment_ids]
+    incomplete = (jnp.any(active_tok & (cand_logits[:, -1] >= kth_val[:, 0]))
+                  if cap < vocab_size else jnp.array(False))
+
+    cand_logits = jnp.where(cand_logits >= kth_val, cand_logits, -jnp.inf)
+    if sampling_metadata.needs_top_p:
+        cand_logits = _topp_mask_sorted_candidates(cand_logits, top_p)
+    cand_logits = cand_logits / (temperatures[:, None] + 1e-9)
+    cand_probs = jax.nn.softmax(cand_logits, axis=-1)
+
+    uniform_key, recover_key = jax.random.split(key)
+    valid_draft = (draft_token_ids >= 0) & (draft_token_ids < vocab_size)
+    safe_draft_ids = jnp.where(valid_draft, draft_token_ids, 0)
+    matches_draft = valid_draft[:, None] & (cand_ids == safe_draft_ids[:,
+                                                                       None])
+    target_token_probs = jnp.sum(jnp.where(matches_draft, cand_probs, 0.0),
+                                 axis=-1)
+
+    uniform_probs = jax.random.uniform(uniform_key, shape=(total_tokens, ))
+    ratio = target_token_probs / (1.0 + 1e-9)
+    accepted = valid_draft & (ratio >= uniform_probs)
+
+    rejections = ~accepted
+    large_value = total_tokens
+    rejection_indices = jnp.where(rejections, group_indices, large_value)
+    first_rejection_idx_per_segment = jax.ops.segment_min(
+        data=rejection_indices.astype(jnp.int32),
+        segment_ids=segment_ids,
+        num_segments=batch_size,
+        indices_are_sorted=True,
+    )
+    max_int = jnp.iinfo(jnp.int32).max
+    first_rejection_idx_per_segment = jnp.where(
+        first_rejection_idx_per_segment == max_int, large_value,
+        first_rejection_idx_per_segment)
+
+    # Sample recovered tokens strictly over the `cap` candidates.
+    new_dist = jnp.where(matches_draft, 0.0, cand_probs)
+    q = jax.random.exponential(recover_key, shape=new_dist.shape)
+    rec_pos = jnp.argmax(new_dist / (q + 1e-9), axis=-1)
+    rec_tok = jnp.take_along_axis(cand_ids, rec_pos[:, None],
+                                  axis=-1).squeeze(-1)
+    recovered_token_ids = jnp.where(jnp.any(new_dist > 0.0, axis=-1), rec_tok,
+                                    jnp.int32(0))
+
+    first_rejection_idx_broadcast = jnp.repeat(
+        first_rejection_idx_per_segment,
+        num_draft_tokens,
+        total_repeat_length=total_tokens)
+    main_tokens = jnp.where(
+        group_indices < first_rejection_idx_broadcast, draft_token_ids,
+        jnp.where(group_indices == first_rejection_idx_broadcast,
+                  recovered_token_ids, PLACEHOLDER_TOKEN_ID))
+    all_accepted = first_rejection_idx_per_segment == large_value
+    should_get_bonus = all_accepted | (num_draft_tokens == 0)
+    bonus_tokens = jnp.where(should_get_bonus, bonus_token_ids,
+                             PLACEHOLDER_TOKEN_ID)
+    return jnp.concatenate([main_tokens, bonus_tokens]), incomplete
 
 
 def _compute_probs(
