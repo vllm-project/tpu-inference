@@ -1528,10 +1528,16 @@ def get_default_block_sizes(
     match tpu_version:
         case 5 | 6:
             if case == RpaCase.DECODE:
+                # v6e: 2048-token KV blocks beat the 16 MiB-per-fetch size on
+                # every measured shape (8 to 64 q heads, 2 to 8 KV heads, head
+                # dim 128 / 256): up to 3-4x faster at ~1K-token contexts (the
+                # bigger block spans the whole max_model_len, not the actual
+                # length), within a few percent at 8K-30K. Not measured on v5e.
+                bkv_cap = 2048 if tpu_version == 6 else min_bkv_sz_to_peak
                 bq_sz = 1
-                bkv_sz = min(min_bkv_sz_to_peak, max_kv)
+                bkv_sz = min(min_bkv_sz_to_peak, bkv_cap, max_kv)
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                bkv_csz = min(min_bkv_sz_to_peak, bkv_cap, max_kv)
             else:
                 bq_sz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(1024, max_kv)

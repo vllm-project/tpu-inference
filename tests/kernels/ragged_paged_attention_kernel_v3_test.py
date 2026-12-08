@@ -792,6 +792,32 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
         self.assertEqual(bs["bq_sz"], 1)
         self.assertEqual(bs["bq_csz"], 1)
 
+    @parameterized.parameters(
+        # (tpu_version, num_kv_heads, head_dim, pages_per_seq, expected bkv)
+        (6, 1, 128, 1024, 2048),  # peak size 32768 tokens -> capped
+        (6, 8, 128, 1024, 2048),  # peak size 4096 tokens -> capped
+        (6, 1, 128, 64, 1024),  # max_model_len 1024 < cap
+        (5, 1, 128, 1024, 16384),  # v5e keeps the peak size (max_kv 16384)
+    )
+    def test_v5_v6_decode_kv_block(self, tpu_version, num_kv_heads, head_dim,
+                                   pages_per_seq, expected):
+        with mock.patch.object(self._k,
+                               "get_tpu_version",
+                               return_value=tpu_version):
+            bs = self._k.get_default_block_sizes(
+                jnp.bfloat16,
+                jnp.bfloat16,
+                actual_num_q_heads=8 * num_kv_heads,
+                actual_num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                page_size=16,
+                max_num_tokens=512,
+                max_num_seqs=256,
+                pages_per_seq=pages_per_seq,
+                case=self._k.RpaCase.DECODE)
+        self.assertEqual(bs["bkv_sz"], expected)
+        self.assertEqual(bs["bkv_csz"], expected)
+
     def test_all_cases_return_four_aligned_blocks(self):
         for case in (self._k.RpaCase.DECODE, self._k.RpaCase.PREFILL,
                      self._k.RpaCase.MIXED):
