@@ -35,6 +35,7 @@ from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.request_queue import (SchedulingPolicy,
                                               create_request_queue)
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.stats import (PrefixCacheStats, SchedulerIterationDetails,
                                    SchedulerStats)
@@ -2087,6 +2088,68 @@ class TestDPScheduler:
         # num_scheduled_tokens should remain 100 for prefill, not overwritten with len(sampled_token_ids) == 1
         assert scheduler_output.num_scheduled_tokens["req1"] == 100
 
+    def test_update_from_output_merges_ranks_packed_logprobs(
+        self,
+        mock_vllm_config,
+        mock_kv_cache_config,
+        mock_structured_output_manager,
+    ):
+        """The combined output for a client carries every rank's sample
+        logprobs, aligned with the combined outputs."""
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager)
+        scheduler_output = MagicMock(spec=DPSchedulerOutput)
+        scheduler_output.num_scheduled_tokens = {"a": 1, "b": 1, "c": 1}
+        scheduler_output.req_ids_per_rank = {0: ["a"], 1: ["b", "c"]}
+        scheduler_output.finished_req_ids = []
+        scheduler_output.scheduled_cached_reqs = MagicMock(
+            req_ids=[], num_output_tokens=[])
+        scheduler.cached_schedulers_output.append(scheduler_output)
+
+        model_runner_output = ModelRunnerOutput(
+            req_ids=["a", "b", "c"],
+            sampled_token_ids=[[1], [2], [3]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=None,
+            num_nans_in_logits=None,
+            kv_connector_output=None,
+        )
+
+        def batch(token_ids, starts):
+            ids = np.array(token_ids).reshape(-1, 1)
+            return LogprobsLists(ids, ids.astype(np.float32),
+                                 np.zeros(len(token_ids), np.int64), starts)
+
+        # Both ranks answer client 0. Rank 0's output "a" has one row; rank
+        # 1's "b" has two (spec decode) and "c" one.
+        rank_results = {
+            0: {
+                0:
+                EngineCoreOutputs(outputs=["a"],
+                                  packed_logprobs=batch([10], [0]))
+            },
+            1: {
+                0:
+                EngineCoreOutputs(outputs=["b", "c"],
+                                  packed_logprobs=batch([20, 21, 30], [0, 2]))
+            },
+        }
+        with patch.object(scheduler, '_send_command'):
+            with patch.object(scheduler,
+                              '_collect_results_unordered',
+                              return_value=rank_results):
+                result = scheduler.update_from_output(scheduler_output,
+                                                      model_runner_output)
+
+        combined = result[0]
+        assert combined.outputs == ["a", "b", "c"]
+        assert combined.packed_logprobs is not None
+        for output_idx, rows in enumerate([[10], [20, 21], [30]]):
+            sliced = combined.packed_logprobs.slice_request(output_idx)
+            np.testing.assert_array_equal(sliced.logprob_token_ids[:, 0], rows)
+
     def test_init_detaches_unpicklable_compiled_state_during_worker_spawn(
         self,
         mock_kv_cache_config,
@@ -2647,10 +2710,6 @@ class TestLocalLoadUpdateMatchesVllm:
         assert loads[-1] == loads[-2]
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 class TestMergePackedLogprobs:
     """DPScheduler.update_from_output merges the ranks' packed_logprobs."""
 
@@ -2698,3 +2757,7 @@ class TestMergePackedLogprobs:
             np.testing.assert_array_equal(sliced.logprob_token_ids[:, 0], rows)
             np.testing.assert_allclose(sliced.logprobs[:, 0],
                                        np.array(rows, np.float32) / 10)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
