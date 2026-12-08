@@ -34,6 +34,7 @@ from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
+from tpu_inference.core.mamba_prefix_caching import set_mamba_prefix_caching
 from tpu_inference.core.sched import dp_scheduler as dp_scheduler_module
 from tpu_inference.core.sched.dp_scheduler import (
     DPScheduler, DPSchedulerOutput, SchedulerCommand, SchedulerWorkerError,
@@ -98,7 +99,7 @@ class TestDPScheduler:
                           mock_vllm_config,
                           mock_kv_cache_config,
                           mock_structured_output_manager,
-                          log_stats=False):
+                          collect_stats=False):
         """Helper to create a DPScheduler with mocked multiprocessing."""
         mock_ctx = _make_mock_mp_context()
         with patch(
@@ -110,7 +111,7 @@ class TestDPScheduler:
                     kv_cache_config=mock_kv_cache_config,
                     structured_output_manager=mock_structured_output_manager,
                     block_size=16,
-                    log_stats=log_stats,
+                    collect_stats=collect_stats,
                 )
         return scheduler
 
@@ -133,7 +134,7 @@ class TestDPScheduler:
                     kv_cache_config=mock_kv_cache_config,
                     structured_output_manager=mock_structured_output_manager,
                     block_size=16,
-                    log_stats=True,
+                    collect_stats=True,
                 )
 
                 # Verify processes and connections were created
@@ -144,7 +145,7 @@ class TestDPScheduler:
                 # One input conn and one output conn per rank
                 assert len(scheduler.input_conns) == 2
                 assert len(scheduler.output_conns) == 2
-                assert scheduler.log_stats is True
+                assert scheduler.collect_stats is True
                 assert len(scheduler.per_rank_kv_cache_configs) == 2
 
                 # Verify each rank got the correct config
@@ -220,7 +221,7 @@ class TestDPScheduler:
                             structured_output_manager=
                             mock_structured_output_manager,
                             block_size=16,
-                            log_stats=True,
+                            collect_stats=True,
                         )
 
                         # Verify init_none_hash was called with correct hash function
@@ -254,7 +255,7 @@ class TestDPScheduler:
                         structured_output_manager=
                         mock_structured_output_manager,
                         block_size=16,
-                        log_stats=True,
+                        collect_stats=True,
                     )
 
                     # Verify init_none_hash was NOT called
@@ -738,7 +739,7 @@ class TestDPScheduler:
 
         vllm_config = MagicMock()
         vllm_config.additional_config = {}
-        vllm_config.cache_config.mamba_cache_mode = "none"
+        set_mamba_prefix_caching(vllm_config.cache_config, False)
         input_conn = MagicMock()
         batch = (SchedulerCommand.ADD_REQUESTS, ["a", "b", "c"])
         input_conn.recv_bytes.side_effect = [
@@ -969,6 +970,44 @@ class TestDPScheduler:
 
         assert total == 8
 
+    def test_get_num_unfinished_requests_paused_all(
+            self, mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager):
+        """PAUSED_ALL reports no unfinished requests, so the engine stops
+        stepping instead of spinning on empty schedules (like vLLM's
+        Scheduler)."""
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager)
+        scheduler._send_command = MagicMock()
+        scheduler._get_result = MagicMock(return_value=None)
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        scheduler._pending_new_requests = [MagicMock()]
+        scheduler._send_command.reset_mock()
+
+        assert scheduler.get_num_unfinished_requests() == 0
+        scheduler._send_command.assert_not_called()
+
+    def test_get_num_unfinished_requests_paused_new(
+            self, mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager):
+        """PAUSED_NEW excludes requests not yet dispatched to a rank."""
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager)
+        scheduler._send_command = MagicMock()
+        scheduler._get_result = MagicMock(return_value=None)
+        scheduler.set_pause_state(PauseState.PAUSED_NEW)
+        scheduler._pending_new_requests = [MagicMock(), MagicMock()]
+
+        scheduler._get_result = MagicMock(side_effect=[5, 3])
+        assert scheduler.get_num_unfinished_requests() == 8
+
+        scheduler._get_result = MagicMock(return_value=None)
+        scheduler.set_pause_state(PauseState.UNPAUSED)
+        scheduler._get_result = MagicMock(side_effect=[5, 3])
+        assert scheduler.get_num_unfinished_requests() == 10
+
     def test_has_finished_requests(self, mock_vllm_config,
                                    mock_kv_cache_config,
                                    mock_structured_output_manager):
@@ -1157,7 +1196,7 @@ class TestDPScheduler:
         scheduler = self._create_scheduler(mock_vllm_config,
                                            mock_kv_cache_config,
                                            mock_structured_output_manager,
-                                           log_stats=True)
+                                           collect_stats=True)
 
         # Create mock stats
         stats_0 = SchedulerStats(
@@ -1220,7 +1259,7 @@ class TestDPScheduler:
         scheduler = self._create_scheduler(mock_vllm_config,
                                            mock_kv_cache_config,
                                            mock_structured_output_manager,
-                                           log_stats=True)
+                                           collect_stats=True)
         rec_0 = SchedulerIterationDetails(
             iteration_index=1,
             num_ctx_requests=1,
@@ -1272,7 +1311,7 @@ class TestDPScheduler:
         scheduler = self._create_scheduler(mock_vllm_config,
                                            mock_kv_cache_config,
                                            mock_structured_output_manager,
-                                           log_stats=True)
+                                           collect_stats=True)
 
         spec_0 = SpecDecodingStats.new(3)
         spec_0.num_drafts = 2
@@ -1316,7 +1355,7 @@ class TestDPScheduler:
         scheduler = self._create_scheduler(mock_vllm_config,
                                            mock_kv_cache_config,
                                            mock_structured_output_manager,
-                                           log_stats=False)
+                                           collect_stats=False)
 
         stats = scheduler.make_stats()
         assert stats is None
@@ -1327,7 +1366,7 @@ class TestDPScheduler:
         scheduler = self._create_scheduler(mock_vllm_config,
                                            mock_kv_cache_config,
                                            mock_structured_output_manager,
-                                           log_stats=True)
+                                           collect_stats=True)
 
         stats_0 = SchedulerStats(num_running_reqs=2,
                                  num_waiting_reqs=1,
@@ -1794,7 +1833,7 @@ class TestDPScheduler:
                     kv_cache_config=mock_kv_cache_config,
                     structured_output_manager=mock_structured_output_manager,
                     block_size=16,
-                    log_stats=False,
+                    collect_stats=False,
                 )
 
         assert observed_during_spawn == [
@@ -1846,7 +1885,7 @@ class TestDPScheduler:
                         structured_output_manager=
                         mock_structured_output_manager,
                         block_size=16,
-                        log_stats=False,
+                        collect_stats=False,
                     )
 
         assert mock_vllm_config.compilation_config.static_forward_context == {
@@ -1875,7 +1914,7 @@ class TestDPScheduler:
                     kv_cache_config=mock_kv_cache_config,
                     structured_output_manager=mock_structured_output_manager,
                     block_size=16,
-                    log_stats=False,
+                    collect_stats=False,
                 )
 
         mock_get_context.assert_called_once_with("fork")
@@ -1894,7 +1933,7 @@ class TestDPScheduler:
                 "hash_block_size",
                 "mm_registry",
                 "include_finished_set",
-                "log_stats",
+                "collect_stats",
                 "original_scheduler_cls",
             }
             assert worker_kwargs["vllm_config"] is mock_vllm_config
@@ -1949,7 +1988,7 @@ class TestDPScheduler:
                 structured_output_manager=mock_structured_output_manager,
                 block_size=16,
                 mm_registry="mm_registry",
-                log_stats=True,
+                collect_stats=True,
             )
 
         mock_get_context.assert_called_once_with("spawn")
@@ -1966,14 +2005,14 @@ class TestDPScheduler:
             assert set(worker_kwargs) == {
                 "vllm_config", "kv_cache_config", "block_size",
                 "hash_block_size", "mm_registry", "include_finished_set",
-                "log_stats", "original_scheduler_cls"
+                "collect_stats", "original_scheduler_cls"
             }
             assert worker_kwargs["kv_cache_config"].num_blocks == 50
             assert worker_kwargs["block_size"] == 16
             assert worker_kwargs["hash_block_size"] == 16
             assert worker_kwargs["mm_registry"] == "mm_registry"
             assert worker_kwargs["include_finished_set"] is False
-            assert worker_kwargs["log_stats"] is True
+            assert worker_kwargs["collect_stats"] is True
             assert worker_kwargs["original_scheduler_cls"] is Scheduler
             # Unpicklable compiled state is detached while pickling.
             assert (worker_kwargs["vllm_config"].compilation_config.
@@ -2028,7 +2067,7 @@ class TestSchedulerWorkerTrampoline:
             hash_block_size=32,
             mm_registry="mm_registry",
             include_finished_set=False,
-            log_stats=True,
+            collect_stats=True,
             original_scheduler_cls=Scheduler,
         )
         payload = cloudpickle.dumps((worker_kwargs, {
@@ -2075,7 +2114,7 @@ class TestSchedulerWorkerTrampoline:
         assert called_kwargs["vllm_config"] is rebuilt_from
         assert called_kwargs["kv_cache_config"].num_blocks == 50
         assert called_kwargs["hash_block_size"] == 32
-        assert called_kwargs["log_stats"] is True
+        assert called_kwargs["collect_stats"] is True
         assert called_kwargs["original_scheduler_cls"] is Scheduler
 
         assert kv_cache_utils.NONE_HASH == b"parent-none-hash"

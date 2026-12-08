@@ -38,6 +38,10 @@ def mock_vllm_config():
     mock_cache_conf.num_cpu_blocks = 0
 
     mock_parallel_conf = MagicMock()
+    # init_device() initializes vLLM's world group under this config, which
+    # reads the distributed timeouts; MagicMock values are not timedeltas.
+    mock_parallel_conf.distributed_timeout_seconds = None
+    mock_parallel_conf.effective_cpu_distributed_timeout = None
     mock_parallel_conf.tensor_parallel_size = 2
     mock_parallel_conf.data_parallel_size = 1
     mock_parallel_conf.pipeline_parallel_size = 1
@@ -68,6 +72,23 @@ def mock_get_pp_group():
                                       rank_in_group=0,
                                       world_size=1)):
         yield
+
+
+@pytest.fixture
+def mock_vllm_parallel_init():
+    """Keeps init_device() from touching vLLM's process-wide parallel state.
+
+    init_device() calls vLLM's init_distributed_environment and
+    ensure_model_parallel_initialized. When an earlier test in the same process
+    already initialized that state, the second one calls vLLM's get_pp_group,
+    which VllmModelWrapper rebinds to the JAX one for the whole process, and
+    that fails unless a JAX PP group already exists. The result then depends
+    on which tests ran before this file.
+    """
+    target = 'tpu_inference.worker.tpu_worker'
+    with patch(f'{target}.init_distributed_environment') as mock_init_dist, \
+         patch(f'{target}.ensure_model_parallel_initialized') as mock_ensure_mp:
+        yield mock_init_dist, mock_ensure_mp
 
 
 class TestPPConfig:
@@ -374,7 +395,8 @@ class TestTPUWorker:
     @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_init_device_with_provided_devices(
             self, mock_ensure_kv_transfer_initialized, mock_jax, mock_utils,
-            mock_runner_cls, mock_vllm_config, mock_get_pp_group):
+            mock_runner_cls, mock_vllm_config, mock_get_pp_group,
+            mock_vllm_parallel_init):
         """Tests init_device when devices are provided during construction."""
         mock_devices = ['tpu:0', 'tpu:1']
         worker = TPUWorker(vllm_config=mock_vllm_config,
@@ -400,7 +422,7 @@ class TestTPUWorker:
     @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_init_device_autodetects_devices(
             self, mock_ensure_kv_transfer_initialized, mock_jax, mock_utils,
-            mock_runner_cls, mock_vllm_config):
+            mock_runner_cls, mock_vllm_config, mock_vllm_parallel_init):
         """Tests init_device when devices are auto-detected via JAX."""
         worker = TPUWorker(
             vllm_config=mock_vllm_config,
@@ -770,7 +792,8 @@ class TestTPUWorker:
     def test_init_device_with_ray(self, mock_ensure_kv_transfer_initialized,
                                   mock_jax_parallel_state, mock_jax,
                                   mock_utils, mock_runner_cls,
-                                  mock_vllm_config, mock_get_pp_group):
+                                  mock_vllm_config, mock_get_pp_group,
+                                  mock_vllm_parallel_init):
         """Tests init_device behavior with Ray multi-host backend."""
         mock_vllm_config.parallel_config.pipeline_parallel_size = 2
         worker = TPUWorker(vllm_config=mock_vllm_config,
@@ -930,3 +953,36 @@ class TestTPUWorker:
             worker.bind_raiden_sync(worker_index=0)
             mock_sync_cls.assert_called_once()
             assert mock_sync_cls.call_args.kwargs["worker_index"] == 3
+
+    def test_get_mamba_num_blocks_excludes_spec_scratch_in_align_mode(
+            self, mock_vllm_config):
+        """TPUWorker.get_mamba_num_blocks returns scheduler-usable blocks
+        (excluding runner-owned speculative verify-window scratch slots)."""
+        from types import SimpleNamespace
+
+        from tpu_inference.core.mamba_prefix_caching import \
+            set_mamba_prefix_caching
+        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test")
+        runner = MagicMock()
+        runner.vllm_config = mock_vllm_config
+        runner.max_num_reqs = 16
+        runner.dp_size = 2
+        set_mamba_prefix_caching(mock_vllm_config.cache_config, True)
+        mock_vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", num_speculative_tokens=3)
+        runner.kv_cache_manager = KVCacheManager(runner)
+        worker.model_runner = runner
+
+        assert worker.get_mamba_num_blocks() is None
+
+        runner.kv_cache_manager.actual_mamba_num_blocks = 200
+        # 8 reqs/rank * (3 + 1) = 32 scratch slots/rank -> 64 across 2 DP ranks.
+        assert worker.get_mamba_num_blocks() == 136
+
+        set_mamba_prefix_caching(mock_vllm_config.cache_config, False)
+        assert worker.get_mamba_num_blocks() == 200

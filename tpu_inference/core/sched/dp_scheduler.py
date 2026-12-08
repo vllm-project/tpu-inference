@@ -50,6 +50,8 @@ from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tpu_inference import envs
+from tpu_inference.core.mamba_prefix_caching import \
+    mamba_prefix_caching_enabled
 from tpu_inference.logger import init_logger
 from tpu_inference.utils import time_function
 
@@ -256,7 +258,7 @@ def _scheduler_worker_process(
     hash_block_size: int,
     mm_registry: Any,
     include_finished_set: bool,
-    log_stats: bool,
+    collect_stats: bool,
     original_scheduler_cls: type,
 ):
     """Worker process that manages a single scheduler instance."""
@@ -265,7 +267,9 @@ def _scheduler_worker_process(
     atexit._clear()
     gc.enable()
     cache_config = getattr(vllm_config, "cache_config", None)
-    if getattr(cache_config, "mamba_cache_mode", "none") == "align":
+    if mamba_prefix_caching_enabled(cache_config,
+                                    getattr(vllm_config, "model_config",
+                                            None)):
         from tpu_inference.core.hybrid_coordinator import (
             install_hybrid_coordinator_hooks, set_mamba_num_blocks)
         install_hybrid_coordinator_hooks(vllm_config)
@@ -284,7 +288,7 @@ def _scheduler_worker_process(
         "block_size": block_size,
         "mm_registry": mm_registry,
         "include_finished_set": include_finished_set,
-        "log_stats": log_stats,
+        "collect_stats": collect_stats,
     }
     if "hash_block_size" in sig.parameters:
         scheduler_kwargs["hash_block_size"] = hash_block_size
@@ -541,12 +545,12 @@ class DPScheduler(SchedulerInterface):
         hash_block_size: int = None,
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         include_finished_set: bool = False,
-        log_stats: bool = False,
+        collect_stats: bool = False,
     ) -> None:
         self.vllm_config = vllm_config
         self.block_size = block_size
         self.hash_block_size = hash_block_size if hash_block_size is not None else block_size
-        self.log_stats = log_stats
+        self.collect_stats = collect_stats
         self.connector = None
         self.ec_connector = None
         self.structured_output_manager = structured_output_manager
@@ -558,6 +562,7 @@ class DPScheduler(SchedulerInterface):
         self._create_per_rank_configs(kv_cache_config)
         self._schedule_step_count = 0
         self._prev_schedule_start = 0.0
+        self._pause_state = PauseState.UNPAUSED
 
         # Hold incoming requests until `dp_size` of them accumulate,
         # then dispatch all together, or when elapsed time since the
@@ -646,7 +651,7 @@ class DPScheduler(SchedulerInterface):
                     hash_block_size=self.hash_block_size,
                     mm_registry=mm_registry,
                     include_finished_set=include_finished_set,
-                    log_stats=log_stats,
+                    collect_stats=collect_stats,
                     original_scheduler_cls=original_scheduler_cls,
                 )
                 if self._start_method == "spawn":
@@ -1268,7 +1273,7 @@ class DPScheduler(SchedulerInterface):
         total_waiting_reqs: int,
     ) -> None:
         """Log per-rank request distribution and KV cache usage to detect DP imbalance."""
-        if self.dp_size <= 1 or not self.log_stats:
+        if self.dp_size <= 1 or not self.collect_stats:
             return
 
         now = time()
@@ -1658,13 +1663,22 @@ class DPScheduler(SchedulerInterface):
         """Get total number of unfinished requests across all DP ranks.
 
         Also including any pending requests that haven't been dispatched
-        to a per-rank scheduler yet.
+        to a per-rank scheduler yet. Like vLLM's Scheduler, returns 0 when
+        PAUSED_ALL (so the engine stops stepping) and excludes queued requests
+        when PAUSED_NEW.
         """
+        if self._pause_state == PauseState.PAUSED_ALL:
+            return 0
+
         for rank in range(self.dp_size):
             self._send_command(rank,
                                SchedulerCommand.GET_NUM_UNFINISHED_REQUESTS)
 
-        total = len(self._pending_new_requests)
+        # Pending requests are not dispatched to a rank yet, so they are
+        # queued while PAUSED_NEW. Each rank applies the pause to its own
+        # requests.
+        total = (0 if self._pause_state == PauseState.PAUSED_NEW else len(
+            self._pending_new_requests))
         for rank in range(self.dp_size):
             count = self._get_result(
                 rank, SchedulerCommand.GET_NUM_UNFINISHED_REQUESTS)
@@ -1738,12 +1752,13 @@ class DPScheduler(SchedulerInterface):
 
         for rank in range(self.dp_size):
             self._get_result(rank, SchedulerCommand.SET_PAUSE_STATE)
+        self._pause_state = pause_state
 
     def make_stats(self,
                    spec_decoding_stats=None,
                    kv_connector_stats=None) -> Optional[SchedulerStats]:
         """Combine stats from all DP rank schedulers."""
-        if not self.log_stats:
+        if not self.collect_stats:
             return None
 
         # Aggregate stats from all schedulers

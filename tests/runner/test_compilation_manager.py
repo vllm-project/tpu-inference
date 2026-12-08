@@ -15,6 +15,8 @@ from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
                                                   ShardingAxisName)
 from tpu_inference.layers.jax.sample.sampling import \
     logprobs_use_processed_logits
+from tpu_inference.layers.jax.sample.sampling_metadata import \
+    TPUSupportedSamplingMetadata
 from tpu_inference.runner.compilation_manager import (CompilationManager,
                                                       _describe_signature)
 
@@ -333,7 +335,11 @@ class TestPrecompileSpecDecodeExtendLogitsDtypes:
         manager._run_compilation = record
         manager._precompile_process_and_extend_logits()
 
-        assert recorded == [(jnp.dtype(model_dtype), jnp.dtype(jnp.float32))]
+        # One compilation per static-flag specialization.
+        num_variants = len(
+            TPUSupportedSamplingMetadata(do_sampling=True).static_variants())
+        assert recorded == [(jnp.dtype(model_dtype), jnp.dtype(jnp.float32))
+                            ] * num_variants
 
     @pytest.mark.parametrize("model_dtype", [jnp.bfloat16, jnp.float32])
     def test_extend_logits_simple_uses_model_dtype_for_both_inputs(
@@ -348,3 +354,152 @@ class TestPrecompileSpecDecodeExtendLogitsDtypes:
         manager._precompile_extend_logits_simple()
 
         assert recorded == [(jnp.dtype(model_dtype), jnp.dtype(model_dtype))]
+
+
+class TestPrecompileSpecDecodeDPSharding:
+    """Under DP attention (dp_size > 1), precompiled speculative decoding
+    helpers and rejection sampler must use P(ATTN_DATA, ...) sharding and
+    the target model's actual logits dtype."""
+
+    def _make_manager(self):
+        devices = np.array(jax.devices()[:1]).reshape(
+            (1, ) * len(MESH_AXIS_NAMES))
+        mesh = Mesh(devices, MESH_AXIS_NAMES)
+        runner = SimpleNamespace(
+            mesh=mesh,
+            rank=0,
+            dp_size=2,
+            vocab_size=256,
+            max_num_reqs=8,
+            num_reqs_paddings=[8],
+            num_logits_paddings=[32],
+            num_tokens_paddings=[32],
+            attn_num_reqs_paddings=[8],
+            rng_params_for_sampling=jnp.zeros((2, ), dtype=jnp.uint32),
+            rejection_sampler=mock.MagicMock(),
+            vllm_config=SimpleNamespace(parallel_config=None),
+            scheduler_config=SimpleNamespace(async_scheduling=True),
+            speculative_config=SimpleNamespace(
+                num_speculative_tokens=3,
+                method="mtp",
+                draft_model_config=SimpleNamespace(get_hidden_size=lambda: 64),
+            ),
+            model_config=SimpleNamespace(
+                max_logprobs=5,
+                logprobs_mode="processed_logprobs",
+                get_hidden_size=lambda: 64,
+                dtype=jnp.bfloat16,
+            ),
+        )
+        manager = CompilationManager.__new__(CompilationManager)
+        manager.runner = runner
+        manager._get_logits_dtype = lambda: jnp.float32
+        manager._should_skip_padding_combination = lambda *args, **kwargs: False
+        return manager
+
+    def test_precompile_rejection_sampler_uses_attn_data_sharding_and_logits_dtype(
+            self):
+        manager = self._make_manager()
+        calls = []
+
+        def record(name, fn, *args, **kwargs):
+            calls.append((name, args))
+
+        manager._run_compilation = record
+        CompilationManager._precompile_rejection_sampler(manager)
+
+        expected_calls = 1 + len(
+            TPUSupportedSamplingMetadata(do_sampling=True).static_variants())
+        assert len(calls) == expected_calls
+        for _name, args in calls:
+            draft_token_ids, num_draft_tokens, _draft_probs, target_probs, _bonus_ids, sampling_meta, _rng = args
+            assert draft_token_ids.sharding.spec == PartitionSpec(
+                ShardingAxisName.ATTN_DATA)
+            assert num_draft_tokens.sharding.spec == PartitionSpec(
+                ShardingAxisName.ATTN_DATA)
+            assert target_probs.sharding.spec == PartitionSpec(
+                ShardingAxisName.ATTN_DATA, None)
+            assert target_probs.dtype == jnp.float32
+            if sampling_meta.do_sampling:
+                assert sampling_meta.temperature.sharding.spec == PartitionSpec(
+                    ShardingAxisName.ATTN_DATA)
+
+    def test_precompile_extract_last_sampled_tokens_uses_attn_data_sharding(
+            self):
+
+        class _NonFullyAddressableArray:
+
+            def __init__(self, arr):
+                self._arr = arr
+                self.sharding = arr.sharding
+                self.shape = arr.shape
+                self.dtype = arr.dtype
+                self.is_fully_addressable = False
+
+        def run_for(async_scheduling: bool):
+            manager = self._make_manager()
+            manager.runner.scheduler_config.async_scheduling = async_scheduling
+            manager.runner.num_logits_paddings = [4, 32]
+            manager.runner.num_reqs_paddings = [8]
+            manager._should_skip_padding_combination = (
+                CompilationManager._should_skip_padding_combination.__get__(
+                    manager, CompilationManager))
+            orig_create = CompilationManager._create_dummy_tensor.__get__(
+                manager, CompilationManager)
+            manager._create_dummy_tensor = (
+                lambda *a, **kw: _NonFullyAddressableArray(
+                    orig_create(*a, **kw)))
+            calls = []
+
+            def record(name, fn, *args, **kwargs):
+                calls.append((name, args, kwargs))
+
+            manager._run_compilation = record
+            CompilationManager._precompile_extract_last_sampled_tokens(manager)
+            return calls
+
+        async_calls = run_for(async_scheduling=True)
+        # (num_logits=4, num_reqs=8) must be skipped; only (32, 8) runs.
+        assert [name for name, _, _ in async_calls] == [
+            "worker0 extract_last_sampled_tokens",
+            "worker0 _replicate_tokens_for_host",
+        ]
+        extract_args = async_calls[0][1]
+        spec_meta, sampled_token_ids = extract_args[0], extract_args[1]
+        assert spec_meta.draft_lengths.sharding.spec == PartitionSpec(
+            ShardingAxisName.ATTN_DATA)
+        assert sampled_token_ids.sharding.spec == PartitionSpec(
+            ShardingAxisName.ATTN_DATA)
+        replicate_args = async_calls[1][1]
+        assert replicate_args == (sampled_token_ids, )
+
+        sync_calls = run_for(async_scheduling=False)
+        assert [name for name, _, _ in sync_calls] == [
+            "worker0 extract_last_sampled_tokens",
+        ]
+
+    def test_precompile_extend_logits_simple_and_gather_logprobs_use_attn_data_sharding(
+            self):
+        manager = self._make_manager()
+        calls = {}
+
+        def record(name, fn, *args, **kwargs):
+            calls[name] = args
+
+        manager._run_compilation = record
+        CompilationManager._precompile_extend_logits_simple(manager)
+        CompilationManager._precompile_gather_logprobs(manager)
+
+        extend_args = calls["worker0 _extend_logits_simple"]
+        target_logits, bonus_logits = extend_args[0], extend_args[1]
+        assert target_logits.sharding.spec == PartitionSpec(
+            ShardingAxisName.ATTN_DATA, None)
+        assert bonus_logits.sharding.spec == PartitionSpec(
+            ShardingAxisName.ATTN_DATA, None)
+
+        gather_spec_args = calls["worker0 gather_logprobs_spec"]
+        spec_logits, spec_token_ids = gather_spec_args[0], gather_spec_args[1]
+        assert spec_logits.sharding.spec == PartitionSpec(
+            ShardingAxisName.ATTN_DATA, None)
+        assert spec_token_ids.sharding.spec == PartitionSpec(
+            ShardingAxisName.ATTN_DATA)

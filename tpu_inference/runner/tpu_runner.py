@@ -47,12 +47,17 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 
 import tpu_inference.envs as envs
 from tpu_inference import utils as common_utils
+from tpu_inference.core.hybrid_coordinator import (
+    gdn_spec_scratch_slots_per_rank, passes_mamba_state_indices,
+    uses_gdn_spec_scratch)
+from tpu_inference.core.mamba_prefix_caching import \
+    mamba_prefix_caching_enabled
 from tpu_inference.core.sched.utils import DEFAULT_MAX_DECODE_STEPS
 from tpu_inference.layers.common.attention_backend import (
     HostStepInputs, attention_backend_name, create_attention_backend)
 from tpu_inference.layers.common.attention_metadata import (
-    AttentionMetadata, GroupedAttentionMetadata, MambaMetadata,
-    SharedAttentionMetadata)
+    MAMBA_READ_OFFSET_FROM_BLOCK_TABLE, AttentionMetadata,
+    GroupedAttentionMetadata, MambaMetadata, SharedAttentionMetadata)
 from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
                                                   MESH_AXIS_NAMES_2D,
                                                   ShardingAxisName,
@@ -95,6 +100,7 @@ from tpu_inference.spec_decode.jax.utils import (
     concat_last_sampled_tokens_and_draft_tokens, extend_logits_simple,
     extract_last_sampled_tokens, filter_speculative_logprobs,
     process_and_extend_logits)
+from tpu_inference.spec_decode.methods import uses_eagle
 from tpu_inference.spec_decode.ngram_proposer import NgramProposer
 from tpu_inference.utils import (device_array, make_optimized_mesh,
                                  time_function, to_jax_dtype, to_torch_dtype)
@@ -633,6 +639,27 @@ def _subtract_num_rejected_tokens_fn(seq_lens: jax.Array, positions: jax.Array,
     return seq_lens, positions
 
 
+@jax.jit(out_shardings=PartitionSpec())
+def _replicate_tokens_for_host(tokens: jax.Array) -> jax.Array:
+    """Replicate DP-sharded token IDs across all hosts before async D2H copy."""
+    return tokens
+
+
+@jax.jit
+def _subtract_mamba_read_offsets_fn(mamba_read_offsets: jax.Array,
+                                    num_rejected_tokens: jax.Array,
+                                    subtract_indices: jax.Array) -> jax.Array:
+    """Subtract rejected-token counts from mamba read offsets (async mode).
+
+    Negative offsets (`MAMBA_READ_OFFSET_FROM_BLOCK_TABLE`) are left unchanged.
+    """
+    valid = (subtract_indices >= 0) & (mamba_read_offsets >= 0)
+    subtract = jnp.where(valid,
+                         num_rejected_tokens[jnp.maximum(subtract_indices,
+                                                         0)], 0)
+    return mamba_read_offsets - subtract.astype(mamba_read_offsets.dtype)
+
+
 def _jax_logprobs_materialize(
         logprobs_tensors: LogprobsTensors,
         logits_indices_selector: Optional[List[int]] = None,
@@ -1036,7 +1063,19 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                                        devices=self.devices)
 
     def _init_phased_profiling(self) -> None:
-        self.phased_profiling_dir = envs.PHASED_PROFILING_DIR
+        additional_config = (getattr(self.vllm_config, "additional_config",
+                                     None) or {})
+        phased_opts = additional_config.get("phased_profiler_options") or {}
+        enable = phased_opts.get("enable")
+        if enable is not None and not isinstance(enable, bool):
+            raise TypeError(
+                f"phased_profiler_options['enable'] must be a bool, got {type(enable).__name__}"
+            )
+        if enable is False:
+            self.phased_profiling_dir = ""
+        else:
+            self.phased_profiling_dir = (phased_opts.get("dir")
+                                         or envs.PHASED_PROFILING_DIR)
         self.phase_based_profiler = None
         if self.phased_profiling_dir:
             # Under MPMD each DP rank runs its own profiler on the same host
@@ -1046,7 +1085,21 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             # overwrites another's.
             dp_rank = self.parallel_config.data_parallel_index if envs.TPU_MULTIPROCESS_DP else 0
             self.phase_based_profiler = runner_utils.PhasedBasedProfiler(
-                self.phased_profiling_dir, worker_rank=dp_rank)
+                self.phased_profiling_dir,
+                worker_rank=dp_rank,
+                num_steps_to_profile_for=phased_opts.get(
+                    "num_steps_to_profile_for"),
+                num_decode_steps_to_skip=phased_opts.get(
+                    "num_decode_steps_to_skip"),
+                decode_kv_len_threshold=phased_opts.get(
+                    "decode_kv_len_threshold"),
+                track_concurrency=phased_opts.get("track_concurrency"),
+            )
+        elif enable is True:
+            logger.warning(
+                "Phased profiling is enabled in additional_config, but no "
+                "profile directory was specified (set 'dir' in "
+                "phased_profiler_options or PHASED_PROFILING_DIR).")
 
     def _init_aggregated_stats_logging(self) -> None:
         self.aggregated_stats_dir = envs.AGGREGATED_STATS_DIR
@@ -1077,7 +1130,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                         (self.max_num_reqs, ), dtype=np.int32)
             elif self.speculative_config.method == "dflash":
                 self.drafter = DFlashProposer(self.vllm_config, self)
-            elif self.speculative_config.use_eagle():
+            elif uses_eagle(self.speculative_config):
                 self.drafter = Eagle3Proposer(self.vllm_config, self)
             else:
                 raise NotImplementedError(
@@ -1368,6 +1421,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         """
         self.state_leaves = (tuple(jax.tree_util.tree_leaves(self.state)) if
                              isinstance(self.state, nnx.State) else self.state)
+        drafter = getattr(self, "drafter", None)
+        if drafter is not None and callable(
+                getattr(drafter, "refresh_shared_weights", None)):
+            drafter.refresh_shared_weights(self.state)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         runner_type = self.model_config.runner_type
@@ -1421,9 +1478,19 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
     def _wire_input_batch_mamba_state(self,
                                       kv_cache_config: KVCacheConfig) -> None:
         self.input_batch.has_mamba_layers = kv_cache_config.has_mamba_layers
+        if (kv_cache_config.has_mamba_layers
+                and uses_gdn_spec_scratch(self.vllm_config)):
+            num_spec_tokens = self.speculative_config.num_speculative_tokens
+            if self.input_batch.max_decode_tokens < num_spec_tokens + 1:
+                raise ValueError(
+                    "Speculative decoding with linear-attention (GDN/mamba) "
+                    "prefix caching requires USE_BATCHED_RPA_KERNEL=1 so "
+                    "verify windows run in the decode segment.")
         if self.kv_cache_manager.actual_mamba_num_blocks is not None:
             self.input_batch.init_mamba_pools(
-                self.kv_cache_manager.actual_mamba_num_blocks)
+                self.kv_cache_manager.actual_mamba_num_blocks,
+                scratch_slots_per_rank=gdn_spec_scratch_slots_per_rank(
+                    self.vllm_config, self.max_num_reqs, self.dp_size))
 
     def delete_kv_cache(self) -> None:
         self.kv_cache_manager.delete_kv_cache()
@@ -1583,20 +1650,15 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             if not sampled_ids:
                 continue
 
-            # If request not active in the *current* batch (e.g. finished or evicted), skip it.
             req_id = pre_req_ids[pre_req_idx]
-            if req_id not in self.input_batch.req_id_to_index:
-                continue
 
-            # A request preempted and re-sent as a new request in this step
-            # (vllm-project/vllm#63373) is back in the batch, but update_states
-            # replaced its state, which is being re-prefilled from
-            # prefill_token_ids. The previous step's sampled tokens belong to
-            # the dropped state, so don't write them into the new one.
+            # Skip requests whose state update_states() dropped or replaced:
+            # finished, preempted, or preempted and re-sent as a new request
+            # in this step (vllm-project/vllm#63373). A re-sent request is
+            # re-prefilled from prefill_token_ids, so the previous step's
+            # sampled tokens belong to the dropped state.
             if self.requests.get(req_id) is not req_state:
                 continue
-
-            req_idx = self.input_batch.req_id_to_index[req_id]
 
             # Updated on previous execute
             pre_num_placeholder_tokens = 1
@@ -1604,6 +1666,23 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             pre_num_placeholder_tokens += len(
                 pre_scheduler_output.scheduled_spec_decode_tokens.get(
                     req_id, []))
+            assert len(
+                req_state.output_token_ids) >= pre_num_placeholder_tokens
+
+            if req_id not in self.input_batch.req_id_to_index:
+                # Still running but not scheduled in this step (e.g. a paused
+                # or 0-token step), so update_states() removed it from the
+                # persistent batch. Fix its cached output (and saved
+                # mamba_read_offset) before _pre_async_results is replaced.
+                del req_state.output_token_ids[-pre_num_placeholder_tokens:]
+                req_state.output_token_ids.extend(sampled_ids)
+                if (pre_num_placeholder_tokens > 1
+                        and getattr(req_state, "mamba_read_offset", -1) >= 0):
+                    req_state.mamba_read_offset -= (
+                        pre_num_placeholder_tokens - len(sampled_ids))
+                continue
+
+            req_idx = self.input_batch.req_id_to_index[req_id]
 
             end_idx = self.input_batch.num_tokens_no_spec[req_idx]
             num_sampled_tokens = min(len(sampled_ids),
@@ -1935,8 +2014,8 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         if len(remaining_slots) == 0:
             return 0
         min_remaining = int(np.min(remaining_slots))
-        if (self.kv_cache_config.has_mamba_layers and getattr(
-                self.cache_config, "mamba_cache_mode", "none") == "align"):
+        if (self.kv_cache_config.has_mamba_layers
+                and mamba_prefix_caching_enabled(self.cache_config)):
             # In mamba align mode (prefix caching), MambaManager does not
             # pre-allocate lookahead blocks and TPUMambaManager only caches
             # state checkpoints at block boundaries (seq_len % mamba_block_size == 0).
@@ -1985,6 +2064,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             tokens_indices_selector,
             _,
         ) = self._prepare_inputs(scheduler_output)
+        # continue_decode fuses sampling into the on-device decode loop and is
+        # only precompiled with the default (all filters) static flags.
+        if sampling_metadata is not None:
+            sampling_metadata = sampling_metadata.with_all_filters()
 
         init_tokens = input_ids
         # Map active rows correctly across DP buckets by checking valid query locations.
@@ -2383,7 +2466,19 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     spec_decode_metadata)
 
             # Save the previous results
+            if (self.speculative_config
+                    and not getattr(next_tokens, "is_fully_addressable", True)
+                    and
+                    not getattr(next_tokens, "is_fully_replicated", False)):
+                with self.maybe_forbid_compile, jax.set_mesh(self.mesh):
+                    next_tokens = _replicate_tokens_for_host(next_tokens)
             next_tokens = jax.copy_to_host_async(next_tokens)
+            # Async mode: assume all drafts accepted; `_prepare_inputs`
+            # subtracts actual rejections on TPU (matching `seq_lens`).
+            self._update_mamba_read_state(req_ids,
+                                          scheduler_output,
+                                          discard_sampled_tokens_req_indices,
+                                          valid_sampled_token_ids=None)
             self._pre_async_results = AsyncPreResults(
                 req_ids=req_ids,
                 next_tokens=next_tokens,
@@ -2436,27 +2531,9 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             self, spec_decode_metadata, next_tokens, logits_indices_selector,
             discard_sampled_tokens_req_indices, num_reqs)
 
-        if self.speculative_config and self.kv_cache_config.has_mamba_layers:
-            raw_max_decode = getattr(self.input_batch, "max_decode_tokens",
-                                     None)
-            max_decode_tokens = (raw_max_decode if isinstance(
-                raw_max_decode,
-                int) else self.speculative_config.num_speculative_tokens + 1)
-            discard_set = set(discard_sampled_tokens_req_indices)
-            for req_idx, req_id in enumerate(req_ids):
-                req_state = self.requests[req_id]
-                q_len = scheduler_output.num_scheduled_tokens[req_id]
-                if q_len <= max_decode_tokens:
-                    num_drafts = len(
-                        scheduler_output.scheduled_spec_decode_tokens.get(
-                            req_id, ()))
-                    num_sampled = len(valid_sampled_token_ids[req_idx])
-                    num_rejected = (0 if
-                                    (req_idx in discard_set or num_drafts == 0)
-                                    else num_drafts + 1 - num_sampled)
-                    req_state.mamba_read_offset = q_len - 1 - num_rejected
-                else:
-                    req_state.mamba_read_offset = 0
+        self._update_mamba_read_state(req_ids, scheduler_output,
+                                      discard_sampled_tokens_req_indices,
+                                      valid_sampled_token_ids)
 
         # Append sampled tokens
         for req_idx, req_state, _ in request_seq_lens:
@@ -2855,14 +2932,56 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                 next_tokens_in_tpu, placeholder_num)
         return input
 
-    def _subtract_num_rejected_tokens(self, seq_lens, positions, req_ids_dp,
-                                      scheduled_tokens_per_dp_rank):
-        """Apply rejection-count subtraction to seq_lens and positions if needed.
+    def _update_mamba_read_state(
+        self,
+        req_ids: list[str],
+        scheduler_output: "VllmSchedulerOutput",
+        discard_sampled_tokens_req_indices: list[int],
+        valid_sampled_token_ids: Optional[list[list[int]]],
+    ) -> None:
+        """Record each request's GDN state offset for the next step.
 
-        `num_computed_tokens_cpu` was advanced on the host assuming every
-        speculatively proposed token from the previous step was accepted. Here
-        we subtract the actual rejection counts on TPU for the requests that
-        ran spec decoding in the previous step.
+        - Decode verify windows (`q_len <= max_decode_tokens`): checkpoint
+          offset of the last accepted token (`>= 0`).
+        - Prefill chunks: `MAMBA_READ_OFFSET_FROM_BLOCK_TABLE` (-1; reads from
+          the block table in align mode, clamps to 0 otherwise).
+        - Async mode (`valid_sampled_token_ids is None`): assumes all drafts
+          accepted; `_subtract_num_rejected_tokens` corrects on TPU next step.
+        """
+        if (not self.speculative_config
+                or not self.kv_cache_config.has_mamba_layers):
+            return
+        max_decode_tokens = self.input_batch.max_decode_tokens
+        discard_set = set(discard_sampled_tokens_req_indices)
+        for req_idx, req_id in enumerate(req_ids):
+            req_state = self.requests[req_id]
+            q_len = scheduler_output.num_scheduled_tokens[req_id]
+            if q_len <= max_decode_tokens:
+                num_drafts = len(
+                    scheduler_output.scheduled_spec_decode_tokens.get(
+                        req_id, ()))
+                num_rejected = 0
+                if (valid_sampled_token_ids is not None
+                        and req_idx not in discard_set and num_drafts > 0):
+                    num_rejected = (num_drafts + 1 -
+                                    len(valid_sampled_token_ids[req_idx]))
+                req_state.mamba_read_offset = q_len - 1 - num_rejected
+            else:
+                req_state.mamba_read_offset = (
+                    MAMBA_READ_OFFSET_FROM_BLOCK_TABLE)
+
+    def _subtract_num_rejected_tokens(self,
+                                      seq_lens,
+                                      positions,
+                                      req_ids_dp,
+                                      scheduled_tokens_per_dp_rank,
+                                      mamba_read_offsets=None):
+        """Apply rejection-count subtraction to seq_lens, positions, and
+        mamba_read_offsets if needed.
+
+        `num_computed_tokens_cpu` (and `mamba_read_offsets`, when given)
+        assumed all previous-step drafts were accepted; subtract actual
+        rejection counts on TPU here.
         """
         assert self._pre_async_results is not None
         assert self._pre_async_results.spec_decode_num_rejected_tokens is not None
@@ -2900,7 +3019,12 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                 seq_lens, positions,
                 self._pre_async_results.spec_decode_num_rejected_tokens,
                 seq_lens_subtract_indices, positions_subtract_indices)
-        return seq_lens, positions
+            if mamba_read_offsets is not None:
+                mamba_read_offsets = _subtract_mamba_read_offsets_fn(
+                    mamba_read_offsets,
+                    self._pre_async_results.spec_decode_num_rejected_tokens,
+                    seq_lens_subtract_indices)
+        return seq_lens, positions, mamba_read_offsets
 
     def _prepare_inputs(self, scheduler_output: "VllmSchedulerOutput"):
         total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
@@ -3139,7 +3263,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                                                   dp_size),
                     max_num_reqs_per_dp_rank=max_num_reqs_per_dp_rank,
                 ))
-            logits_indices_view[:] = spec_decode_metadata.final_logits_indices
+            logits_indices_view[:] = (
+                spec_decode_metadata.final_logits_indices_cpu
+                if spec_decode_metadata.final_logits_indices_cpu is not None
+                else spec_decode_metadata.final_logits_indices)
 
         # Put to device
         sampling_metadata = TPUSupportedSamplingMetadata.from_input_batch(
@@ -3230,10 +3357,9 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         # pure-attention models, leaving the field None keeps AttentionMetadata
         # byte-identical to the pre-compact-mamba layout (so the model_fn
         # signature on those models is unchanged).
-        # In align mode (prefix caching), mamba state indices are derived on-device
-        # from the block tables, so mamba_state_indices is None.
-        if (self.kv_cache_config.has_mamba_layers and getattr(
-                self.cache_config, "mamba_cache_mode", "none") != "align"):
+        # In align mode, state indices come from block tables (so pass None),
+        # except with spec decode where they carry each request's scratch base.
+        if passes_mamba_state_indices(self.vllm_config, self.kv_cache_config):
             # Reorder mamba_state_indices per DP rank (like block_tables)
             # and convert global slot ids to rank-local indices so they
             # index correctly into the per-rank shard of the mamba state.
@@ -3293,8 +3419,13 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         # proposed tokens from the previous step were accepted. Subtract the
         # actual rejection counts from `seq_lens` and `positions` on TPU.
         if self.speculative_config and self.scheduler_config.async_scheduling and self._pre_async_results is not None:
-            seq_lens, positions = self._subtract_num_rejected_tokens(
-                seq_lens, positions, req_ids_dp, scheduled_tokens_per_dp_rank)
+            seq_lens, positions, mamba_read_offsets = (
+                self._subtract_num_rejected_tokens(
+                    seq_lens,
+                    positions,
+                    req_ids_dp,
+                    scheduled_tokens_per_dp_rank,
+                    mamba_read_offsets=mamba_read_offsets))
 
         dcp_enabled = bool(
             hasattr(self, 'mesh') and self.mesh is not None
