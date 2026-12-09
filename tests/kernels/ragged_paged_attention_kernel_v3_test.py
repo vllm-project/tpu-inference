@@ -56,6 +56,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         v_scale: float | None = None,
         use_causal_mask: bool = True,
         d_vmem_limit_bytes: int | None = None,
+        decode_distribution: bool = False,
     ):
         rng = np.random.default_rng(1234)
 
@@ -150,7 +151,13 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
                             (0, max_num_seq + 1 - cu_q_lens.shape[0]))
         kv_lens = jnp.array(kv_lens, dtype=jnp.int32)
         kv_lens = jnp.pad(kv_lens, (0, max_num_seq - kv_lens.shape[0]))
-        distribution = jnp.array([0, 0, len(seq_lens)], dtype=jnp.int32)
+        if decode_distribution:
+            # As in the fused decode loop: every sequence is in the decode
+            # range, so the decode launch covers the whole batch.
+            assert all(q_len == 1 for q_len, _ in seq_lens)
+            distribution = jnp.array([len(seq_lens)] * 3, dtype=jnp.int32)
+        else:
+            distribution = jnp.array([0, 0, len(seq_lens)], dtype=jnp.int32)
 
         args = (
             q,
@@ -340,6 +347,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             jnp.bfloat16,
             1000,
             d_vmem_limit_bytes=32 * 1024 * 1024,
+            decode_distribution=True,
         )
 
     def test_ragged_paged_attention_decode_vmem_limit_should_be_positive(self):
