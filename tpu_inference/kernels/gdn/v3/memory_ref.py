@@ -127,7 +127,9 @@ class PackedPIdRecord:
         """Packs s_idx, row size and two tile-state flags into one int32 word."""
 
         s_idx = s_idx.reshape(-1).astype(jnp.int32)
-        r_size = r_size.reshape(-1).astype(jnp.int32)
+        # PER_SEQ pads unused slots with large negative sizes; shifting one of
+        # those left would set the high bits and overwrite s_idx.
+        r_size = jnp.maximum(r_size.reshape(-1).astype(jnp.int32), 0)
         is_first_tile = is_first_tile.reshape(-1).astype(jnp.int32)
         is_last_tile = is_last_tile.reshape(-1).astype(jnp.int32)
         word = s_idx << cls.S_IDX_SHIFT
@@ -146,10 +148,15 @@ class MetadataRef:
     s_idx_has_initial_state: Any
     s_idx_to_state_indices: Any
     # Per-sequence state read offset for speculative decoding: the initial
-    # state is read from `s_idx_to_state_indices[s] + s_idx_to_read_offset[s]`
+    # state is read from `s_idx_to_read_indices[s] + s_idx_to_read_offset[s]`
     # (the checkpoint of the last accepted token). Zero everywhere without
     # speculative decoding.
     s_idx_to_read_offset: Any
+    # Slot the initial state is read from. Equal to `s_idx_to_state_indices`
+    # unless mamba prefix caching is on, where a sequence resumes from the
+    # cached state block of the previous block boundary and checkpoints into
+    # a different block (see `cache_config.mamba_cache_mode == "align"`).
+    s_idx_to_read_indices: Any
     shape: tuple[int, ...] = dataclasses.field(metadata=dict(static=True))
 
     def get_record(self, p_id, idx) -> PackedPIdRecord:
@@ -171,6 +178,7 @@ class MetadataRef:
         s_idx_has_initial_state: jax.Array,
         s_idx_to_state_indices: jax.Array,
         s_idx_to_read_offset: jax.Array,
+        s_idx_to_read_indices: jax.Array,
     ):
         # NOTE: First dim does not matter when it comes to calculating stride.
         shape = (1, cfgs.seq_tile_size)
@@ -184,6 +192,16 @@ class MetadataRef:
         r_base = p_id_to_r_base.reshape(-1).astype(jnp.int32)
         word = PackedPIdRecord.pack(p_id_to_s_idx, p_id_to_r_size,
                                     p_id_is_first_tile, p_id_is_last_tile)
+        # Every tile reads all `seq_tile_size` of its records, so the last tile
+        # reads up to `seq_tile_size - 1` records past the valid ones. Round the
+        # record count up so those reads hit zeroed records instead of whatever
+        # SMEM follows: a zero word is s_idx 0, r_size 0 and both tile flags
+        # false, which issues no DMA.
+        pad = -r_base.shape[0] % cfgs.seq_tile_size
+        if pad:
+            r_base = jnp.pad(r_base, (0, pad))
+            word = jnp.pad(word, (0, pad))
+
         fields = [r_base, word]
         # Interleave fields into one array of structs: [rec0_f0, rec0_f1, ...].
         records = jnp.stack(fields, axis=-1).reshape(-1)
@@ -194,6 +212,7 @@ class MetadataRef:
             s_idx_has_initial_state=s_idx_has_initial_state,
             s_idx_to_state_indices=s_idx_to_state_indices,
             s_idx_to_read_offset=s_idx_to_read_offset,
+            s_idx_to_read_indices=s_idx_to_read_indices,
             shape=shape,
         )
 
@@ -350,7 +369,7 @@ class StateBufferedRef(BaseBufferedRef):
             record = self.metadata_ref.get_record(p_id, idx)
             is_first_tile = record.is_first_tile
             s_idx = record.s_idx
-            state_idx = self.metadata_ref.s_idx_to_state_indices[s_idx]
+            state_idx = self.metadata_ref.s_idx_to_read_indices[s_idx]
             has_initial_state = self.metadata_ref.s_idx_has_initial_state[
                 s_idx]
             should_read = jnp.logical_and(is_first_tile, has_initial_state)

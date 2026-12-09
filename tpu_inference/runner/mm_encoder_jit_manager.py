@@ -17,11 +17,14 @@ device-bound methods, inheriting everything algorithmic:
   Inherited unchanged
     * ``__init__`` budget derivation + validation (reads the upstream
       ``compilation_config.encoder_cudagraph_*`` knobs).
-    * ``_generate_budgets`` / ``_find_smallest_fitting_budget_given_tokens``.
+    * ``_find_smallest_fitting_budget_given_tokens``.
     * ``_execute_local`` — the greedy smallest-first bin-packing loop.
     * ``supports_modality`` / ``get_cumulative_stats`` / ``capture``.
 
   Overridden for XLA
+    * ``_generate_budgets`` — keeps power-of-two budgets. Each budget is a
+      separate XLA compile at warmup, so upstream's finer CUDA-graph grid
+      (vllm-project/vllm#65227) would multiply compile time on TPU.
     * ``_capture_budget_graph`` — prime the ``jax.jit`` cache for a budget
       (the XLA analog of CUDA-graph capture) instead of recording a graph.
     * ``_run_budget_graph`` — host-pad the replay buffers to the budget's
@@ -51,7 +54,8 @@ this avoids).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable
+import itertools
+from typing import TYPE_CHECKING, Any, Callable, Hashable
 
 import jax
 import jax.numpy as jnp
@@ -62,6 +66,11 @@ from torchax.ops.mappings import t2j
 from vllm.ir import enable_torch_wrap
 from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+try:
+    from vllm.v1.worker.encoder_cudagraph import CaptureAxisKeys
+except ImportError:
+    CaptureAxisKeys = tuple[Hashable, ...]
 
 from tpu_inference.logger import init_logger
 from tpu_inference.utils import to_torch_dtype
@@ -148,7 +157,20 @@ class _TorchaxEncoderModelAdapter:
         # the inherited _execute_local can stay in plain-torch context (its
         # replay-buffer prep indexes model Parameters, which must NOT run
         # under the torchax dispatch).
-        with torchax.default_env():
+        # ``enable_torch_wrap(False)`` is required for the same reason as in
+        # ``run_budget_forward``: with the torch custom-op layer on, vllm.ir
+        # ops (e.g. ``vllm_ir.rms_norm`` in the ViT block norms) reach torchax
+        # as opaque OpOverloads it has no lowering for, and dispatch dies with
+        # "torchax Tensors can only do math within the torchax environment".
+        # ``inference_mode(False)`` + ``no_grad``: vLLM's _execute_local calls
+        # this under ``torch.inference_mode()`` (vllm-project/vllm#65227).
+        # Inference mode skips the autograd dispatch keys where composite ops
+        # (chunk, split, view, layer_norm, ...) decompose, so on the weights
+        # (torchax tensors created outside inference mode) they reach torchax
+        # undecomposed and fail with "aten::chunk has no lowering". torchax
+        # does not use torch autograd, so plain no_grad keeps the same intent.
+        with torch.inference_mode(False), torch.no_grad(), \
+                torchax.default_env(), enable_torch_wrap(False):
             torchax_kwargs = {
                 k: jax.tree.map(self._torchax_view_if_torch, v)
                 for k, v in mm_kwargs.items()
@@ -306,41 +328,132 @@ class MMEncoderJITManager(EncoderCudaGraphManager):
             model=adapter,
         )
 
-        # Capture templates per budget — shape signature reference for
-        # host-side padding. The values inside templates are dummy; only
-        # tensor.shape / tensor.dtype matter (to us and to XLA's cache key).
+        # Capture templates per (budget, axis_keys) — shape signature
+        # reference for host-side padding. The values inside templates are
+        # dummy; only tensor.shape / tensor.dtype matter (to us and to XLA's
+        # cache key).
         capture_device = torch.device("cpu")
         capture_dtype = torch_dtype
-        self.budget_templates: dict[int, dict[str, torch.Tensor]] = {}
+        self.budget_templates: dict[int | tuple[int, CaptureAxisKeys],
+                                    dict[str, torch.Tensor]] = {}
         for budget in self.token_budgets:
-            capture = self.model.prepare_encoder_cudagraph_capture_inputs(
-                budget, self.max_batch_size, self.max_frames_per_batch,
-                capture_device, capture_dtype)
-            self.budget_templates[budget] = capture.values
+            for axis_keys in itertools.product(*self._capture_axes):
+                capture = self._call_prepare_capture_inputs(
+                    budget=budget,
+                    max_batch_size=self.max_batch_size,
+                    max_frames_per_batch=self.max_frames_per_batch,
+                    device=capture_device,
+                    dtype=capture_dtype,
+                    path="default",
+                    axis_keys=axis_keys,
+                )
+                self.budget_templates[(budget, axis_keys)] = capture.values
+                if budget not in self.budget_templates:
+                    self.budget_templates[budget] = capture.values
 
         logger.info(
-            "[mm_encoder_jit] budgets=%s max_batch_size=%d "
-            "max_frames_per_batch=%d template_keys=%s", self.token_budgets,
-            self.max_batch_size, self.max_frames_per_batch,
-            list(next(iter(self.budget_templates.values())).keys()))
+            "[mm_encoder_jit] budgets=%s capture_axes=%s max_batch_size=%d "
+            "max_frames_per_batch=%d template_count=%d", self.token_budgets,
+            self._capture_axes, self.max_batch_size, self.max_frames_per_batch,
+            len(self.budget_templates))
+
+    @staticmethod
+    def _generate_budgets(
+        min_budget: int,
+        max_budget: int,
+        cap: int | None = None,
+    ) -> list[int]:
+        """Power-of-two token budgets from min_budget up to max_budget.
+
+        Upstream (vllm-project/vllm#65227) switched to a finer grid, which is
+        cheap for CUDA graphs (shared capture buffers) but costs one XLA compile
+        per budget here, so keep the power-of-two grid. `cap` (from
+        `encoder_cudagraph_max_token_budget`) limits the largest budget, as
+        upstream does.
+        """
+        if cap is not None:
+            max_budget = min(max_budget, max(cap, min_budget))
+        budgets: list[int] = []
+        b = min_budget
+        while b <= max_budget:
+            budgets.append(b)
+            b *= 2
+        # Always include max_budget if it is not a power-of-two step.
+        if not budgets or budgets[-1] < max_budget:
+            budgets.append(max_budget)
+        return budgets
+
+    def _call_prepare_capture_inputs(self, budget: int, max_batch_size: int,
+                                     max_frames_per_batch: int,
+                                     device: torch.device, dtype: torch.dtype,
+                                     path: str, axis_keys: CaptureAxisKeys):
+        """Invoke prepare_encoder_cudagraph_capture_inputs on the model adapter,
+        tolerating older models whose signature accepts fewer arguments."""
+        fn = self.model.prepare_encoder_cudagraph_capture_inputs
+        try:
+            return fn(
+                budget,
+                max_batch_size,
+                max_frames_per_batch,
+                device,
+                dtype,
+                path,
+                axis_keys,
+            )
+        except TypeError:
+            try:
+                return fn(budget, max_batch_size, max_frames_per_batch, device,
+                          dtype, path)
+            except TypeError:
+                return fn(budget, max_batch_size, max_frames_per_batch, device,
+                          dtype)
+
+    def _get_template_for_budget(
+        self, token_budget: int, axis_keys: CaptureAxisKeys = ()
+    ) -> dict[str, torch.Tensor] | None:
+        key = (token_budget, tuple(axis_keys))
+        if key in self.budget_templates:
+            return self.budget_templates[key]
+        if token_budget in self.budget_templates:
+            return self.budget_templates[token_budget]
+        # If no exact axis_keys match, fall back to any template matching the budget
+        for k, tmpl in self.budget_templates.items():
+            b = k[0] if isinstance(k, tuple) else k
+            if b == token_budget:
+                return tmpl
+        return None
 
     # ----- Padding (per-key) -----
 
     def _pad_to_template(
-        self,
-        replay_values: dict[str, torch.Tensor],
-        budget: int,
+            self,
+            replay_values: dict[str, torch.Tensor],
+            budget: int,
+            axis_keys: CaptureAxisKeys = (),
     ) -> dict[str, torch.Tensor]:
-        """Zero-and-copy each replay tensor into a template-shaped buffer.
+        """Copy each replay tensor into a template-shaped buffer.
 
-        Mirrors the GPU manager's ``_copy_padded_buffer`` default (the
-        parent's ``_run_budget_graph`` does this per buffer_key). Here we pad
-        *every* template key because the jit call needs a fresh, fully
-        materialised input dict each step (no persistent buffers).
-        cu_seqlens / scalars pass through because ``prepare_encoder_metadata``
-        already padded them.
+        Mirrors the GPU manager's per-key copy in ``_run_budget_graph``: the
+        buffer starts zeroed and ``EncoderCudaGraphManager._get_padding_logic``
+        resolves the per-key copy helper from ``EncoderCudaGraphConfig.padding_logics``,
+        defaulting to repeat-last padding for cumulative sequence-length keys
+        (``cu_seqlens``, ``cu_window_seqlens``) and ``_copy_padded_buffer``
+        (zero tail) otherwise. Here we pad *every* template key because the jit
+        call needs a fresh, fully materialised input dict each step (no
+        persistent buffers).
+
+        Honouring ``_get_padding_logic`` is required for correctness, not just
+        parity: models like Qwen2.5-VL leave ``cu_window_seqlens`` UNPADDED at
+        replay time. A zero tail there makes ``lens = cu[1:] - cu[:-1]`` go
+        negative and the ViT attention build garbage segment ids; repeat-last
+        padding repeats the final cumulative offset instead, representing empty
+        trailing sequences.
         """
-        template = self.budget_templates[budget]
+        template = self._get_template_for_budget(budget, axis_keys)
+        if template is None:
+            raise KeyError(
+                f"[mm_encoder_jit] No template found for budget={budget} axis_keys={axis_keys}"
+            )
         padded: dict[str, torch.Tensor] = {}
         for key, tmpl in template.items():
             src = replay_values.get(key)
@@ -356,20 +469,40 @@ class MMEncoderJITManager(EncoderCudaGraphManager):
                 continue
             if src.shape == tmpl.shape:
                 # Already template-shaped (e.g. cu_seqlens padded by
-                # max_batch_size at metadata-prep time).
-                padded[key] = src
+                # max_batch_size at metadata-prep time). Still cast to the
+                # template dtype — a differing dtype would change the jit
+                # signature and force a recompile per request.
+                padded[key] = (src if src.dtype == tmpl.dtype else src.to(
+                    dtype=tmpl.dtype))
                 continue
-            # General case: zero buffer, then slice-copy src onto its head.
+            # Only the leading dim is padded; the trailing dims must match
+            # exactly or the slice-copy below writes the wrong layout.
+            if (src.shape[0] > tmpl.shape[0]
+                    or src.shape[1:] != tmpl.shape[1:]):
+                reason = ("leading-dim overflow" if src.shape[0]
+                          > tmpl.shape[0] else "trailing-dim mismatch")
+                raise ValueError(
+                    f"[mm_encoder_jit] replay buffer does not fit its budget "
+                    f"template ({reason}): key={key} "
+                    f"src_shape={tuple(src.shape)} "
+                    f"template_shape={tuple(tmpl.shape)} budget={budget} "
+                    f"max_batch_size={self.max_batch_size}; the batch was "
+                    f"packed into a token budget whose capture inputs do not "
+                    f"fit this key.")
+            # General case: zeroed buffer + the model's per-key padding logic
+            # (with upstream's repeat-last default for cumulative offset keys).
             buf = torch.zeros_like(tmpl)
-            n = src.shape[0]
-            buf[:n] = src.to(dtype=tmpl.dtype, device=tmpl.device)
+            padding_logic = EncoderCudaGraphManager._get_padding_logic(
+                self.config, key)
+            padding_logic(buf, src.to(dtype=tmpl.dtype, device=tmpl.device))
             padded[key] = buf
         return padded
 
     def _prepare_padded_torch(
-        self,
-        mm_kwargs: dict[str, Any],
-        token_budget: int,
+            self,
+            mm_kwargs: dict[str, Any],
+            token_budget: int,
+            axis_keys: CaptureAxisKeys = (),
     ) -> dict[str, torch.Tensor]:
         """Build the full padded (plain-torch) buffer dict for one batch.
 
@@ -387,30 +520,41 @@ class MMEncoderJITManager(EncoderCudaGraphManager):
         """
         replay = self.model.prepare_encoder_cudagraph_replay_buffers(
             mm_kwargs, self.max_batch_size, self.max_frames_per_batch)
-        return self._pad_to_template(replay.values, token_budget)
+        return self._pad_to_template(replay.values, token_budget, axis_keys)
 
     # ----- Overrides of the CUDA-graph device hooks -----
 
-    def _capture_budget_graph(self, token_budget: int) -> None:
+    def _capture_budget_graph(
+            self,
+            token_budget: int,
+            path: str = "default",
+            axis_keys: CaptureAxisKeys = (),
+    ) -> None:
         """XLA-cache analog of ``torch.cuda.graph`` capture.
 
-        Primes the ``jax.jit`` cache for ``token_budget`` by calling the
-        forward closure once on the budget's dummy template, so the first
-        runtime call is a cache hit instead of paying compile time. Invoked
-        by the inherited ``capture()`` loop (optional — the cache also fills
-        lazily on first ``execute``).
+        Primes the ``jax.jit`` cache for ``(token_budget, axis_keys)`` by
+        calling the forward closure once on the budget's dummy template, so
+        the first runtime call is a cache hit instead of paying compile time.
+        Invoked by the inherited ``capture()`` loop (optional — the cache also
+        fills lazily on first ``execute``).
         """
-        template = self.budget_templates[token_budget]
+        template = self._get_template_for_budget(token_budget, axis_keys)
+        if template is None:
+            return
         out = self.model.run_budget_forward(template)
         jax.block_until_ready(out)
         # Mark captured so inherited capture()/get_cumulative_stats count it.
+        # Support both int and tuple keys to remain compatible with tests and parent.
         self.budget_graphs[token_budget] = template
+        if axis_keys:
+            self.budget_graphs[(token_budget, tuple(axis_keys))] = template
 
     def _run_budget_graph(
-        self,
-        mm_kwargs: dict[str, Any],
-        token_budget: int,
-        path: str = "default",
+            self,
+            mm_kwargs: dict[str, Any],
+            token_budget: int,
+            path: str = "default",
+            axis_keys: CaptureAxisKeys = (),
     ) -> jax.Array | None:
         """XLA-cache analog of CUDA-graph replay.
 
@@ -419,21 +563,18 @@ class MMEncoderJITManager(EncoderCudaGraphManager):
         ``run_budget_forward``. Returns a **jax.Array** that the inherited
         ``_execute_local`` slices via the adapter's jax-friendly
         ``postprocess_encoder_output`` — no outer torchax env required.
-
-        ``path`` mirrors the base-class signature (the unified
-        ``_execute_local`` always forwards it); the TPU manager only
-        configures the single default encoder path, so budget templates
-        are keyed by ``token_budget`` alone.
         """
         num_items = len(self._get_item_specs(mm_kwargs))
-        if token_budget not in self.budget_templates:
+        template = self._get_template_for_budget(token_budget, axis_keys)
+        if template is None:
             # No template for this budget (rarely happen — budget comes
             # from _find_smallest_fitting_budget over self.token_budgets).
             self.graph_misses += num_items
             return None
 
         # Prep in plain torch (touches model Parameters) — OUTSIDE the env.
-        padded_torch = self._prepare_padded_torch(mm_kwargs, token_budget)
+        padded_torch = self._prepare_padded_torch(mm_kwargs, token_budget,
+                                                  axis_keys)
         out_jax = self.model.run_budget_forward(padded_torch)
         self.graph_hits += num_items
         return out_jax
@@ -454,12 +595,23 @@ class MMEncoderJITManager(EncoderCudaGraphManager):
         return self._execute_local(mm_kwargs)
 
     def precompile_vision_encoder(self, run_compilation: Callable) -> None:
-        for budget in self.token_budgets:
+        seen = set()
+        for k in self.budget_templates.keys():
+            if isinstance(k, tuple):
+                budget, axis_keys = k
+            else:
+                budget, axis_keys = k, ()
+            if (budget, axis_keys) in seen:
+                continue
+            seen.add((budget, axis_keys))
             run_compilation(
                 "mm_encoder_jit",
                 self._capture_budget_graph,
                 budget,
+                axis_keys=axis_keys,
+                call_kwargs={"axis_keys": axis_keys},
                 budget=budget,
+                axis_keys_tag=axis_keys,
             )
 
 
