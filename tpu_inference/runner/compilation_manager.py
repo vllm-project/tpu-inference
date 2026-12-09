@@ -1025,27 +1025,31 @@ class CompilationManager:
         """
         logger.info(f"Compiling select_from_array for {name}.")
         for array_size in source_paddings:
-            if not compile_only:
-                # Release the previous size's dummy arrays (see
-                # _precompile_speculative_decoding).
-                self._flush_compilations()
-            for indices_count in indices_paddings:
-                if check_should_skip_padding and self._should_skip_padding_combination(
-                        array_size, indices_count, only_equal_paddings):
-                    continue
+            valid_indices_counts = [
+                indices_count for indices_count in indices_paddings
+                if not (check_should_skip_padding
+                        and self._should_skip_padding_combination(
+                            array_size, indices_count, only_equal_paddings))
+            ]
+            if not valid_indices_counts:
+                continue
 
+            if compile_only:
+                array = jax.ShapeDtypeStruct((array_size, hidden_dim),
+                                             dtype,
+                                             sharding=input_sharding)
+            else:
+                array = self._create_dummy_tensor((array_size, hidden_dim),
+                                                  dtype,
+                                                  sharding=input_sharding)
+
+            for indices_count in valid_indices_counts:
                 if compile_only:
-                    array = jax.ShapeDtypeStruct((array_size, hidden_dim),
-                                                 dtype,
-                                                 sharding=input_sharding)
                     indices_to_select = jax.ShapeDtypeStruct(
                         (indices_count, ),
                         jnp.int32,
                         sharding=indices_sharding)
                 else:
-                    array = self._create_dummy_tensor((array_size, hidden_dim),
-                                                      dtype,
-                                                      sharding=input_sharding)
                     indices_to_select = self._create_dummy_tensor(
                         (indices_count, ),
                         jnp.int32,
@@ -1062,6 +1066,12 @@ class CompilationManager:
                     array_size=array_size,
                     index_size=indices_count,
                 )
+
+            if not compile_only:
+                # Release this size's dummy arrays before allocating the next
+                # (see _precompile_speculative_decoding).
+                self._flush_compilations()
+                del array, indices_to_select
 
     def _skip_self_arg_warmup_handler(self, fn, args, call_kwargs):
         """Warmup handler for methods compiled with an explicit `self` as the
@@ -1361,14 +1371,16 @@ class CompilationManager:
         dp_sharding = NamedSharding(self.runner.mesh,
                                     PartitionSpec(ShardingAxisName.ATTN_DATA))
         for num_logits in self.runner.num_logits_paddings:
-            self._flush_compilations()
-            for num_reqs in self.runner.num_reqs_paddings:
-                if num_reqs > num_logits:
-                    continue
+            valid_num_reqs = [
+                num_reqs for num_reqs in self.runner.num_reqs_paddings
+                if num_reqs <= num_logits
+            ]
+            if not valid_num_reqs:
+                continue
 
-                target_logits = self._create_dummy_tensor(
-                    (num_logits, vocab_size), logits_dtype, logits_sharding)
-
+            target_logits = self._create_dummy_tensor(
+                (num_logits, vocab_size), logits_dtype, logits_sharding)
+            for num_reqs in valid_num_reqs:
                 processed_bonus_logits = self._create_dummy_tensor(
                     (num_reqs, vocab_size), jnp.float32, logits_sharding)
 
@@ -1422,6 +1434,9 @@ class CompilationManager:
                         needs_top_p=meta.needs_top_p,
                     )
 
+            self._flush_compilations()
+            del target_logits, processed_bonus_logits
+
     def _precompile_extend_logits_simple(self) -> None:
         logger.info(
             "Compiling _extend_logits_simple with different input shapes.")
@@ -1430,13 +1445,16 @@ class CompilationManager:
         logits_sharding = NamedSharding(
             self.runner.mesh, PartitionSpec(ShardingAxisName.ATTN_DATA, None))
         for num_logits in self.runner.num_logits_paddings:
-            self._flush_compilations()
-            for num_reqs in self.runner.num_reqs_paddings:
-                if num_reqs > num_logits:
-                    continue
+            valid_num_reqs = [
+                num_reqs for num_reqs in self.runner.num_reqs_paddings
+                if num_reqs <= num_logits
+            ]
+            if not valid_num_reqs:
+                continue
 
-                target_logits = self._create_dummy_tensor(
-                    (num_logits, vocab_size), logits_dtype, logits_sharding)
+            target_logits = self._create_dummy_tensor(
+                (num_logits, vocab_size), logits_dtype, logits_sharding)
+            for num_reqs in valid_num_reqs:
                 bonus_logits = self._create_dummy_tensor(
                     (num_reqs, vocab_size), logits_dtype, logits_sharding)
 
@@ -1450,24 +1468,24 @@ class CompilationManager:
                     num_reqs=num_reqs,
                 )
 
+            self._flush_compilations()
+            del target_logits, bonus_logits
+
     def _precompile_speculative_decoding(self) -> None:
         logger.info(
             "Compiling speculative_decoding with different input shapes.")
         # A warm-up task keeps its dummy inputs on the device until it is
-        # flushed, and the inputs here are full-vocabulary logits. Flush after
-        # each helper, and inside the helpers before each logits size, so
-        # that they do not pile up next to the KV cache and exhaust the HBM.
+        # flushed, and the helpers below take full-vocabulary logits. Each
+        # full-vocab helper flushes at the end of every logits size so that
+        # only one size's dummy inputs are on the device at a time; flush the
+        # token-extraction helpers before the next full-vocab helper starts.
         self._precompile_rejection_sampler()
-        self._flush_compilations()
         self._precompile_extract_last_sampled_tokens()
         self._precompile_extract_draft_token_ids()
         self._flush_compilations()
         self._precompile_process_and_extend_logits()
-        self._flush_compilations()
         self._precompile_extend_logits_simple()
-        self._flush_compilations()
         self._precompile_select_from_array_spec_decode()
-        self._flush_compilations()
         if self.runner.speculative_config.method == "eagle3":
             self._precompile_eagle3_helpers()
         elif self.runner.speculative_config.method == "dflash":
@@ -1620,16 +1638,19 @@ class CompilationManager:
         dp_sharding = NamedSharding(self.runner.mesh,
                                     PartitionSpec(ShardingAxisName.ATTN_DATA))
         for num_logits in self.runner.num_logits_paddings:
-            self._flush_compilations()
-            for num_reqs in self.runner.num_reqs_paddings:
-                if self._should_skip_padding_combination(num_logits,
-                                                         num_reqs,
-                                                         only_equal=False):
-                    continue
-                target_probs = self._create_dummy_tensor(
-                    (num_logits, vocab_size), logits_dtype, sharding)
-                draft_token_ids = self._create_dummy_tensor(
-                    (num_logits, ), jnp.int32, dp_sharding)
+            valid_num_reqs = [
+                num_reqs for num_reqs in self.runner.num_reqs_paddings
+                if not self._should_skip_padding_combination(
+                    num_logits, num_reqs, only_equal=False)
+            ]
+            if not valid_num_reqs:
+                continue
+
+            target_probs = self._create_dummy_tensor((num_logits, vocab_size),
+                                                     logits_dtype, sharding)
+            draft_token_ids = self._create_dummy_tensor((num_logits, ),
+                                                        jnp.int32, dp_sharding)
+            for num_reqs in valid_num_reqs:
                 num_draft_tokens = self._create_dummy_tensor(
                     (num_reqs, ), jnp.int32, dp_sharding)
                 bonus_token_ids = self._create_dummy_tensor((num_reqs, ),
@@ -1683,6 +1704,9 @@ class CompilationManager:
                             needs_top_k=meta.needs_top_k,
                             needs_top_p=meta.needs_top_p,
                         )
+
+            self._flush_compilations()
+            del target_probs, draft_token_ids
 
     def _precompile_eagle3_helpers(self) -> None:
         logger.info(

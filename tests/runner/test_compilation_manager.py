@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -547,30 +548,37 @@ class TestSpecDecodePrecompileReleasesDummyInputs:
         return manager
 
     def _sizes_pending_at_once(self, manager, precompile, size_kwarg):
-        """Runs `precompile`. Returns the sizes it added tasks for and, for
-        each task, how many distinct sizes were waiting for a flush."""
-        pending, seen, counts = [], set(), []
+        """Runs `precompile`. Returns the seen sizes, pending distinct-size
+        counts per task, tasks flushed per flush call, and any tasks left
+        unflushed when `precompile` returns."""
+        pending, seen, counts, flush_sizes = [], set(), [], []
 
         def run_compilation(_name, _fn, *_args, **kwargs):
             pending.append(kwargs[size_kwarg])
             seen.add(kwargs[size_kwarg])
             counts.append(len(set(pending)))
 
+        def flush():
+            flush_sizes.append(len(pending))
+            pending.clear()
+
         manager._run_compilation = run_compilation
-        manager._flush_compilations = pending.clear
+        manager._flush_compilations = flush
         precompile()
-        return seen, counts
+        return seen, counts, flush_sizes, pending
 
     @pytest.mark.parametrize("helper", FULL_VOCAB_HELPERS[:3])
     def test_one_logits_size_pending_at_a_time(self, helper):
         manager = self._make_manager()
 
-        seen, counts = self._sizes_pending_at_once(manager,
-                                                   getattr(manager, helper),
-                                                   "num_logits")
+        seen, counts, flush_sizes, pending = self._sizes_pending_at_once(
+            manager, getattr(manager, helper), "num_logits")
 
         assert seen == {8, 16, 32}
         assert max(counts) == 1
+        assert pending == []
+        assert len(flush_sizes) == 3
+        assert all(n > 0 for n in flush_sizes)
 
     def test_select_from_array_one_array_size_pending_at_a_time(self):
         manager = self._make_manager()
@@ -583,11 +591,87 @@ class TestSpecDecodePrecompileReleasesDummyInputs:
                 hidden_dim=256,
                 compile_only=False)
 
-        seen, counts = self._sizes_pending_at_once(manager, precompile,
-                                                   "array_size")
+        seen, counts, flush_sizes, pending = self._sizes_pending_at_once(
+            manager, precompile, "array_size")
 
         assert seen == {8, 16, 32}
         assert max(counts) == 1
+        assert pending == []
+        assert len(flush_sizes) == 3
+        assert all(n > 0 for n in flush_sizes)
+
+    def test_select_from_array_spec_decode_flushes_every_size_without_empty_flushes(
+            self):
+        manager = self._make_manager()
+
+        seen, counts, flush_sizes, pending = self._sizes_pending_at_once(
+            manager, manager._precompile_select_from_array_spec_decode,
+            "array_size")
+
+        assert seen == {8, 16, 32}
+        assert max(counts) == 1
+        assert pending == []
+        assert len(flush_sizes) == 6
+        assert all(n > 0 for n in flush_sizes)
+
+    @pytest.mark.parametrize(
+        "helper,logits_arg_idx,size_kwarg",
+        [
+            ("_precompile_rejection_sampler", 3, "num_logits"),
+            ("_precompile_process_and_extend_logits", 1, "num_logits"),
+            ("_precompile_extend_logits_simple", 0, "num_logits"),
+            ("_precompile_select_from_array_spec_decode", 0, "array_size"),
+        ],
+    )
+    def test_reuses_and_releases_full_vocab_arrays_per_logits_size(
+            self, helper, logits_arg_idx, size_kwarg):
+        manager = self._make_manager()
+        vocab_size = manager.runner.vocab_size
+        orig_create_dummy_tensor = manager._create_dummy_tensor
+        pending_args = []
+        live_this_flush = []
+        flushed_refs = []
+        logits_ids_by_group = {}
+        calls_by_group = {}
+
+        class _DummyFullVocabTensor:
+
+            def __init__(self, shape):
+                self.shape = shape
+
+        def create_dummy_tensor(shape, dtype, sharding=None):
+            if len(shape) == 2 and shape[1] == vocab_size:
+                assert all(ref() is None for ref in flushed_refs), (
+                    "Previous logits size's full-vocab array is still live "
+                    "when allocating the next size.")
+                tensor = _DummyFullVocabTensor(shape)
+                live_this_flush.append(weakref.ref(tensor))
+                return tensor
+            return orig_create_dummy_tensor(shape, dtype, sharding=sharding)
+
+        def run_compilation(name, _fn, *args, **kwargs):
+            pending_args.append(args)
+            key = (name, kwargs[size_kwarg])
+            logits_ids_by_group.setdefault(key,
+                                           set()).add(id(args[logits_arg_idx]))
+            calls_by_group[key] = calls_by_group.get(key, 0) + 1
+
+        def flush():
+            pending_args.clear()
+            flushed_refs.extend(live_this_flush)
+            live_this_flush.clear()
+
+        manager._create_dummy_tensor = create_dummy_tensor
+        manager._run_compilation = run_compilation
+        manager._flush_compilations = flush
+
+        getattr(manager, helper)()
+
+        assert all(ref() is None for ref in flushed_refs)
+        assert max(calls_by_group.values()) >= 2
+        # Each (compilation_name, logits_size) group reuses one array across
+        # every num_reqs / indices_count padding.
+        assert all(len(ids) == 1 for ids in logits_ids_by_group.values())
 
     def test_select_from_array_compile_only_does_not_flush(self):
         # Compile-only tasks hold shapes, not arrays, so there is nothing to
@@ -605,7 +689,8 @@ class TestSpecDecodePrecompileReleasesDummyInputs:
 
         manager._flush_compilations.assert_not_called()
 
-    def test_flushes_after_each_full_vocab_helper(self):
+    def test_speculative_decoding_flushes_token_helpers_before_full_vocab_helpers(
+            self):
         manager = self._make_manager()
         events = []
         for helper in self.FULL_VOCAB_HELPERS + [
@@ -619,5 +704,12 @@ class TestSpecDecodePrecompileReleasesDummyInputs:
 
         manager._precompile_speculative_decoding()
 
-        for helper in self.FULL_VOCAB_HELPERS:
-            assert events[events.index(helper) + 1] == "flush"
+        assert events == [
+            "_precompile_rejection_sampler",
+            "_precompile_extract_last_sampled_tokens",
+            "_precompile_extract_draft_token_ids",
+            "flush",
+            "_precompile_process_and_extend_logits",
+            "_precompile_extend_logits_simple",
+            "_precompile_select_from_array_spec_decode",
+        ]
