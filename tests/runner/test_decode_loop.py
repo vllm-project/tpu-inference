@@ -1014,8 +1014,9 @@ def test_continue_decode_expert_shape_in_jit():
 
 def _run_recording_attention_seq_lens(skip_finished_rows_kv):
     """2 rows, 5 steps: row 0 samples EOS at position 2, row 1 never. The
-    stub model stores the attention seq_lens of each step in the KV cache, so
-    the returned cache holds those of the last step."""
+    stub model stores each step's attention seq_lens in the KV caches: the
+    per-layer metadata's in the first and the shared metadata's (which vLLM
+    models read) in the second, so the returned caches hold the last step's."""
     batch_size = 2
     eos_at = jnp.array([2, -1], dtype=jnp.int32)
     init_state = TpuSamplingState(
@@ -1037,7 +1038,10 @@ def _run_recording_attention_seq_lens(skip_finished_rows_kv):
         hidden_states = attn_metadata.input_positions.astype(jnp.float32)[:,
                                                                           None,
                                                                           None]
-        return [attn_metadata.seq_lens], hidden_states, None, None
+        return ([
+            attn_metadata.seq_lens,
+            kwargs["shared_attention_metadata"].seq_lens
+        ], hidden_states, None, None)
 
     def mock_compute_logits_fn(state, hidden_states, _):
         logits = jnp.zeros((batch_size, 100))
@@ -1053,7 +1057,9 @@ def _run_recording_attention_seq_lens(skip_finished_rows_kv):
         compute_logits_fn=mock_compute_logits_fn,
         sample_fn=mock_sample_fn,
         init_state=init_state,
-        kv_caches=[jnp.zeros((batch_size, ), dtype=jnp.int32)],
+        kv_caches=[
+            jnp.zeros((batch_size, ), dtype=jnp.int32) for _ in range(2)
+        ],
         max_decode_steps=5,
         static_max_decode_steps=5,
         eos_token_id=(99, ),
@@ -1074,9 +1080,11 @@ def test_continue_decode_finished_rows_skip_kv():
     tokens_on, kv_on, state_on, _, _, _ = (
         _run_recording_attention_seq_lens(True))
 
-    # Last step: row 0 finished at step 2, row 1 is at seq_len 5.
-    np.testing.assert_array_equal(kv_off[0], [3, 5])
-    np.testing.assert_array_equal(kv_on[0], [1, 5])
+    # Last step: row 0 finished at step 2, row 1 is at seq_len 5. Both the
+    # per-layer and the shared attention metadata carry the clamp.
+    for recorded in (0, 1):
+        np.testing.assert_array_equal(kv_off[recorded], [3, 5])
+        np.testing.assert_array_equal(kv_on[recorded], [1, 5])
     np.testing.assert_array_equal(tokens_on, tokens_off)
     np.testing.assert_array_equal(state_on.attn_metadata.seq_lens,
                                   state_off.attn_metadata.seq_lens)
