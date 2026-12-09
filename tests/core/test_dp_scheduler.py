@@ -2608,7 +2608,7 @@ def _rank_scheduler_cls(base, running=(), connector=None):
             self.scheduler_config = SimpleNamespace(
                 max_num_inflight_kv_loads=1, max_async_kv_loads_per_step=None)
             self.spec_decode_metrics_level = "none"
-            self.log_stats = False
+            self.collect_stats = False
 
     return _RankScheduler
 
