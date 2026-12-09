@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import jax
@@ -20,6 +21,7 @@ import numpy as np
 import pytest
 from flax.typing import PRNGKey
 from jax.sharding import Mesh
+from transformers import Qwen2Config
 from vllm.config import ModelConfig, set_current_vllm_config
 from vllm.model_executor.model_loader import LoadConfig, get_model_loader
 
@@ -193,59 +195,39 @@ class TestQwen2ForCausalLM:
         assert logits.shape == (1, hf_config.vocab_size)
 
 
-class TestQwen2HiddenSizeResolution:
-    """Regression tests for the untied-embedding lm_head hidden_size resolution.
+class TestQwen2UntiedLmHead:
+    """lm_head construction when the embeddings are not tied.
 
-    Qwen2ForCausalLM.__init__ must resolve the language hidden_size without
-    eagerly touching `.text_config`, which does not exist on a plain Qwen2Config
-    (untied-embedding Qwen2.5-7B/14B/32B). See qwen2.py lm_head init.
+    These build the real Qwen2ForCausalLM with the decoder and lm_head layers
+    mocked, so they check how __init__ reads the lm_head hidden size.
     """
 
     @staticmethod
-    def _resolve_hidden_size(hf_config):
-        # Mirror of the resolution idiom in Qwen2ForCausalLM.__init__ and
-        # Qwen2Model: resolve the language config first, then read hidden_size.
-        lang_config = getattr(hf_config, 'text_config', hf_config)
-        return lang_config.hidden_size
+    def _lm_head_kwargs(hf_config, rng, mesh):
+        vllm_config = MagicMock()
+        vllm_config.model_config.hf_config = hf_config
+        vllm_config.model_config.get_vocab_size.return_value = 128
+        vllm_config.model_config.dtype = jnp.bfloat16
+        with patch("tpu_inference.models.jax.qwen2.Qwen2Model"), \
+                patch("tpu_inference.models.jax.qwen2.JaxLmHead") as lm_head:
+            Qwen2ForCausalLM(vllm_config, rng, mesh)
+        lm_head.assert_called_once()
+        return lm_head.call_args.kwargs
 
-    def test_plain_config_without_text_config(self):
-        """Plain Qwen2Config (untied embeddings) has hidden_size, no text_config."""
+    def test_plain_config(self, rng, mesh):
+        # A plain Qwen2Config (e.g. Qwen2.5-7B) has no `text_config`.
+        hf_config = Qwen2Config(hidden_size=64,
+                                vocab_size=128,
+                                tie_word_embeddings=False)
+        assert not hasattr(hf_config, "text_config")
+        kwargs = self._lm_head_kwargs(hf_config, rng, mesh)
+        assert kwargs["hidden_size"] == 64
+        assert kwargs["vocab_size"] == 128
 
-        class PlainConfig:
-            hidden_size = 3584  # Qwen2.5-7B
-
-        assert self._resolve_hidden_size(PlainConfig()) == 3584
-
-    def test_vl_config_with_text_config(self):
-        """VL config nests language attrs under text_config (transformers v5)."""
-
-        class TextConfig:
-            hidden_size = 8192  # Qwen2.5-VL-72B language tower
-
-        class VLConfig:
-            text_config = TextConfig()
-
-        assert self._resolve_hidden_size(VLConfig()) == 8192
-
-    def test_plain_config_never_dereferences_text_config(self):
-        """Regression: the buggy idiom
-            getattr(cfg, 'hidden_size', cfg.text_config.hidden_size)
-        evaluates the default eagerly, so cfg.text_config is dereferenced even
-        when hidden_size exists -> AttributeError on untied Qwen2.5 checkpoints
-        (Qwen2.5-7B/14B/32B), whose plain Qwen2Config has no `.text_config`.
-        """
-
-        class PlainQwen2Config:
-            # Plain Qwen2Config: has hidden_size, NO text_config attribute.
-            hidden_size = 3584  # Qwen2.5-7B
-
-        cfg = PlainQwen2Config()
-
-        # The fixed idiom resolves via the top-level hidden_size and never
-        # touches the absent text_config.
-        assert self._resolve_hidden_size(cfg) == 3584
-
-        # The old idiom eagerly evaluated cfg.text_config.hidden_size as the
-        # getattr default and raised AttributeError -- the exact load failure.
-        with pytest.raises(AttributeError):
-            getattr(cfg, 'hidden_size', cfg.text_config.hidden_size)
+    def test_nested_text_config(self, rng, mesh):
+        # Configs that nest the language attributes under `text_config`.
+        hf_config = SimpleNamespace(
+            tie_word_embeddings=False,
+            text_config=SimpleNamespace(hidden_size=96))
+        kwargs = self._lm_head_kwargs(hf_config, rng, mesh)
+        assert kwargs["hidden_size"] == 96
