@@ -163,11 +163,21 @@ class CompilationManager:
         log_name = f"{name} --> {_describe_signature(kwargs)}"
         logger.info(f"Precompile {log_name}")
         # Unwrap functools.partial so the underlying jit's static_argnums are
-        # respected.
+        # respected, and resolve wrapper callables that expose `_resolve_jit`
+        # (e.g., flax_nnx `wrapped_model_fn` / `run_embed_input_ids`) so they
+        # enter parallel AOT instead of falling back to serial warmup.
         while isinstance(fn, functools.partial):
             args = fn.args + args
             call_kwargs = {**fn.keywords, **call_kwargs}
             fn = fn.func
+
+        resolve_jit = getattr(fn, "_resolve_jit", None)
+        if resolve_jit is not None:
+            fn, args, call_kwargs = resolve_jit(*args, **call_kwargs)
+            while isinstance(fn, functools.partial):
+                args = fn.args + args
+                call_kwargs = {**fn.keywords, **call_kwargs}
+                fn = fn.func
 
         is_jit = hasattr(fn, 'lower')
 
@@ -922,42 +932,44 @@ class CompilationManager:
 
                     inputs_embeds = self._create_dummy_tensor(
                         (num_tokens, h_size), dtype, sharding=sharding)
-                if self.runner.uses_mrope:
-                    mrope_sharding = NamedSharding(
-                        self.runner.mesh,
-                        PartitionSpec(None, ShardingAxisName.ATTN_DATA))
-                    positions = self._create_dummy_tensor(
-                        (3, num_tokens), jnp.int32, sharding=mrope_sharding)
-                else:
-                    positions = self._create_dummy_tensor(
-                        (num_tokens, ), jnp.int32, sharding=input_sharding)
-                is_first_rank = self.runner.is_first_rank
-                is_last_rank = self.runner.is_last_rank
-                if not is_first_rank:
-                    hidden_states = self._create_dummy_tensor(
-                        (num_tokens, hidden_size),
-                        jnp.bfloat16,
-                        sharding=sharding)
-                    residual = self._create_dummy_tensor(
-                        (num_tokens, hidden_size),
-                        jnp.bfloat16,
-                        sharding=sharding)
-                    intermediate_tensors = JaxIntermediateTensors(
-                        tensors={
-                            "hidden_states": hidden_states,
-                            "residual": residual
-                        })
-                else:
-                    intermediate_tensors = None
-                self._precompile_backbone_helper(
-                    f"worker{self.runner.rank} backbone with embeds",
-                    input_ids=None,
-                    positions=positions,
-                    inputs_embeds=inputs_embeds,
-                    intermediate_tensors=intermediate_tensors,
-                    is_first_rank=is_first_rank,
-                    is_last_rank=is_last_rank,
-                    num_reqs=num_reqs)
+                    if self.runner.uses_mrope:
+                        mrope_sharding = NamedSharding(
+                            self.runner.mesh,
+                            PartitionSpec(None, ShardingAxisName.ATTN_DATA))
+                        positions = self._create_dummy_tensor(
+                            (3, num_tokens),
+                            jnp.int32,
+                            sharding=mrope_sharding)
+                    else:
+                        positions = self._create_dummy_tensor(
+                            (num_tokens, ), jnp.int32, sharding=input_sharding)
+                    is_first_rank = self.runner.is_first_rank
+                    is_last_rank = self.runner.is_last_rank
+                    if not is_first_rank:
+                        hidden_states = self._create_dummy_tensor(
+                            (num_tokens, hidden_size),
+                            jnp.bfloat16,
+                            sharding=sharding)
+                        residual = self._create_dummy_tensor(
+                            (num_tokens, hidden_size),
+                            jnp.bfloat16,
+                            sharding=sharding)
+                        intermediate_tensors = JaxIntermediateTensors(
+                            tensors={
+                                "hidden_states": hidden_states,
+                                "residual": residual
+                            })
+                    else:
+                        intermediate_tensors = None
+                    self._precompile_backbone_helper(
+                        f"worker{self.runner.rank} backbone with embeds",
+                        input_ids=None,
+                        positions=positions,
+                        inputs_embeds=inputs_embeds,
+                        intermediate_tensors=intermediate_tensors,
+                        is_first_rank=is_first_rank,
+                        is_last_rank=is_last_rank,
+                        num_reqs=num_reqs)
 
     def _get_logits_dtype(self) -> jnp.dtype:
         cached = getattr(self, "_logits_dtype", None)
