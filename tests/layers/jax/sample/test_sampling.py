@@ -14,6 +14,7 @@
 
 import dataclasses
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest import mock
 
 # /home/pooyam/tpu_inference/tests/models/jax/layers/test_sampling.py
@@ -525,6 +526,7 @@ class TestProcessedLogprobs:
         top_k=0,
         top_p=1.0,
         do_sampling=True,
+        logprobs=True,
     ):
         """Helper to build a TPUSupportedSamplingMetadata for testing."""
         return TPUSupportedSamplingMetadata(
@@ -535,52 +537,78 @@ class TestProcessedLogprobs:
             top_p=jnp.full((batch_size, ), top_p, dtype=jnp.float32),
             _cache_collision_dummy=None,
             do_sampling=do_sampling,
-            logprobs=True,
+            logprobs=logprobs,
         )
 
     @staticmethod
-    def _dp_tp_mesh():
+    def _local_dp_mesh():
+        """A mesh of this process's devices with DP > 1: TP = 2 when there
+        are at least 4 devices, else TP = 1."""
         devices = jax.devices()
-        if len(devices) < 4 or len(devices) % 2:
-            pytest.skip("Requires >= 4 devices (even) for DP > 1 with TP = 2")
+        if len(devices) < 2 or len(devices) % 2:
+            pytest.skip("Requires an even number (>= 2) of devices for DP > 1")
+        tp = 2 if len(devices) >= 4 else 1
         return Mesh(
-            np.array(devices).reshape(len(devices) // 2, 2), ("data", "model"))
+            np.array(devices).reshape(len(devices) // tp, tp),
+            ("data", "model"))
+
+    @staticmethod
+    def _fake_mesh(data, model, multi_process=False):
+        return SimpleNamespace(shape=dict(data=data, model=model),
+                               is_multi_process=multi_process)
 
     def test_sampled_tokens_spec(self):
-        mesh = self._dp_tp_mesh()
-        dp = mesh.shape["data"]
+        # Device-free: the spec reads only the mesh's axis sizes and whether
+        # the mesh spans other processes.
         spec = sampling._sampled_tokens_spec
-        assert spec(mesh, ("data", ), 4 * dp, True) == P(("data", ))
-        # Greedy steps, no data axis and an uneven batch stay replicated.
-        assert spec(mesh, ("data", ), 4 * dp, False) == P()
-        assert spec(mesh, (), 4 * dp, True) == P()
-        assert spec(mesh, ("data", ), 4 * dp + 1, True) == P()
+        mesh = self._fake_mesh(4, 2)
+        sharded = dict(do_sampling=True, logprobs=False, shard_tokens=True)
+        assert spec(mesh, ("data", ), 16, **sharded) == P(("data", ))
+        # The caller did not opt in, the step is greedy, or logprobs are
+        # gathered from the tokens: replicated.
+        assert spec(mesh, ("data", ), 16, **dict(sharded,
+                                                 shard_tokens=False)) == P()
+        assert spec(mesh, ("data", ), 16, **dict(sharded,
+                                                 do_sampling=False)) == P()
+        assert spec(mesh, ("data", ), 16, **dict(sharded,
+                                                 logprobs=True)) == P()
+        # No data axis, an uneven batch, or a single data shard: replicated.
+        assert spec(mesh, (), 16, **sharded) == P()
+        assert spec(mesh, ("data", ), 17, **sharded) == P()
+        assert spec(self._fake_mesh(1, 8), ("data", ), 16, **sharded) == P()
         # A mesh with other processes' devices stays replicated, so that the
         # host can fetch the tokens.
-        with mock.patch.object(type(mesh),
-                               "is_multi_process",
-                               new_callable=mock.PropertyMock,
-                               return_value=True):
-            assert spec(mesh, ("data", ), 4 * dp, True) == P()
+        assert spec(self._fake_mesh(4, 2, multi_process=True), ("data", ), 16,
+                    **sharded) == P()
 
-    @pytest.mark.parametrize("do_sampling", [True, False])
-    def test_sample_keeps_tokens_data_sharded_on_a_local_mesh(
-            self, do_sampling):
-        mesh = self._dp_tp_mesh()
+    @pytest.mark.parametrize(
+        "do_sampling, logprobs, shard_tokens, expect_sharded",
+        [
+            (True, False, True, True),
+            # The default: the caller did not opt in.
+            (True, False, False, False),
+            # Logprobs are gathered from the tokens.
+            (True, True, True, False),
+            # Greedy.
+            (False, False, True, False),
+        ])
+    def test_sample_token_layout_on_a_local_mesh(self, do_sampling, logprobs,
+                                                 shard_tokens, expect_sharded):
+        mesh = self._local_dp_mesh()
         batch_size = mesh.shape["data"] * 4
         logits = jax.random.normal(jax.random.key(3), (batch_size, 512),
                                    dtype=jnp.float32)
         metadata = self._make_sampling_metadata(
             batch_size,
             temperature=0.7 if do_sampling else 0.0,
-            do_sampling=do_sampling)
-        tokens, _ = sample(jax.random.key(5), mesh, logits, metadata)
+            do_sampling=do_sampling,
+            logprobs=logprobs)
+        kwargs = {"shard_tokens": True} if shard_tokens else {}
+        tokens, _ = sample(jax.random.key(5), mesh, logits, metadata, **kwargs)
 
-        if do_sampling:
-            expected = NamedSharding(mesh, P(("data", )))
-        else:
-            expected = NamedSharding(mesh, P())
-        assert tokens.sharding.is_equivalent_to(expected, tokens.ndim)
+        expected = P(("data", )) if expect_sharded else P()
+        assert tokens.sharding.is_equivalent_to(NamedSharding(mesh, expected),
+                                                tokens.ndim)
         assert tokens.is_fully_addressable
         # The layout does not change the values: the same draw on one device.
         single = Mesh(
@@ -588,6 +616,21 @@ class TestProcessedLogprobs:
         reference, _ = sample(jax.random.key(5), single, logits, metadata)
         np.testing.assert_array_equal(np.asarray(tokens),
                                       np.asarray(reference))
+
+    def test_decode_loop_sampler_keeps_tokens_sharded(self):
+        """The fused decode loop consumes the tokens inside its own jit, so
+        its sampler opts in."""
+        from tpu_inference.runner import decode_loop
+        mesh = self._local_dp_mesh()
+        batch_size = mesh.shape["data"] * 4
+        logits = jax.random.normal(jax.random.key(3), (batch_size, 512),
+                                   dtype=jnp.float32)
+        metadata = self._make_sampling_metadata(batch_size, logprobs=False)
+        tokens, _ = jax.jit(decode_loop._sample_in_loop,
+                            static_argnums=(1, ))(jax.random.key(5), mesh,
+                                                  logits, metadata)
+        assert tokens.sharding.is_equivalent_to(
+            NamedSharding(mesh, P(("data", ))), tokens.ndim)
 
     @staticmethod
     def _get_fake_mesh():

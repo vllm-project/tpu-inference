@@ -456,7 +456,7 @@ def _distributed_topk_sample(
 
 
 @jax.jit(
-    static_argnames=["mesh", "allow_distributed_sampling"],
+    static_argnames=["mesh", "allow_distributed_sampling", "shard_tokens"],
     compiler_options=get_sampling_compiler_options(),
 )
 def sample(
@@ -465,6 +465,7 @@ def sample(
     logits: jax.Array,
     tpu_sampling_metadata: TPUSupportedSamplingMetadata,
     allow_distributed_sampling: bool = True,
+    shard_tokens: bool = False,
 ) -> jax.Array:
     # (B, vocab_size)
     if tpu_sampling_metadata._cache_collision_dummy is not None:
@@ -537,15 +538,21 @@ def sample(
             )
         else:
             ret_tokens, ret_logits = sample_full_vocab(None)
-    out_spec = _sampled_tokens_spec(mesh, batch_data_axes, ret_tokens.shape[0],
-                                    tpu_sampling_metadata.do_sampling)
+    out_spec = _sampled_tokens_spec(
+        mesh,
+        batch_data_axes,
+        ret_tokens.shape[0],
+        do_sampling=tpu_sampling_metadata.do_sampling,
+        logprobs=tpu_sampling_metadata.logprobs,
+        shard_tokens=shard_tokens)
     next_tokens = jax.lax.with_sharding_constraint(
         ret_tokens, NamedSharding(mesh, out_spec))
     return next_tokens, ret_logits
 
 
 def _sampled_tokens_spec(mesh: Mesh, batch_data_axes: tuple[str, ...],
-                         batch_size: int, do_sampling: bool) -> P:
+                         batch_size: int, *, do_sampling: bool, logprobs: bool,
+                         shard_tokens: bool) -> P:
     """Partition spec of the tokens returned by `sample`.
 
     Replicated by default, so that in a multi-controller jax setup (i.e. Ray
@@ -553,16 +560,24 @@ def _sampled_tokens_spec(mesh: Mesh, batch_data_axes: tuple[str, ...],
     RuntimeError: Fetching value for `jax.Array` that spans non-addressable
     (non process local) devices is not possible.
 
-    On a mesh whose devices all belong to this process, fetching a fully
-    addressable sharded array is legal. There, when sampling (that branch
-    shards the logits' batch dim over the data axes) and the batch splits
-    evenly, the tokens keep the batch sharding instead of being replicated
-    every step.
+    Outside `sample`, the logprobs gather and the rejection sampler are
+    warmed up with replicated tokens, and the async-scheduling token
+    substitution reshards them to replicated. So only a caller whose
+    consumers take any layout passes `shard_tokens`: the fused decode loop,
+    and the runner without speculative decoding or async scheduling.
+
+    Then, on a mesh whose devices all belong to this process (fetching a
+    fully addressable sharded array is legal), the tokens keep the batch
+    sharding instead of being replicated every step, when the step samples
+    (that branch shards the logits' batch dim over the data axes), no
+    logprobs are gathered from them, and the batch splits evenly over more
+    than one data shard.
     """
-    if not do_sampling or mesh.is_multi_process or not batch_data_axes:
+    if (not shard_tokens or not do_sampling or logprobs
+            or mesh.is_multi_process or not batch_data_axes):
         return P()
     data_size = math.prod(mesh.shape[axis] for axis in batch_data_axes)
-    if batch_size % data_size:
+    if data_size == 1 or batch_size % data_size:
         return P()
     return P(batch_data_axes)
 

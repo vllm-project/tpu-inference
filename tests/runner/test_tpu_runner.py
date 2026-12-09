@@ -2403,3 +2403,19 @@ def test_init_phased_profiling_enabled_without_dir_warns(monkeypatch):
     assert runner.phased_profiling_dir == ""
     assert runner.phase_based_profiler is None
     assert "no profile directory was specified" in log_stream.getvalue()
+
+
+@pytest.mark.parametrize("speculative, async_scheduling, expected", [
+    (False, False, True),
+    (True, False, False),
+    (False, True, False),
+])
+def test_shard_sampled_tokens(speculative, async_scheduling, expected):
+    """Sampled tokens stay sharded only when no consumer needs them
+    replicated: the rejection sampler (speculative decoding) and the
+    async-scheduling token substitution are warmed up with replicated tokens.
+    """
+    runner = SimpleNamespace(
+        speculative_config=object() if speculative else None,
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling))
+    assert TPUModelRunner.shard_sampled_tokens.fget(runner) is expected

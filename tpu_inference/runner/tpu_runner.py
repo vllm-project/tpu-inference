@@ -2036,6 +2036,19 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             min_remaining = min(min_remaining, int(np.min(steps_to_boundary)))
         return min_remaining
 
+    @property
+    def shard_sampled_tokens(self) -> bool:
+        """Whether `sample` may keep its tokens sharded over the data axes.
+
+        Not with speculative decoding, whose rejection sampler is warmed up
+        with replicated tokens, nor with async scheduling, which reshards the
+        tokens to replicated for the next step's inputs, so the collective
+        would only move there. Warmup and serving both pass this to `sample`,
+        so they compile the same program.
+        """
+        return (not self.speculative_config
+                and not self.scheduler_config.async_scheduling)
+
     def _can_use_continue_decode(
             self, scheduler_output: "VllmSchedulerOutput") -> bool:
         if self.enable_continue_decode is not True:
@@ -2320,6 +2333,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     logits,
                     tpu_sampling_metadata,
                     allow_distributed_sampling=allow_distributed_sampling,
+                    shard_tokens=self.shard_sampled_tokens,
                 )
         else:
             if tpu_sampling_metadata.do_sampling:
