@@ -149,11 +149,15 @@ def finished_rows_can_skip_kv(vllm_config: Any, mesh: Any) -> bool:
     slot after its last token. Neither slot is read again, which holds when no
     page is shared between requests and only the per-sequence attention
     kernel reads this metadata, so this is False when any of these is on:
-    prefix caching, speculative decoding, prefill or decode context
-    parallelism, the batched RPA kernel, or a hybrid (linear attention) model.
+    prefix caching, a KV connector (`kv_transfer_config`, which may save or
+    send the overwritten slot), speculative decoding, prefill or decode
+    context parallelism, the batched RPA kernel, or a hybrid (linear
+    attention) model.
     """
     cache_config = getattr(vllm_config, "cache_config", None)
     if getattr(cache_config, "enable_prefix_caching", True) is not False:
+        return False
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
         return False
     if getattr(vllm_config, "speculative_config", None) is not None:
         return False

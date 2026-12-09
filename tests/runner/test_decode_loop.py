@@ -1104,11 +1104,13 @@ def test_finished_rows_attention_seq_lens(dp_size, pad_len):
 
 
 def _skip_kv_config(prefix_caching=False,
+                    kv_transfer=False,
                     speculative=False,
                     prefill_cp_size=1,
                     hybrid=False):
     return SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
+        kv_transfer_config=object() if kv_transfer else None,
         speculative_config=object() if speculative else None,
         sharding_config=SimpleNamespace(prefill_cp_size=prefill_cp_size),
         model_config=SimpleNamespace(is_hybrid=hybrid),
@@ -1121,6 +1123,8 @@ def test_finished_rows_can_skip_kv():
     assert can_skip(_skip_kv_config(), mesh)
     assert not can_skip(_skip_kv_config(prefix_caching=True), mesh)
     assert not can_skip(_skip_kv_config(prefix_caching=None), mesh)
+    # A KV connector may save or send the slot the pad KV overwrites.
+    assert not can_skip(_skip_kv_config(kv_transfer=True), mesh)
     assert not can_skip(_skip_kv_config(speculative=True), mesh)
     assert not can_skip(_skip_kv_config(prefill_cp_size=2), mesh)
     assert not can_skip(_skip_kv_config(hybrid=True), mesh)
