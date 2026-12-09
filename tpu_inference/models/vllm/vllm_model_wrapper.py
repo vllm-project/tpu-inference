@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import contextvars
 import copy
+import functools
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
 from functools import partial
 from typing import Any, List, Optional, Tuple
@@ -75,6 +78,228 @@ from tpu_inference.runner.mm_encoder_jit_manager import (
     MMEncoderJITManager, maybe_create_mm_encoder_jit_manager)
 
 logger = init_logger(__name__)
+
+
+_GQA_HEAD_PADDING_HF_TEXT_CONFIG: contextvars.ContextVar[Optional[Any]] = (
+    contextvars.ContextVar(
+        "tpu_gqa_head_padding_hf_text_config",
+        default=None,
+    ))
+
+
+def _get_gqa_padding_spec(
+    hf_text_cfg: Optional[Any] = None,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Returns ``(orig_heads, padded_heads, num_kv_heads, head_dim)`` when GQA
+    head padding is active for ``hf_text_cfg`` (or the active load context).
+    """
+    if hf_text_cfg is None:
+        hf_text_cfg = _GQA_HEAD_PADDING_HF_TEXT_CONFIG.get()
+    if hf_text_cfg is None:
+        return None
+    orig_heads = getattr(hf_text_cfg, "_unpadded_num_attention_heads", None)
+    if orig_heads is None:
+        return None
+    padded_heads = getattr(hf_text_cfg, "num_attention_heads", None)
+    num_kv_heads = getattr(hf_text_cfg, "num_key_value_heads", None)
+    head_dim = getattr(hf_text_cfg, "head_dim", None)
+    if (isinstance(orig_heads, int) and isinstance(padded_heads, int)
+            and isinstance(num_kv_heads, int) and isinstance(head_dim, int)
+            and orig_heads > 0 and num_kv_heads > 0 and head_dim > 0
+            and padded_heads > orig_heads and orig_heads % num_kv_heads == 0
+            and padded_heads % num_kv_heads == 0):
+        return (int(orig_heads), int(padded_heads), int(num_kv_heads),
+                int(head_dim))
+    return None
+
+
+def _zero_pad_gqa_heads(
+    tensor: torch.Tensor,
+    *,
+    num_kv_heads: int,
+    orig_num_heads: int,
+    padded_num_heads: int,
+    head_dim: int,
+    dim: int,
+) -> torch.Tensor:
+    """Zero-pads query heads per KV group along ``dim`` of ``tensor``."""
+    orig_q_per_kv = orig_num_heads // num_kv_heads
+    padded_q_per_kv = padded_num_heads // num_kv_heads
+    extra_q_per_kv = padded_q_per_kv - orig_q_per_kv
+    dim = dim % tensor.ndim
+    prefix_shape = tensor.shape[:dim]
+    suffix_shape = tensor.shape[dim + 1:]
+    grouped = tensor.reshape(
+        *prefix_shape,
+        num_kv_heads,
+        orig_q_per_kv,
+        head_dim,
+        *suffix_shape,
+    )
+    pad = torch.zeros(
+        (
+            *prefix_shape,
+            num_kv_heads,
+            extra_q_per_kv,
+            head_dim,
+            *suffix_shape,
+        ),
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )
+    padded = torch.cat([grouped, pad], dim=dim + 1)
+    return padded.reshape(
+        *prefix_shape,
+        padded_num_heads * head_dim,
+        *suffix_shape,
+    )
+
+
+def _pad_qkv_loaded_weight(
+    layer: Any,
+    loaded_weight: torch.Tensor,
+    loaded_shard_id: Optional[str] = None,
+    hf_text_cfg: Optional[Any] = None,
+) -> torch.Tensor:
+    """Zero-pads query heads per KV group in QKVParallelLinear when GQA heads are padded."""
+    spec = _get_gqa_padding_spec(hf_text_cfg)
+    if spec is None:
+        return loaded_weight
+    orig_heads, padded_heads, num_kv_heads, head_dim = spec
+    total_heads = getattr(layer, "total_num_heads", None)
+    if total_heads is None:
+        total_heads = getattr(layer, "num_heads", 0)
+    total_kv_heads = getattr(layer, "total_num_kv_heads", None)
+    if total_kv_heads is None:
+        total_kv_heads = getattr(layer, "num_kv_heads", 0)
+    layer_head_size = getattr(layer, "head_size", 0)
+    if (not isinstance(total_heads, int)
+            or not isinstance(total_kv_heads, int)
+            or not isinstance(layer_head_size, int)
+            or int(total_heads) != padded_heads
+            or int(total_kv_heads) != num_kv_heads
+            or int(layer_head_size) != head_dim):
+        return loaded_weight
+
+    if loaded_shard_id is None:
+        orig_q_size = orig_heads * head_dim
+        kv_size = num_kv_heads * head_dim
+        if loaded_weight.shape[0] == orig_q_size + 2 * kv_size:
+            raise ValueError(
+                "TPU_PAD_GQA_HEADS=1 does not support fused QKV checkpoints "
+                "(loaded_shard_id=None) where Q, K, and V are packed into a "
+                "single tensor. Disable TPU_PAD_GQA_HEADS for this model.")
+        return loaded_weight
+
+    if loaded_shard_id == "q" and loaded_weight.ndim in (1, 2):
+        orig_q_size = orig_heads * head_dim
+        if loaded_weight.shape[0] == orig_q_size:
+            return _zero_pad_gqa_heads(
+                loaded_weight,
+                num_kv_heads=num_kv_heads,
+                orig_num_heads=orig_heads,
+                padded_num_heads=padded_heads,
+                head_dim=head_dim,
+                dim=0,
+            )
+    return loaded_weight
+
+
+def _pad_row_loaded_weight(
+    param: torch.Tensor,
+    loaded_weight: torch.Tensor,
+    hf_text_cfg: Optional[Any] = None,
+) -> torch.Tensor:
+    """Zero-pads input query heads per KV group in RowParallelLinear when GQA heads are padded."""
+    spec = _get_gqa_padding_spec(hf_text_cfg)
+    if spec is None:
+        return loaded_weight
+    orig_heads, padded_heads, num_kv_heads, head_dim = spec
+    if (param.ndim == 2 and loaded_weight.ndim == 2
+            and loaded_weight.shape[1] == orig_heads * head_dim
+            and param.shape[1] == padded_heads * head_dim):
+        return _zero_pad_gqa_heads(
+            loaded_weight,
+            num_kv_heads=num_kv_heads,
+            orig_num_heads=orig_heads,
+            padded_num_heads=padded_heads,
+            head_dim=head_dim,
+            dim=1,
+        )
+    return loaded_weight
+
+
+@contextlib.contextmanager
+def _gqa_head_padding_weight_loaders(
+    hf_text_cfg: Optional[Any],
+) -> Iterator[None]:
+    """Temporarily wraps vLLM QKV/RowParallelLinear weight loaders during weight loading."""
+    if _get_gqa_padding_spec(hf_text_cfg) is None:
+        yield
+        return
+
+    from vllm.model_executor.layers import linear as vllm_linear
+
+    orig_qkv_loader = vllm_linear.QKVParallelLinear.weight_loader
+    orig_qkv_loader_v2 = vllm_linear.QKVParallelLinear.weight_loader_v2
+    orig_row_loader = vllm_linear.RowParallelLinear.weight_loader
+    orig_row_loader_v2 = vllm_linear.RowParallelLinear.weight_loader_v2
+
+    @functools.wraps(orig_qkv_loader)
+    def _padded_qkv_weight_loader(
+        self: Any,
+        param: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: Optional[str] = None,
+    ) -> Any:
+        loaded_weight = _pad_qkv_loaded_weight(self, loaded_weight,
+                                               loaded_shard_id)
+        return orig_qkv_loader(self, param, loaded_weight, loaded_shard_id)
+
+    @functools.wraps(orig_qkv_loader_v2)
+    def _padded_qkv_weight_loader_v2(
+        self: Any,
+        param: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: Optional[str] = None,
+    ) -> Any:
+        loaded_weight = _pad_qkv_loaded_weight(self, loaded_weight,
+                                               loaded_shard_id)
+        return orig_qkv_loader_v2(self, param, loaded_weight, loaded_shard_id)
+
+    @functools.wraps(orig_row_loader)
+    def _padded_row_weight_loader(
+        self: Any,
+        param: torch.Tensor,
+        loaded_weight: torch.Tensor,
+    ) -> Any:
+        loaded_weight = _pad_row_loaded_weight(param, loaded_weight)
+        return orig_row_loader(self, param, loaded_weight)
+
+    @functools.wraps(orig_row_loader_v2)
+    def _padded_row_weight_loader_v2(
+        self: Any,
+        param: torch.Tensor,
+        loaded_weight: torch.Tensor,
+    ) -> Any:
+        loaded_weight = _pad_row_loaded_weight(param, loaded_weight)
+        return orig_row_loader_v2(self, param, loaded_weight)
+
+    token = _GQA_HEAD_PADDING_HF_TEXT_CONFIG.set(hf_text_cfg)
+    try:
+        with (
+                patch.object(vllm_linear.QKVParallelLinear, "weight_loader",
+                             _padded_qkv_weight_loader),
+                patch.object(vllm_linear.QKVParallelLinear, "weight_loader_v2",
+                             _padded_qkv_weight_loader_v2),
+                patch.object(vllm_linear.RowParallelLinear, "weight_loader",
+                             _padded_row_weight_loader),
+                patch.object(vllm_linear.RowParallelLinear, "weight_loader_v2",
+                             _padded_row_weight_loader_v2),
+        ):
+            yield
+    finally:
+        _GQA_HEAD_PADDING_HF_TEXT_CONFIG.reset(token)
 
 
 def _to_row_major(arr: jax.Array, key: str) -> jax.Array:
@@ -243,9 +468,18 @@ class VllmModelWrapper:
         # global_view(): vLLM's Transformers modeling backend otherwise sizes
         # its attention and fused-QKV splits per TP shard, which does not match
         # the global arrays tpu-inference runs on (see transformers_backend).
-        with load_context, jax_context, set_current_vllm_config(
-                self.vllm_config), transformers_backend.global_view():
-            model_config_for_load = vllm_config_for_load.speculative_config.draft_model_config if self.is_draft_model else vllm_config_for_load.model_config
+        model_config_for_load = (
+            vllm_config_for_load.speculative_config.draft_model_config
+            if self.is_draft_model else vllm_config_for_load.model_config)
+        hf_text_cfg_for_load = getattr(model_config_for_load, "hf_text_config",
+                                       None)
+        with (
+                load_context,
+                jax_context,
+                set_current_vllm_config(self.vllm_config),
+                transformers_backend.global_view(),
+                _gqa_head_padding_weight_loaders(hf_text_cfg_for_load),
+        ):
             vllm_model = vllm_get_model(vllm_config=vllm_config_for_load,
                                         model_config=model_config_for_load)
         lora_manager = None
