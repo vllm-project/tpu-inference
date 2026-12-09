@@ -140,11 +140,10 @@ def _as_host_sliceable(t):
     if not devices or not all(d.platform == "cpu" for d in devices):
         # Skip non-CPU arrays to avoid a costly device -> host -> device copy.
         return t
-    try:
-        return np.asarray(t)
-    except TypeError:
+    if jnp.issubdtype(t.dtype, jax.dtypes.extended):
         # Extended JAX dtypes like PRNGKeyArray (key<fry>) cannot become NumPy arrays.
         return t
+    return np.asarray(t)
 
 
 def general_device_put(tensor: jax.Array | np.ndarray,

@@ -142,25 +142,25 @@ class UtilsTest(jtu.JaxTestCase):
                 mock_make_array.assert_called_once()
                 self.assertEqual(result.shape, ())
 
-        # Place keys on CPU so the TypeError fallback in _as_host_sliceable is
+        # Place keys on CPU so the extended-dtype guard in _as_host_sliceable is
         # exercised deterministically even when tests run on a TPU host.
         cpu_dev = jax.local_devices(backend='cpu')[0]
         keys = jax.device_put(jax.random.split(key, 4), cpu_dev)
         shard_indices = [(slice(0, 2), ), (slice(2, 4), )]
         real_asarray = np.asarray
         with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', ''):
-            with mock.patch(
-                    'tpu_inference.layers.common.utils.np.asarray',
-                    wraps=real_asarray) as mock_asarray:
+            with mock.patch('tpu_inference.layers.common.utils.np.asarray',
+                            wraps=real_asarray) as mock_asarray:
                 with mock.patch(
                         'jax.make_array_from_callback') as mock_make_array:
                     mock_make_array.side_effect = (
-                        lambda shape, sharding, cb, **kwargs: [
-                            cb(idx) for idx in shard_indices
-                        ])
+                        lambda shape, sharding, cb, **kwargs:
+                        [cb(idx) for idx in shard_indices])
                     shards = general_device_put(keys, mock_sharding)
 
-                    self.assertEqual(mock_asarray.call_count, 1)
+                    self.assertFalse(
+                        any(c.args and c.args[0] is keys
+                            for c in mock_asarray.call_args_list))
                     self.assertEqual(len(shards), 2)
                     self.assertEqual(shards[0].shape, (2, ))
                     self.assertEqual(shards[1].shape, (2, ))
@@ -176,15 +176,13 @@ class UtilsTest(jtu.JaxTestCase):
             (slice(2, 4), slice(None)),
         ]
         with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', ''):
-            with mock.patch(
-                    'tpu_inference.layers.common.utils.np.asarray'
-            ) as mock_asarray:
+            with mock.patch('tpu_inference.layers.common.utils.np.asarray'
+                            ) as mock_asarray:
                 with mock.patch(
                         'jax.make_array_from_callback') as mock_make_array:
                     mock_make_array.side_effect = (
-                        lambda shape, sharding, cb, **kwargs: [
-                            cb(idx) for idx in shard_indices
-                        ])
+                        lambda shape, sharding, cb, **kwargs:
+                        [cb(idx) for idx in shard_indices])
                     shards = general_device_put(arr, mock_sharding)
 
                     mock_asarray.assert_not_called()
@@ -210,15 +208,13 @@ class UtilsTest(jtu.JaxTestCase):
         ]
         real_asarray = np.asarray
         with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', ''):
-            with mock.patch(
-                    'tpu_inference.layers.common.utils.np.asarray',
-                    wraps=real_asarray) as mock_asarray:
+            with mock.patch('tpu_inference.layers.common.utils.np.asarray',
+                            wraps=real_asarray) as mock_asarray:
                 with mock.patch(
                         'jax.make_array_from_callback') as mock_make_array:
                     mock_make_array.side_effect = (
-                        lambda shape, sharding, cb, **kwargs: [
-                            cb(idx) for idx in shard_indices
-                        ])
+                        lambda shape, sharding, cb, **kwargs:
+                        [cb(idx) for idx in shard_indices])
                     shards = general_device_put(tensor, mock_sharding)
 
                     self.assertEqual(mock_asarray.call_count, 1)
@@ -239,23 +235,23 @@ class UtilsTest(jtu.JaxTestCase):
             (slice(4, 8), slice(None)),
         ]
         with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', ''):
-            with mock.patch.object(
-                    jax.Array, 'devices', return_value={mock_tpu_dev}):
-                with mock.patch(
-                        'tpu_inference.layers.common.utils.np.asarray'
-                ) as mock_asarray:
+            with mock.patch.object(jax.Array,
+                                   'devices',
+                                   return_value={mock_tpu_dev}):
+                with mock.patch('tpu_inference.layers.common.utils.np.asarray'
+                                ) as mock_asarray:
                     with mock.patch(
                             'jax.make_array_from_callback') as mock_make_array:
                         mock_make_array.side_effect = (
-                            lambda shape, sharding, cb, **kwargs: [
-                                cb(idx) for idx in shard_indices
-                            ])
+                            lambda shape, sharding, cb, **kwargs:
+                            [cb(idx) for idx in shard_indices])
                         shards = general_device_put(tensor, mock_sharding)
 
                         mock_asarray.assert_not_called()
                         self.assertEqual(len(shards), 2)
                         for i, shard in enumerate(shards):
-                            self.assertAllClose(shard, tensor[shard_indices[i]])
+                            self.assertAllClose(shard,
+                                                tensor[shard_indices[i]])
 
     def test_truncate_sharded_tensor(self):
         # Shape: (2, 20), n_shards=4, so each shard has size 5 on the last dim
