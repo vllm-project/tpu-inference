@@ -22,7 +22,8 @@ from jax._src import dtypes
 from jax._src import test_util as jtu
 
 from tpu_inference.kernels.ragged_paged_attention.v3.kernel import (
-    get_kv_cache_shape, ragged_paged_attention, ref_ragged_paged_attention)
+    get_kv_cache_shape, merge_kv, ragged_paged_attention,
+    ref_ragged_paged_attention)
 from tpu_inference.kernels.ragged_paged_attention.v3.util import (
     align_to, cdiv, get_dtype_packing)
 
@@ -739,7 +740,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             np.asarray(cache_after_1)[mask], cache_before[mask])
 
     def test_ragged_paged_attention_fp32_softmax_row_max_no_overflow(self):
-        """Large finite fp32 logits whose bf16 cast rounds down must not overflow."""
+        """Large finite fp32 logits must not overflow when bf16 rounds down."""
         if not jtu.is_device_tpu_at_least(version=4):
             self.skipTest("Expect TPUv4+")
         num_q_heads, num_kv_heads, head_dim = 4, 2, 128
@@ -748,13 +749,14 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         max_num_tokens = 128
 
         # q @ k.T yields s = 256 * 128 + 122 = 32890.0 in fp32; bf16 rounds the
-        # row max down to 32768.0, overflowing exp(32890.0 - 32768.0) to inf/NaN.
+        # row max down to 32768.0, overflowing exp(32890 - 32768) to inf/NaN.
         q = jnp.zeros((max_num_tokens, num_q_heads, head_dim),
                       dtype=jnp.bfloat16)
         q = q.at[:q_len, :, 0].set(256.0).at[:q_len, :, 1].set(1.0)
         k = jnp.zeros((max_num_tokens, num_kv_heads, head_dim),
                       dtype=jnp.bfloat16)
         k = k.at[0, :, 0].set(128.0).at[0, :, 1].set(122.0)
+        # Give the second KV block a smaller row max to exercise rescaling.
         k = k.at[16, :, 0].set(64.0)
         rng = np.random.default_rng(7)
         v = jnp.array(
@@ -802,6 +804,85 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         out = out[:q_len]
         self.assertTrue(np.all(np.isfinite(np.asarray(out, np.float32))))
         self.assertAllClose(out, expected[:q_len], atol=0.2, rtol=0.2)
+
+    @parameterized.product(out_dtype=[None, jnp.float32])
+    def test_ragged_paged_attention_fp32_acc_no_long_context_swamping(
+            self, out_dtype):
+        """Long-context bf16 sink + tail tiles must not swamp acc_scratch."""
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+        num_q_heads, num_kv_heads, head_dim = 4, 2, 128
+        page_size, max_num_seqs = 16, 1
+        q_len, kv_len = 16, 4096
+        num_pages = cdiv(kv_len, page_size)
+
+        # Token 0 sets an early sink logit of 9.25 while 4095 tail tokens have
+        # logit 0. With bkv=16, each tail tile contributes 16*exp(-9.25)
+        # ~= 1.5e-3 < 0.5 ULP_bf16(1.0), which rounds to zero in bf16
+        # acc_scratch while accumulating in fp32 l_scratch (~0.28 error).
+        q = jnp.zeros((q_len, num_q_heads, head_dim), dtype=jnp.bfloat16)
+        q = q.at[:, :, 0].set(9.25)
+        k_hist = jnp.zeros((kv_len, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+        k_hist = k_hist.at[0, :, 0].set(1.0)
+        v_hist = jnp.ones((kv_len, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+        v_hist = v_hist.at[1:, :, 64:].set(-1.0)
+
+        cache_len = kv_len - q_len
+        cache_pages = cache_len // page_size
+        page_indices = jnp.arange(num_pages, dtype=jnp.int32)
+        kv_lens = jnp.array([kv_len], dtype=jnp.int32)
+        cu_q_lens = jnp.array([0, q_len], dtype=jnp.int32)
+        distribution = jnp.array([0, 0, 1], dtype=jnp.int32)
+
+        f32_cache_shape = get_kv_cache_shape(num_pages, page_size, num_kv_heads,
+                                             head_dim, jnp.float32)
+        f32_kv_cache = jnp.zeros(f32_cache_shape, dtype=jnp.float32)
+        f32_kv_cache = f32_kv_cache.at[:cache_pages].set(
+            merge_kv(
+                k_hist[:cache_len].astype(jnp.float32),
+                v_hist[:cache_len].astype(jnp.float32),
+            ).reshape(cache_pages, page_size, *f32_cache_shape[2:]))
+        expected, _ = ref_ragged_paged_attention(
+            q.astype(jnp.float32),
+            k_hist[cache_len:].astype(jnp.float32),
+            v_hist[cache_len:].astype(jnp.float32),
+            f32_kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=1.0,
+        )
+
+        bf16_cache_shape = get_kv_cache_shape(num_pages, page_size,
+                                              num_kv_heads, head_dim,
+                                              jnp.bfloat16)
+        bf16_kv_cache = jnp.zeros(bf16_cache_shape, dtype=jnp.bfloat16)
+        bf16_kv_cache = bf16_kv_cache.at[:cache_pages].set(
+            merge_kv(k_hist[:cache_len], v_hist[:cache_len]).reshape(
+                cache_pages, page_size, *bf16_cache_shape[2:]))
+        out, _ = ragged_paged_attention(
+            q,
+            k_hist[cache_len:],
+            v_hist[cache_len:],
+            bf16_kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=1.0,
+            out_dtype=out_dtype,
+            m_block_sizes=(16, 16, 16, 16),
+        )
+        expected_dtype = (jnp.float32
+                          if out_dtype == jnp.float32 else jnp.bfloat16)
+        self.assertEqual(out.dtype, expected_dtype)
+        self.assertAllClose(
+            np.asarray(out, np.float32),
+            np.asarray(expected, np.float32),
+            atol=0.02,
+            rtol=0.02,
+        )
 
 
 class GetDefaultBlockSizesTest(parameterized.TestCase):
@@ -865,6 +946,146 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
             # page_size=16 -> kv blocks must be 16-aligned.
             self.assertEqual(bs["bkv_sz"] % 16, 0)
             self.assertEqual(bs["bkv_csz"] % 16, 0)
+
+    def test_vmem_clamping_preserves_invariants_and_budget(self):
+        mib = 1024 * 1024
+        for vmem_limit in (32 * mib, 64 * mib):
+            budget = int(vmem_limit * self._k._VMEM_CLAMP_UTILIZATION)
+            for nkv, gqa, hd, ps in (
+                (4, 1, 256, 16),
+                (8, 4, 128, 16),
+                (16, 2, 128, 64),
+            ):
+                for case in (self._k.RpaCase.DECODE, self._k.RpaCase.PREFILL,
+                             self._k.RpaCase.MIXED):
+                    bs = self._k.get_default_block_sizes(
+                        jnp.bfloat16,
+                        jnp.bfloat16,
+                        actual_num_q_heads=nkv * gqa,
+                        actual_num_kv_heads=nkv,
+                        head_dim=hd,
+                        page_size=ps,
+                        max_num_tokens=4096,
+                        max_num_seqs=128,
+                        pages_per_seq=4096 // ps,
+                        case=case,
+                        vmem_limit_bytes=vmem_limit,
+                    )
+                    self.assertGreater(bs["bq_csz"], 0)
+                    self.assertEqual(bs["bq_sz"] % bs["bq_csz"], 0)
+                    self.assertGreater(bs["bkv_csz"], 0)
+                    self.assertEqual(bs["bkv_sz"] % ps, 0)
+                    self.assertEqual(bs["bkv_csz"] % ps, 0)
+                    self.assertEqual(bs["bkv_sz"] % bs["bkv_csz"], 0)
+                    est = self._k.get_vmem_estimate_bytes(
+                        nkv, gqa, hd, bs["bq_sz"], bs["bkv_sz"], jnp.bfloat16,
+                        jnp.bfloat16)
+                    min_est = self._k.get_vmem_estimate_bytes(
+                        nkv, gqa, hd, 1, ps, jnp.bfloat16, jnp.bfloat16)
+                    if min_est <= budget:
+                        self.assertLessEqual(est, budget)
+
+        # Verify clamping fires cleanly on an oversized 64 MiB config by
+        # shrinking bkv_sz before bq_sz so KV re-streaming is not doubled.
+        bs_unclamped = self._k.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.bfloat16,
+            actual_num_q_heads=32,
+            actual_num_kv_heads=8,
+            head_dim=128,
+            page_size=16,
+            max_num_tokens=4096,
+            max_num_seqs=128,
+            pages_per_seq=256,
+            case=self._k.RpaCase.MIXED,
+        )
+        bs_clamped = self._k.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.bfloat16,
+            actual_num_q_heads=32,
+            actual_num_kv_heads=8,
+            head_dim=128,
+            page_size=16,
+            max_num_tokens=4096,
+            max_num_seqs=128,
+            pages_per_seq=256,
+            case=self._k.RpaCase.MIXED,
+            vmem_limit_bytes=64 * mib,
+        )
+        self.assertEqual(bs_unclamped["bkv_sz"], 2048)
+        self.assertEqual(bs_clamped["bkv_sz"], 1024)
+        self.assertEqual(bs_clamped["bq_sz"], bs_unclamped["bq_sz"])
+
+        # Prime half-context page counts (e.g. 94 pages -> 47 pages) must floor
+        # bkv_sz to a multiple of bkv_csz rather than collapsing bkv_csz to 16.
+        bs_prime = self._k.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.bfloat16,
+            actual_num_q_heads=32,
+            actual_num_kv_heads=8,
+            head_dim=128,
+            page_size=16,
+            max_num_tokens=4096,
+            max_num_seqs=128,
+            pages_per_seq=94,
+            case=self._k.RpaCase.MIXED,
+            vmem_limit_bytes=64 * mib,
+        )
+        self.assertEqual(bs_prime["bkv_csz"], 512)
+        self.assertEqual(bs_prime["bkv_sz"], 512)
+
+    def test_scratch_buffers_are_float32_and_output_respects_out_dtype(self):
+        mib = 1024 * 1024
+        kv_lens = jnp.array([16], dtype=jnp.int32)
+        page_indices = jnp.arange(8, dtype=jnp.int32)
+        cu_q_lens = jnp.array([0, 16], dtype=jnp.int32)
+        distribution = jnp.array([0, 0, 1], dtype=jnp.int32)
+
+        for q_dtype, out_dtype, expected_dtype in (
+            (jnp.bfloat16, None, jnp.bfloat16),
+            (jnp.bfloat16, jnp.float32, jnp.float32),
+            (jnp.float16, None, jnp.bfloat16),
+            (jnp.float16, jnp.float16, jnp.float16),
+        ):
+            q = jnp.zeros((16, 4, 128), dtype=q_dtype)
+            kv = jnp.zeros((16, 2, 128), dtype=q_dtype)
+            kv_cache = jnp.zeros(
+                get_kv_cache_shape(8, 16, 2, 128, q_dtype),
+                dtype=q_dtype,
+            )
+            captured = []
+
+            def fake_pallas_call(kernel_fn, *, grid_spec, out_shape, **_kw):
+                captured.append((grid_spec.scratch_shapes, out_shape))
+                return lambda *_args: (
+                    jnp.zeros(out_shape[0].shape, dtype=out_shape[0].dtype),
+                    jnp.zeros(out_shape[1].shape, dtype=out_shape[1].dtype),
+                )
+
+            with mock.patch.object(self._k.pl, "pallas_call",
+                                   fake_pallas_call):
+                out, _ = self._k.ragged_paged_attention.__wrapped__(
+                    q,
+                    kv,
+                    kv,
+                    kv_cache,
+                    kv_lens,
+                    page_indices,
+                    cu_q_lens,
+                    distribution,
+                    out_dtype=out_dtype,
+                    vmem_limit_bytes=64 * mib,
+                )
+
+            self.assertEqual(out.dtype, expected_dtype)
+            self.assertNotEmpty(captured)
+            for scratch_shapes, out_shape in captured:
+                # l_scratch, m_scratch, acc_scratch are always float32.
+                self.assertEqual(scratch_shapes[4].dtype, jnp.float32)
+                self.assertEqual(scratch_shapes[5].dtype, jnp.float32)
+                self.assertEqual(scratch_shapes[6].dtype, jnp.float32)
+                # Kernel HBM output aliases q so packed bitcast uses q.dtype.
+                self.assertEqual(out_shape[0].dtype, q_dtype)
 
 
 if __name__ == "__main__":
