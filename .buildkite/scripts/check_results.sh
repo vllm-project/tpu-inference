@@ -32,6 +32,11 @@ fi
 FAILURE_LABEL="$1"
 shift
 
+# Step keys start with the TPU version (e.g. tpu6e_test_0), and a build runs
+# this script once per TPU version, so the annotation context is keyed on it:
+# an annotation replaces an earlier one with the same context.
+ANNOTATION_CONTEXT="check-results-$(printf '%s' "${1%%_test_*}" | tr -cd '[:alnum:]_-')"
+
 echo "--- Checking Test Outcomes"
 
 for KEY in "$@"; do
@@ -68,7 +73,7 @@ if [ "${ANY_FAILED}" = "true" ] ; then
         printf '**%s**\n\nFailed steps:\n%s\n' \
             "${SAFE_LABEL}" \
             "$(printf '%s\n' "${FAILED_KEYS}" | sed '/^$/d; s/^/- /')" \
-            | buildkite-agent annotate --style "error" --context "check-results" 2>/dev/null || true
+            | buildkite-agent annotate --style "error" --context "${ANNOTATION_CONTEXT}" 2>/dev/null || true
     fi
 
     cat <<- YAML | buildkite-agent pipeline upload
