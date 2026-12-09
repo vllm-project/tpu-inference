@@ -25,10 +25,11 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 from flywheel_tpu import flash_attn_func, flash_attn_with_kvcache
-from flywheel_tpu.flash_attn_interface import PAGE_SIZE_MULTIPLE
-from flywheel_tpu.pallas.block_sizes import FWD_BLOCKS, NUM_LANES
-from flywheel_tpu.pallas.copy_utils import merged_cache_heads
-from flywheel_tpu.pallas.kv_cache_write import write_kv_cache_pages
+from flywheel_tpu.core.tpu import NUM_LANES
+from flywheel_tpu.softmax_attention.config import (FWD_BLOCKS,
+                                                   PAGE_SIZE_MULTIPLE)
+from flywheel_tpu.softmax_attention.kv_layout import merged_cache_heads
+from flywheel_tpu.softmax_attention.page import write_kv_cache_pages
 from jax import lax
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -813,14 +814,14 @@ class FlywheelAttentionBackend(AttentionBackend):
     def get_kv_cache_shape(self, total_num_pages: int, page_size: int,
                            num_kv_heads: int, head_dim: int,
                            kv_dtype: jnp.dtype) -> tuple[int, ...]:
-        # Note: K and V rows interleave in u32 words per lane: a bf16 word
-        # is one KV head's (K, V) pair, [k0, v0, k1, v1, ...] (RPA v3's
-        # order), and an fp8 word is one head pair's (K, K, V, V), [k0, k1,
-        # v0, v1, ...], an odd head count padded with one zero head. The
-        # kernels read a head's K and V rows with one word load and stage
-        # them as a window of the head axis, and the layout has no singleton
-        # axis at one KV head per chip, which XLA laid out with two
-        # whole-cache copies per written layer.
+        # Note: K and V rows interleave in u32 words per lane, each KV
+        # head's K row then its V row, [k0, v0, k1, v1, ...] (RPA v3's
+        # order): a bf16 word is one KV head's (K, V) pair, and an fp8 word
+        # is one head pair's (K, V, K, V), an odd head count padded with one
+        # zero head. The kernels read a head's K and V rows with one word
+        # load and stage them as a window of the head axis, and the layout
+        # has no singleton axis at one KV head per chip, which XLA laid out
+        # with two whole-cache copies per written layer.
         cache_heads = merged_cache_heads(num_kv_heads, kv_dtype)
         return (total_num_pages, page_size, cache_heads,
                 align_head_dim(head_dim))
