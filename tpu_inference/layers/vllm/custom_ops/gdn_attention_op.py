@@ -23,7 +23,12 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import \
     QwenGatedDeltaNetAttention
 
-from tpu_inference.layers.common.gdn_attention import run_jax_gdn_attention
+from tpu_inference.core.mamba_prefix_caching import \
+    mamba_prefix_caching_enabled
+from tpu_inference.layers.common.attention_backend import (
+    attention_backend_name, create_linear_attention_backend)
+from tpu_inference.layers.common.gdn_attention import (resolve_gdn_state_slots,
+                                                       run_jax_gdn_attention)
 from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.layers.common.utils import (
     reorder_concatenated_tensor_for_sharding, truncate_sharded_tensor)
@@ -59,15 +64,16 @@ def gdn_attention_core_tpu(
        in the cache.
     """
     fc = get_forward_context()
-    # attn_metadata = fc.attn_metadata[layer_name]
-    key = list(fc.attn_metadata.keys())[0]
-    first_attn_metadata = fc.attn_metadata[key]
+    if isinstance(fc.attn_metadata, dict):
+        attn_metadata = fc.attn_metadata.get(
+            layer_name, next(iter(fc.attn_metadata.values())))
+    else:
+        attn_metadata = fc.attn_metadata
 
-    padded_num_reqs = first_attn_metadata.padded_num_reqs
-    request_distribution = first_attn_metadata.request_distribution
-    query_start_loc = first_attn_metadata.query_start_loc
-    seq_lens = first_attn_metadata.seq_lens
-    state_indices = first_attn_metadata.mamba_state_indices
+    padded_num_reqs = attn_metadata.padded_num_reqs
+    request_distribution = attn_metadata.request_distribution
+    query_start_loc = attn_metadata.query_start_loc
+    seq_lens = attn_metadata.seq_lens
 
     layer_module = fc.no_compile_layers[layer_name]
     vllm_context = get_vllm_model_wrapper_context()
@@ -109,32 +115,30 @@ def gdn_attention_core_tpu(
     else:
         conv_state_in = conv_state
 
-    # Index mamba state by the per-request slot id from
-    # `InputBatch.mamba_state_indices_cpu`, not by `block_tables[:, 0]`
-    # (vLLM's GPU convention). Two reasons:
-    #
-    #  1. `_maybe_set_compact_mamba_num_blocks_override` caps the mamba
-    #     pool at `max_num_seqs + 1` while the attention pool is much
-    #     larger; using `block_tables[:, 0]` (a value in the attention
-    #     range) would walk off the end of the mamba arrays.
-    #  2. When vLLM's input batch runs `condense` to compact the persistent
-    #     batch (https://github.com/vllm-project/vllm/blob/de3da0b/vllm/v1/worker/gpu_input_batch.py#L662 — moves
-    #     requests into lower-index slots after earlier ones finish), the
-    #     slot id moves with the request so the kernel still reads/writes
-    #     the slot that holds this request's real state.
-    state_indices = state_indices.astype(jnp.int32)
     padded_num_reqs_per_dp = padded_num_reqs // dp_size
 
-    # Slice the state indices to the padded_num_reqs, which is the actual number
-    # of requests padded to the bucket.
-    state_indices_sliced = truncate_sharded_tensor(state_indices,
-                                                   padded_num_reqs_per_dp,
-                                                   dp_size)
     query_start_loc_sliced = truncate_sharded_tensor(
         query_start_loc, padded_num_reqs_per_dp + 1, dp_size)
     seq_lens_sliced = truncate_sharded_tensor(seq_lens, padded_num_reqs_per_dp,
                                               dp_size)
 
+    cache_config = vllm_context.vllm_config.cache_config
+    spec_config = vllm_context.vllm_config.speculative_config
+    num_spec_tokens = spec_config.num_speculative_tokens if spec_config else 0
+    mamba_block_size = (cache_config.mamba_block_size
+                        if mamba_prefix_caching_enabled(cache_config) else 0)
+    slots = resolve_gdn_state_slots(
+        attn_metadata,
+        seq_lens=seq_lens_sliced,
+        query_start_loc=query_start_loc_sliced,
+        padded_num_reqs_per_dp=padded_num_reqs_per_dp,
+        dp_size=dp_size,
+        num_local_rows=conv_state.shape[0] // dp_size,
+        mamba_block_size=mamba_block_size,
+        num_spec_tokens=num_spec_tokens,
+    )
+
+    linear_attention_backend = layer_module.linear_attention_backend
     (new_conv_state_extracted,
      new_recurrent_state), j_output = run_jax_gdn_attention(
          j_mixed_qkv,
@@ -146,7 +150,7 @@ def gdn_attention_core_tpu(
          j_conv_bias,
          j_A_log,
          j_dt_bias,
-         state_indices_sliced,
+         slots.state_indices,
          query_start_loc_sliced,
          request_distribution,
          seq_lens_sliced,
@@ -156,6 +160,8 @@ def gdn_attention_core_tpu(
          d_v,
          kernel_size,
          mesh=mesh,
+         conv1d_gdn_kernel=linear_attention_backend.conv1d_gdn_kernel(),
+         **slots.kernel_kwargs(),
      )
     if state_len > kernel_size - 1:
         remaining_old_state = conv_state[:, kernel_size - 1:, :]
@@ -163,6 +169,9 @@ def gdn_attention_core_tpu(
             [new_conv_state_extracted, remaining_old_state], axis=1)
     else:
         new_conv_state = new_conv_state_extracted
+
+    new_conv_state, new_recurrent_state = slots.apply_boundary_copies(
+        new_conv_state, new_recurrent_state, mesh)
 
     vllm_context.kv_caches[layer_idx] = (new_conv_state, new_recurrent_state)
 
@@ -172,6 +181,13 @@ def gdn_attention_core_tpu(
 
 @QwenGatedDeltaNetAttention.register_oot
 class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
+
+    def __init__(self, config, vllm_config, *args, **kwargs) -> None:
+        super().__init__(config, vllm_config, *args, **kwargs)
+        # The linear attention backend --attention-backend selects, whose
+        # kernel gdn_attention_core_tpu runs.
+        self.linear_attention_backend = create_linear_attention_backend(
+            attention_backend_name(vllm_config))
 
     def forward(
         self,

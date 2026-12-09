@@ -11,8 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import functools
-from typing import Any, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import jax
 import numpy as np
@@ -59,6 +58,7 @@ _VLLM_PREFERRED_ARCHITECTURES: frozenset[str] = frozenset({
     "Qwen3MoeForCausalLM",
     "KimiK25ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
+    "Qwen3_5ForConditionalGeneration",
 })
 
 # List of architectures that don't have pipeline parallelism support in jax yet.
@@ -78,6 +78,8 @@ def _get_model_architecture(config: PretrainedConfig) -> nnx.Module:
     from tpu_inference.models.jax.deepseek_v3 import DeepseekV3ForCausalLM
     from tpu_inference.models.jax.dflash import DFlashForCausalLM
     from tpu_inference.models.jax.gemma4 import Gemma4ForCausalLM
+    from tpu_inference.models.jax.gemma4_classification import \
+        Gemma4ForSequenceClassification
     from tpu_inference.models.jax.gemma4_mm import \
         Gemma4ForConditionalGeneration
     from tpu_inference.models.jax.gemma4_mtp import Gemma4MTPForCausalLM
@@ -103,6 +105,8 @@ def _get_model_architecture(config: PretrainedConfig) -> nnx.Module:
     _MODEL_REGISTRY[
         "Gemma4ForConditionalGeneration"] = Gemma4ForConditionalGeneration
     _MODEL_REGISTRY["Gemma4ForCausalLM"] = Gemma4ForCausalLM
+    _MODEL_REGISTRY[
+        "Gemma4ForSequenceClassification"] = Gemma4ForSequenceClassification
     _MODEL_REGISTRY["Gemma4MTPModel"] = Gemma4MTPForCausalLM
     _MODEL_REGISTRY["DFlashForCausalLM"] = DFlashForCausalLM
     _MODEL_REGISTRY["DFlashDraftModel"] = DFlashForCausalLM
@@ -116,6 +120,15 @@ def _get_model_architecture(config: PretrainedConfig) -> nnx.Module:
         "registered in tpu-inference. Falling back to vLLM-native "
         f"Pytorch definition. JAX-native architectures: {list(_MODEL_REGISTRY.keys())}"
     )
+
+
+def _supports_vllm_config(model_class: Any, vllm_config: VllmConfig) -> bool:
+    """Ask a model class whether it supports this configuration natively.
+
+    Classes without a ``supports_vllm_config`` hook support every config.
+    """
+    hook = getattr(model_class, "supports_vllm_config", None)
+    return hook is None or bool(hook(vllm_config))
 
 
 def _get_nnx_model(
@@ -320,6 +333,18 @@ def get_flax_model(
     mesh: Mesh,
     is_draft_model: bool = False,
 ) -> ModelInterface:
+    if is_draft_model:
+        model_class = _get_model_architecture(
+            vllm_config.speculative_config.draft_model_config.hf_config)
+    else:
+        model_class = _get_model_architecture(
+            vllm_config.model_config.hf_config)
+        if not _supports_vllm_config(model_class, vllm_config):
+            raise UnsupportedArchitectureError(
+                f"{model_class.__name__} does not support this "
+                "configuration natively; falling back to the vLLM "
+                "implementation.")
+
     original_dtype = vllm_config.model_config.dtype
     model_dtype = to_jax_dtype(original_dtype)
     vllm_config.model_config.dtype = model_dtype
@@ -329,13 +354,6 @@ def get_flax_model(
     if vllm_config.model_config:
         update_vllm_config_for_qwix_quantization(vllm_config)
 
-    if is_draft_model:
-        model_class = _get_model_architecture(
-            vllm_config.speculative_config.draft_model_config.hf_config)
-    else:
-        model_class = _get_model_architecture(
-            vllm_config.model_config.hf_config)
-
     # Instantiate pooler if needed for Hybrid Path
     is_pooling = vllm_config.model_config.runner_type == "pooling"
     pooler = None
@@ -344,7 +362,9 @@ def get_flax_model(
         pooler_config = getattr(vllm_config.model_config, "pooler_config",
                                 None)
         if pooler_config is not None:
-            pooler = DispatchPooler.for_embedding(pooler_config)
+            build_pooler = getattr(model_class, "build_pooler", None)
+            pooler = (build_pooler(vllm_config) if build_pooler is not None
+                      else DispatchPooler.for_embedding(pooler_config))
 
     jit_model = _get_nnx_model(model_class,
                                vllm_config,
@@ -353,20 +373,17 @@ def get_flax_model(
                                pooler=pooler,
                                is_draft_model=is_draft_model)
     vllm_config.model_config.dtype = original_dtype
-    kv_cache_sharding = NamedSharding(
-        mesh,
-        PartitionSpec(ShardingAxisName.BATCH, ShardingAxisName.KV_CONTEXT,
-                      ShardingAxisName.KV_HEAD))
     hidden_states_sharding = NamedSharding(mesh,
                                            PartitionSpec(
                                                ShardingAxisName.ATTN_DATA,
                                                None))  # (T, D)
+    replicated_sharding = NamedSharding(mesh, PartitionSpec())
 
     # For performance consideration, refer to:
     # https://flax.readthedocs.io/en/latest/guides/performance.html
     graphdef, state = nnx.split(jit_model)
 
-    # Capture the nnx.State treedef once. `run_model` accepts a flat tuple
+    # Capture the nnx.State treedef once. The step fn accepts a flat tuple
     # of array leaves at dispatch time and reconstructs the state via this
     # treedef. The runner does the flatten of `state` once at init, which
     # avoids the per-call `nnx.Variable` pytree traversal that otherwise
@@ -378,50 +395,79 @@ def get_flax_model(
         model = nnx.merge(graphdef, state)
         return model(*args)
 
-    _wrap_with_jit = functools.partial(
-        jax.jit,
-        out_shardings=(
-            kv_cache_sharding,
-            hidden_states_sharding,
-            hidden_states_sharding,  # aux hidden states
-            None,  # expert ids
-        ),
-        donate_argnums=1,  # 0 is state_leaves, 1 is kv_cache
-        static_argnums=(
-            6, 9, 10
-        ),  # 6 is layer_name_to_kvcache_index, 9 is is_first_rank, 10 is is_last_rank
-    )
+    def _kv_cache_out_shardings(kv_caches):
+        leaves = jax.tree.leaves(kv_caches)
+        if any(isinstance(leaf, jax.core.Tracer) for leaf in leaves):
+            return None
+        return jax.tree.map(lambda c: c.sharding, kv_caches)
+
+    def _wrap_with_jit(fn, kv_cache_shardings, **jit_kwargs):
+        return jax.jit(
+            fn,
+            out_shardings=(
+                kv_cache_shardings,
+                hidden_states_sharding,
+                hidden_states_sharding,  # aux hidden states
+                replicated_sharding,  # expert ids
+            ),
+            donate_argnums=1,  # 0 is state_leaves, 1 is kv_cache
+            static_argnums=(
+                6, 9, 10
+            ),  # 6 is layer_name_to_kvcache_index, 9 is is_first_rank, 10 is is_last_rank
+            **jit_kwargs,
+        )
 
     # `continue_decode` calls the step fn from inside a `jax.lax.while_loop`
     # body, where JAX forbids `compiler_options` on a nested jit. Build an
     # options-free twin for that path; the loop jit in `runner/decode_loop.py`
     # supplies the options for the whole fused program. Mirrors the torchax
     # path in `models/vllm/vllm_model_wrapper.py`.
-    run_model_no_options = _wrap_with_jit(run_model_impl)
+    _step_fns: Dict[Tuple[bool, Any], Any] = {}
 
-    run_model = _wrap_with_jit(
-        run_model_impl,
-        compiler_options=get_step_fn_compiler_options(),
-    )
+    def _get_step_fn(kv_caches, with_options: bool):
+        shardings = _kv_cache_out_shardings(kv_caches)
+        key = (with_options, tuple(jax.tree.leaves(shardings)))
+        fn = _step_fns.get(key)
+        if fn is None:
+            options = ({
+                "compiler_options": get_step_fn_compiler_options()
+            } if with_options else {})
+            fn = _wrap_with_jit(run_model_impl, shardings, **options)
+            _step_fns[key] = fn
+        return fn
 
-    @jax.jit(
-        out_shardings=(
-            kv_cache_sharding,
-            hidden_states_sharding,
-            hidden_states_sharding,  # residual
-            None,  # expert ids
-        ),
-        donate_argnums=1,  # 0 is state_leaves, 1 is kv_cache
-        static_argnums=(5, ),  # 5 is layer_name_to_kvcache_index
-    )
-    def run_draft_model(state_leaves, *args):
+    _draft_step_fns: Dict[Any, Any] = {}
+
+    def _get_draft_step_fn(kv_caches):
+        shardings = _kv_cache_out_shardings(kv_caches)
+        key = tuple(jax.tree.leaves(shardings))
+        fn = _draft_step_fns.get(key)
+        if fn is None:
+            fn = jax.jit(
+                run_draft_model_impl,
+                out_shardings=(
+                    shardings,
+                    hidden_states_sharding,
+                    hidden_states_sharding,  # residual
+                    None,  # expert ids
+                ),
+                donate_argnums=1,  # 0 is state_leaves, 1 is kv_cache
+                static_argnums=(5, ),  # 5 is layer_name_to_kvcache_index
+            )
+            _draft_step_fns[key] = fn
+        return fn
+
+    def run_draft_model_impl(state_leaves, *args):
         state = jax.tree_util.tree_unflatten(_state_treedef, state_leaves)
         model = nnx.merge(graphdef, state)
         return model(*args)
 
     logits_sharding = NamedSharding(
         mesh,
-        PartitionSpec(ShardingAxisName.MLP_DATA, ShardingAxisName.MLP_TENSOR))
+        getattr(
+            model_class, "logits_partition_spec",
+            PartitionSpec(ShardingAxisName.MLP_DATA,
+                          ShardingAxisName.MLP_TENSOR)))
 
     @jax.jit(out_shardings=(logits_sharding))
     def run_compute_logits(state_leaves, *args):
@@ -473,27 +519,26 @@ def get_flax_model(
                                            None)
     # `graphdef` and the state treedef are captured in each closure; the
     # runner passes pre-flattened `state_leaves` as the first positional arg.
-    jitted_model_fn = run_draft_model if is_draft_model else run_model
-
     model_supports_spec_step = supports_kw(model_class.__call__,
                                            "spec_step_idx")
+
+    def _resolve_step_fn(kv_caches, with_options: bool):
+        if is_draft_model:
+            return _get_draft_step_fn(kv_caches)
+        return _get_step_fn(kv_caches, with_options)
 
     def wrapped_model_fn(*args, **kwargs):
         if not model_supports_spec_step:
             kwargs.pop("spec_step_idx", None)
         kwargs.pop("shared_attention_metadata", None)
-        return jitted_model_fn(*args, **kwargs)
+        return _resolve_step_fn(args[1], True)(*args, **kwargs)
 
-    # Exposed as `step_fn_no_options` below for `continue_decode`. The draft
-    # model's jit already carries no compiler options, so it is its own twin.
-    jitted_model_fn_no_options = (run_draft_model
-                                  if is_draft_model else run_model_no_options)
-
+    # Exposed as `step_fn_no_options` below for `continue_decode`.
     def wrapped_model_fn_no_options(*args, **kwargs):
         if not model_supports_spec_step:
             kwargs.pop("spec_step_idx", None)
         kwargs.pop("shared_attention_metadata", None)
-        return jitted_model_fn_no_options(*args, **kwargs)
+        return _resolve_step_fn(args[1], False)(*args, **kwargs)
 
     compute_logits_fn = run_compute_logits
     embed_input_ids_fn = run_embed_input_ids
@@ -532,7 +577,10 @@ def get_flax_model(
         get_mrope_input_positions_fn=get_mrope_input_positions_fn,
     )
 
-    if pooler is not None:
+    if pooler is not None and getattr(pooler, "pools_device_logits", False):
+        # The model-built pooler consumes device logits directly.
+        pooler_fn = pooler
+    elif pooler is not None:
         import torchax
         from torchax.interop import torch_view
         from vllm.v1.pool.metadata import PoolingMetadata
@@ -560,6 +608,13 @@ def get_flax_model(
 
                 # Execute pooling on CPU
                 outputs = pooler(torch_states, pooling_metadata)
+
+                # DispatchPooler returns a dense [num_reqs, hidden] tensor
+                # when all requests share a task (vllm-project/vllm#62940),
+                # but ModelRunnerOutput.pooler_output must be a per-request
+                # list: the scheduler does `if pooler_outputs` on it.
+                if isinstance(outputs, torch.Tensor):
+                    outputs = list(outputs.unbind(0))
                 return outputs
 
         pooler_fn = compute_pooler_output
@@ -649,44 +704,54 @@ def get_model(
     is_draft_model: bool = False,
     shared_params: Optional[dict[str, jax.Array]] = None,
 ) -> ModelInterface:
-    if is_draft_model:
-        impl = envs.DRAFT_MODEL_IMPL_TYPE
-    else:
-        impl = envs.MODEL_IMPL_TYPE
-    logger.info(f"Loading model with MODEL_IMPL_TYPE={impl}")
-    if impl == "auto":
-        impl = resolve_model_architecture(vllm_config, is_draft_model)
-        logger.info(f"Resolved MODEL_IMPL_TYPE 'auto' to '{impl}'")
+    # Warning: Please DO NOT remove the below logging line.
+    # If you are making changes, inform/reach out to https://github.com/sethiay.
+    logger.info(
+        "Loading model with MODEL_IMPL_TYPE=%s",
+        envs.DRAFT_MODEL_IMPL_TYPE if is_draft_model else envs.MODEL_IMPL_TYPE)
+    impl = resolve_model_impl_type(vllm_config, is_draft_model)
 
     match impl:
         case "flax_nnx":
-            with jax.set_mesh(mesh):
-                arch = getattr(vllm_config.model_config.hf_config,
-                               "architectures", [None])[0]
-                if vllm_config.parallel_config.pipeline_parallel_size > 1 and arch in _PP_DISABLED_MODELS:
-                    logger.warning(
-                        "PP is not fully supported on Jax flax_nnx %s models yet, fallback to vllm models.",
-                        arch)
-                    return get_vllm_model(vllm_config, rng, mesh,
-                                          is_draft_model, shared_params)
-                try:
-                    # Try to load the flax model first
+            arch = getattr(vllm_config.model_config.hf_config, "architectures",
+                           [None])[0]
+            if vllm_config.parallel_config.pipeline_parallel_size > 1 and arch in _PP_DISABLED_MODELS:
+                logger.warning(
+                    "PP is not fully supported on Jax flax_nnx %s models yet, fallback to vllm models.",
+                    arch)
+                return get_vllm_model(vllm_config, rng, mesh, is_draft_model,
+                                      shared_params)
+            try:
+                # Try to load the flax model first
+                with jax.set_mesh(mesh):
                     return get_flax_model(vllm_config, rng, mesh,
                                           is_draft_model)
-                except UnsupportedArchitectureError as e:
-                    # Convert the error message to a string to check its contents
-                    error_msg = str(e)
+            except UnsupportedArchitectureError as e:
+                # Convert the error message to a string to check its contents
+                error_msg = str(e)
 
-                    logger.warning(error_msg)
+                logger.warning(error_msg)
 
-                    # Fall back to the vLLM model and updating the dtype accordingly
-                    return get_vllm_model(vllm_config, rng, mesh,
-                                          is_draft_model, shared_params)
+                # Fall back to the vLLM model and updating the dtype accordingly
+                return get_vllm_model(vllm_config, rng, mesh, is_draft_model,
+                                      shared_params)
         case "vllm":
             return get_vllm_model(vllm_config, rng, mesh, is_draft_model,
                                   shared_params)
         case _:
             raise NotImplementedError(f"Unsupported MODEL_IMPL_TYPE: {impl}")
+
+
+def resolve_model_impl_type(vllm_config: VllmConfig,
+                            is_draft_model: bool = False) -> str:
+    """Effective model impl type ("flax_nnx" | "vllm"), resolving "auto"
+    from the model architecture."""
+    impl = (envs.DRAFT_MODEL_IMPL_TYPE
+            if is_draft_model else envs.MODEL_IMPL_TYPE)
+    if impl == "auto":
+        impl = resolve_model_architecture(vllm_config, is_draft_model)
+        logger.info("Resolved MODEL_IMPL_TYPE 'auto' to '%s'", impl)
+    return impl
 
 
 def resolve_model_architecture(vllm_config: VllmConfig,
@@ -745,6 +810,17 @@ def resolve_model_architecture(vllm_config: VllmConfig,
         f"{architectures}")
     arch = architectures[0]
     impl = "vllm" if arch in _VLLM_PREFERRED_ARCHITECTURES else "flax_nnx"
+    if impl == "flax_nnx" and not is_draft_model:
+        # A registered class may decline this configuration (for example a
+        # pooling model that only supports some pooler settings); use the
+        # vLLM implementation then instead of failing at load time.
+        try:
+            model_class = _get_model_architecture(hf_config)
+        except UnsupportedArchitectureError:
+            model_class = None
+        if model_class is not None and not _supports_vllm_config(
+                model_class, vllm_config):
+            return "vllm"
     return impl
 
 

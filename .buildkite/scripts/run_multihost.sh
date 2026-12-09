@@ -93,7 +93,7 @@ fi
 
 # Auto-generate SSH Key if it doesn't exist (e.g. in Buildkite CI)
 if [ ! -f ~/.ssh/id_rsa ]; then
-    echo "--- Auto-generating SSH key for passwordless auth..."
+    echo "~~~ Auto-generating SSH key for passwordless auth..."
     mkdir -p ~/.ssh
     ssh-keygen -t rsa -b 4096 -N "" -f ~/.ssh/id_rsa -q
 fi
@@ -105,7 +105,7 @@ cleanup() {
   if [[ "${CLEANUP_DONE:-}" == "true" ]]; then return; fi
   CLEANUP_DONE="true"
   set +e
-  echo "🧹 Cleaning up containers on head and workers..."
+  echo "~~~ 🧹 Cleaning up containers on head and workers..."
   IFS=',' read -r -a WORKER_IPS_ARRAY <<< "${WORKER_IPS:-}"
   
   echo "   -> Cleaning workers..."
@@ -136,7 +136,34 @@ cleanup() {
   echo "✅ Cleanup complete."
   set -e
 }
-trap cleanup EXIT SIGINT SIGTERM
+
+# Buildkite expands the last `---` group whenever a log contains no `+++` group
+# at all, so a failing job used to open on whatever the cleanup trap printed
+# last. Run cleanup first, then emit the failure summary as a `+++` group: it is
+# expanded by default, and its presence suppresses the `---` fallback entirely.
+on_exit() {
+  local rc=$?
+  cleanup
+  { set +x; } 2>/dev/null
+  if [[ ${rc} -ne 0 ]]; then
+    echo "+++ :boom: ${BUILDKITE_LABEL:-Multihost run} failed (exit ${rc})"
+    if [[ -s /tmp/vllm_serve.log ]]; then
+      local fatal
+      fatal=$(grep -m5 -E '\b[A-Za-z_]*(Error|Exception): |\[Errno [0-9]+\]|EngineCore failed to start|ActorDiedError' /tmp/vllm_serve.log || true)
+      if [[ -n "${fatal}" ]]; then
+        echo "First errors in the vLLM server log:"
+        echo "${fatal}"
+        echo
+      fi
+      echo "Last 40 lines of the vLLM server log:"
+      tail -n 40 /tmp/vllm_serve.log
+    else
+      echo "No vLLM server log was produced; the run failed during cluster bring-up."
+    fi
+  fi
+  return ${rc}
+}
+trap on_exit EXIT SIGINT SIGTERM
 
 wait_for_server() {
   local port=$1
@@ -205,14 +232,11 @@ wait_for_server() {
   return 1
 }
 
-PROJECT="$(gcloud config get-value project)"
-GCR_REPO="us-central1-docker.pkg.dev/${PROJECT}/tpu-inference"
-
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 TOP_DIR=$(dirname "$(dirname "$SCRIPT_DIR")")
 
 # Prune Head Node BEFORE building the new image to ensure we have disk space
-echo "--- Pruning Docker on Head Node to clear disk space..."
+echo "~~~ Pruning Docker on Head Node to clear disk space..."
 docker system prune -a --volumes -f || true
 
 # Source the environment setup script
@@ -223,16 +247,24 @@ source "$SCRIPT_DIR/setup_docker_env.sh"
 # progress, so the trace adds nothing; xtrace is on for this whole script, so
 # turn it off across the call and back on after.
 { set +x; } 2>/dev/null
-# Determine the Docker image name and registry path.
-# Use the local image for multi-host benchmarks; otherwise, default to the remote GCR image.
-if [[ "${IS_MULTI_HOST_BENCH:-false}" == "true" ]]; then
+# In CI, run the image the build step already pushed to tpu-inference-ci, and
+# have the workers pull it from there too. Building and pushing from the TPU
+# host would need a registry the agent's service account can write to, and
+# agents in other projects have no such registry.
+if [ -n "${BUILDKITE:-}" ]; then
+  export USE_PREBUILT_IMAGE="${USE_PREBUILT_IMAGE:-1}"
+fi
+if [[ "${IS_MULTI_HOST_BENCH:-false}" == "true" || "${USE_PREBUILT_IMAGE:-0}" == "1" ]]; then
   IMAGE_NAME='vllm-tpu'
   setup_environment "$IMAGE_NAME"
   # Use the exported CI cache image path so Worker Nodes can pull it directly
   DOCKER_IMAGE="${EXPORTED_CI_CACHE_IMAGE:-$IMAGE_NAME:latest}"
 else
-  IMAGE_NAME="${GCR_REPO}/vllm-tpu"
-  # Pass "true" to enable pushing to GCR
+  # Without a CI image (a manual run of uncommitted code, or a step that sets
+  # USE_PREBUILT_IMAGE=0), build it here and push it to the caller's own
+  # project for the workers to pull.
+  PROJECT="$(gcloud config get-value project)"
+  IMAGE_NAME="us-central1-docker.pkg.dev/${PROJECT}/tpu-inference/vllm-tpu"
   setup_environment "${IMAGE_NAME}" "true"
   DOCKER_IMAGE="${IMAGE_NAME}:${BUILDKITE_COMMIT:-latest}"
 fi
@@ -336,12 +368,25 @@ if [[ "${VLLM_SERVE_CMD}" =~ --port[=\ ]+([0-9]+) ]]; then
 fi
 
 # Clean up potential leftovers from previous runs
-echo "--- Cleaning up previous cluster state..."
+echo "~~~ Cleaning up previous cluster state..."
 cleanup
 CLEANUP_DONE="false"
 
 # Safely parse EXTRA_DOCKER_ARGS into an array to prevent word-splitting on spaces
 eval "declare -a EXTRA_DOCKER_ARGS_ARRAY=(${EXTRA_DOCKER_ARGS:-})"
+
+# Optional extra container environment for BOTH the head and the worker nodes.
+# MULTIHOST_ENV_VARS is a newline-separated list of KEY=VALUE pairs; values may
+# contain spaces. Env vars inlined into the serve command only reach the head
+# process, so anything the Ray workers read (e.g. weight-loading knobs) has to
+# be in their container environment. JSON case mode gets this from the case's
+# server env above; this gives the direct CLI mode the same.
+if [ -n "${MULTIHOST_ENV_VARS:-}" ]; then
+    while IFS= read -r env_item; do
+        [ -z "${env_item}" ] && continue
+        DOCKER_ENV_ARGS+=("-e" "${env_item}")
+    done <<< "${MULTIHOST_ENV_VARS}"
+fi
 
 # Serialize DOCKER_ENV_ARGS safely for SSH injection to Worker Nodes.
 if [ ${#DOCKER_ENV_ARGS[@]} -gt 0 ]; then

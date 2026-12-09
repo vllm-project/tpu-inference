@@ -17,7 +17,7 @@ from vllm.distributed.parallel_state import (ensure_model_parallel_initialized,
 from vllm.tasks import SupportedTask
 from vllm.v1 import utils as vllm_utils
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
@@ -34,6 +34,22 @@ from tpu_inference.offload.metrics import TPUKVCacheStatsLogger
 from tpu_inference.runner.tpu_runner import TPUModelRunner
 
 logger = init_logger(__name__)
+
+
+def _chips_per_process_bounds(num_chips: int) -> str:
+    # A 4-chip TPU tray / sub-slice has a 2x2x1 2D ICI topology rather than 1x4x1.
+    if num_chips == 4:
+        return "2,2,1"
+    return f"1,{num_chips},1"
+
+
+def _enable_multiple_libtpu_load() -> None:
+    # XLA's TryAcquireTpuLock() treats TPU_CHIPS_PER_PROCESS_BOUNDS="2,2,1"
+    # as full-host usage and contends on /tmp/libtpu_lockfile when multiple
+    # 4-chip worker processes share an 8-chip host unless
+    # ALLOW_MULTIPLE_LIBTPU_LOAD is enabled.
+    if not os.environ.get("ALLOW_MULTIPLE_LIBTPU_LOAD"):
+        os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "true"
 
 
 @dataclass
@@ -80,13 +96,19 @@ class PPConfig:
                 multihost_backend = envs.TPU_MULTIHOST_BACKEND
                 # For multi-host PP, each host is an independent JAX cluster,
                 # so chips always start from index 0 on each host.
-                start_chip = 0 if multihost_backend == "ray" else self.rank * chips_per_stage
+                start_chip = (0 if multihost_backend == "ray" else self.rank *
+                              chips_per_stage)
+                end_chip = start_chip + chips_per_stage
+                ordered_chips = tpu_info.get_ordered_chip_ids()
+                stage_chips = (ordered_chips[start_chip:end_chip]
+                               if len(ordered_chips) >= end_chip else range(
+                                   start_chip, end_chip))
                 self.default_tpu_visible_chips = ",".join(
-                    str(i)
-                    for i in range(start_chip, start_chip + chips_per_stage))
+                    str(i) for i in stage_chips)
 
-                # Set bounds to match the visible chips exactly.
-                self.default_tpu_chips_per_process_bounds = f"1,{chips_per_stage},1"
+                # Set bounds to match the visible chips topology.
+                self.default_tpu_chips_per_process_bounds = (
+                    _chips_per_process_bounds(chips_per_stage))
 
 
 _STANDARD_KEYS = frozenset({
@@ -179,6 +201,7 @@ class TPUWorker(WorkerBase):
 
     _weight_update_active: bool = False
     _kv_cache_freed: bool = False
+    _raiden_rl_weight_sync: Any = None
 
     def __init__(
         self,
@@ -292,20 +315,25 @@ class TPUWorker(WorkerBase):
                 f"{total_chips} chips. Reduce --data-parallel-size or "
                 f"--tensor-parallel-size.")
 
-        visible_chips = ",".join(str(c) for c in range(start_chip, end_chip))
+        ordered_chips = tpu_info.get_ordered_chip_ids()
+        rank_chips = (ordered_chips[start_chip:end_chip] if len(ordered_chips)
+                      >= end_chip else range(start_chip, end_chip))
+        visible_chips = ",".join(str(c) for c in rank_chips)
+        chips_bounds = _chips_per_process_bounds(chips_per_rank)
         # Unique libtpu port per rank so the runtimes can coexist on a host.
-        tpu_port = jax_parallel_state.BASE_JAX_PORT + dp_rank
+        tpu_port = jax_parallel_state.BASE_TPU_PROCESS_PORT + dp_rank
 
         os.environ["TPU_VISIBLE_CHIPS"] = visible_chips
-        os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] = f"1,{chips_per_rank},1"
+        os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] = chips_bounds
         os.environ["TPU_PROCESS_BOUNDS"] = "1,1,1"
         os.environ["TPU_PROCESS_PORT"] = str(tpu_port)
         os.environ["TPU_PROCESS_ADDRESSES"] = f"localhost:{tpu_port}"
         os.environ["CLOUD_TPU_TASK_ID"] = "0"
+        _enable_multiple_libtpu_load()
         logger.info(
             "Multi-process DP | rank=%d | TPU_VISIBLE_CHIPS=%s | "
-            "TPU_CHIPS_PER_PROCESS_BOUNDS=1,%d,1 | TPU_PROCESS_PORT=%d",
-            dp_rank, visible_chips, chips_per_rank, tpu_port)
+            "TPU_CHIPS_PER_PROCESS_BOUNDS=%s | TPU_PROCESS_PORT=%d", dp_rank,
+            visible_chips, chips_bounds, tpu_port)
 
     def init_device(self,
                     tpu_process_bounds="",
@@ -327,6 +355,7 @@ class TPUWorker(WorkerBase):
                 "TPU_PROCESS_BOUNDS",
                 "TPU_CHIPS_PER_PROCESS_BOUNDS",
                 "TPU_VISIBLE_CHIPS",
+                "ALLOW_MULTIPLE_LIBTPU_LOAD",
             ]
             env_dump = {v: os.environ.get(v) for v in tpu_env_vars}
             logger.debug(
@@ -343,13 +372,14 @@ class TPUWorker(WorkerBase):
             else:
                 # Single host PP logic
                 tpu_ports = [
-                    jax_parallel_state.BASE_JAX_PORT + i
+                    jax_parallel_state.BASE_TPU_PROCESS_PORT + i
                     for i in range(self.pp_config.pp_world_size)
                 ]
                 os.environ["TPU_PROCESS_ADDRESSES"] = ",".join(
                     [f"localhost:{port}" for port in tpu_ports])
                 os.environ["TPU_PROCESS_PORT"] = f"{tpu_ports[self.rank]}"
                 os.environ["CLOUD_TPU_TASK_ID"] = f"{self.rank}"
+                _enable_multiple_libtpu_load()
 
             os.environ[
                 "TPU_PROCESS_BOUNDS"] = tpu_process_bounds \
@@ -509,7 +539,7 @@ class TPUWorker(WorkerBase):
                                    self.rank - 1)
 
     def determine_available_memory(self) -> int:
-        gpu_memory_utilization = self.cache_config.gpu_memory_utilization
+        gpu_memory_utilization = self.cache_config.resolved_gpu_memory_utilization
         hbm_usage = utils.hbm_usage_bytes(self.devices)
         total_hbm_limit = total_hbm_used = 0
         for used, limit in hbm_usage:
@@ -537,12 +567,12 @@ class TPUWorker(WorkerBase):
                 staging_buffer_pages = envs.TPU_OFFLOAD_NUM_STAGING_BLOCKS
 
                 # TODO(jcgu): verify page_size_bytes
-                kv_cache_specs = self.get_kv_cache_spec()
-                num_layers = len(kv_cache_specs)
-                assert len(kv_cache_specs) >= 1
+                layer_configs = self.get_kv_cache_layer_configs()
+                num_layers = len(layer_configs)
+                assert len(layer_configs) >= 1
                 # TODO(jcgu): hybrid-kv is not supported yet.
-                _layer_name, _layer_spec = next(iter(kv_cache_specs.items()))
-                vllm_page_size_bytes = _layer_spec.page_size_bytes
+                _layer_name, _layer_cfg = next(iter(layer_configs.items()))
+                vllm_page_size_bytes = _layer_cfg.spec.page_size_bytes
                 # rpa_page_size_bytes = get_rpa_page_size_bytes(self.model_runner.mesh,
                 #                                             kv_cache_specs)
                 stage_buffer_size_bytes = staging_buffer_pages * num_layers * vllm_page_size_bytes
@@ -575,7 +605,7 @@ class TPUWorker(WorkerBase):
         # NOTE: This method intentionally returns a concrete vLLM type, which
         # violates the pure abstract contract of the base class. This is a
         # deliberate, temporary compromise for the same reasons outlined in
-        # the `get_kv_cache_spec` method.
+        # the `get_kv_cache_layer_configs` method.
         if self.parallel_config.pipeline_parallel_size == 1 or self.rank == 0:
             intermediate_tensors = None
         else:
@@ -682,20 +712,29 @@ class TPUWorker(WorkerBase):
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.model_runner.get_supported_tasks()
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         # NOTE: This method intentionally returns a concrete vLLM type, which
         # violates the pure abstract contract of the base class. This is a
         # deliberate, temporary compromise.
         #
         # The vLLM executor that calls this method expects the concrete
-        # `vllm.KVCacheSpec` object to perform its own internal logic. If we
-        # returned an abstract adapter, the vLLM code would break.
-        #
-        # The ideal long-term solution is for the vLLM DI container to be
-        # responsible for this translation. When vLLM can be modified, this
-        # method should be changed to return `dict[str, AbstractKVCacheSpec]`,
-        # and the vLLM side should be updated to handle the translation.
-        return self.model_runner.get_kv_cache_spec()
+        # `vllm.KVCacheLayerConfig` object to perform its own internal logic.
+        return self.model_runner.get_kv_cache_layer_configs()
+
+    def get_mamba_num_blocks(self) -> int | None:
+        """Return scheduler-usable mamba blocks allocated by this worker.
+
+        Excludes runner-owned spec-decode scratch rows in align mode; None if
+        the model has no mamba layers. Read over `collective_rpc`.
+        """
+        kv_cache_manager = self.model_runner.kv_cache_manager
+        if kv_cache_manager.actual_mamba_num_blocks is None:
+            return None
+        return kv_cache_manager.scheduler_mamba_num_blocks(
+            kv_cache_manager.actual_mamba_num_blocks)
+
+    def get_num_gpu_blocks_override(self) -> int | None:
+        return self.model_runner.cache_config.num_gpu_blocks_override
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         """Get KV connector metadata from this worker if available."""
@@ -729,10 +768,16 @@ class TPUWorker(WorkerBase):
     def init_weight_transfer_engine(self, init_info: Dict[str, Any]) -> None:
         """Prepare the transport.
 
-        No setup is needed today; Raiden will build its `WeightSynchronizer`
-        here.
+        Binds this worker's live weights to Raiden's `WeightSynchronizer`
+        so subsequent `raiden_h2d`/`get_raiden_metadata` calls have
+        something to operate on.
         """
         logger.info("init_weight_transfer_engine: %s", sorted(init_info or {}))
+        self.bind_raiden_sync(
+            worker_index=init_info.get("worker_index", 0),
+            parallelism=init_info.get("parallelism", 4),
+            job_name=init_info.get("job_name", "rollout"),
+        )
 
     def start_weight_update(self, free_kv_cache: bool = True) -> None:
         """Open a weight update session.
@@ -775,6 +820,105 @@ class TPUWorker(WorkerBase):
 
     def reinitialize_kv_cache(self) -> None:
         self.model_runner.reinitialize_kv_cache()
+
+    def get_weights_state(self) -> Any:
+        """Builds the weight PyTree (possibly `nnx.State`) from the runner.
+
+        Same-process callers only -- the result can hold live TPU arrays,
+        unserializable over collective_rpc. Used directly by same-process
+        callers, and by `bind_raiden_sync` to bind Raiden in-process.
+        Cross the collective_rpc boundary via `bind_raiden_sync` /
+        `get_raiden_metadata` instead.
+        """
+        from tpu_inference.rl import \
+            raiden_worker_sync  # pylint: disable=g-import-not-at-top
+
+        return raiden_worker_sync.extract_weight_state(
+            getattr(self.model_runner, "state", None),
+            getattr(self.model_runner, "model", None),
+        )
+
+    def _require_raiden_sync(self, op: str) -> Any:
+        sync = self._raiden_rl_weight_sync
+        if sync is None:
+            raise RuntimeError(f"bind_raiden_sync must run before {op}.")
+        return sync
+
+    def bind_raiden_sync(self,
+                         worker_index: int = 0,
+                         parallelism: int = 4,
+                         job_name: str = "rollout",
+                         auto_h2d: Optional[bool] = None) -> dict:
+        """Binds this worker's live weights to Raiden and returns wire-safe
+        registration metadata (never the arrays)."""
+        from tpu_inference.rl import \
+            raiden_worker_sync  # pylint: disable=g-import-not-at-top
+
+        state = self.get_weights_state()
+        worker_idx = worker_index if worker_index != 0 else getattr(
+            self, "rank", 0)
+        if self._raiden_rl_weight_sync is None:
+            self._raiden_rl_weight_sync = raiden_worker_sync.RaidenWorkerSync(
+                job_name=job_name,
+                worker_index=worker_idx,
+                parallelism=parallelism,
+                auto_h2d=auto_h2d,
+            )
+        else:
+            # Re-bind: the transport is reused, but the caller may have moved
+            # this worker to a different Raiden job (per-replica job names), and
+            # metadata_dict() would otherwise re-register under the stale one.
+            self._raiden_rl_weight_sync.job_name = job_name
+            self._raiden_rl_weight_sync.worker_index = worker_idx
+        self._raiden_rl_weight_sync.bind(state, auto_h2d=auto_h2d)
+        return self._raiden_rl_weight_sync.metadata_dict()
+
+    def refresh_model_state_leaves(self) -> None:
+        """Re-points the runner's dispatch view at the freshly synced weights.
+
+        `model_fn` takes `state_leaves` as its first argument; it is derived
+        from `state` at load time and goes stale once the weights behind
+        `state` are replaced.
+        """
+        self.model_runner.refresh_state_leaves()
+
+    def get_raiden_metadata(self) -> dict:
+        """Re-fetches the current binding's wire-safe metadata without rebinding."""
+        return self._require_raiden_sync("get_raiden_metadata").metadata_dict()
+
+    def raiden_h2d(self, uuid: Optional[int] = None) -> dict:
+        """Blocks until the transfer that just landed is visible on-device.
+
+        Returns tensor checksums when `VERIFY_WEIGHTS=true`.
+        """
+        sync = self._require_raiden_sync("raiden_h2d")
+        sync.h2d(uuid=uuid)
+        if envs.VERIFY_WEIGHTS:
+            return sync.checksums()
+        return {}
+
+    def raiden_metrics(self) -> dict:
+        return self._require_raiden_sync("raiden_metrics").metrics()
+
+    def reset_encoder_cache(self) -> None:
+        self.model_runner.reset_encoder_cache()
+
+    def synchronize_device(self) -> None:
+        """Block until in-flight device work completes."""
+        jax.effects_barrier()
+
+    def sleep(self, level: int = 1) -> None:
+        raise NotImplementedError(
+            "Sleep mode is not supported on TPU: there is no analogue of "
+            "CUDA's virtual-memory allocator for offloading weights. Use "
+            "`pause_generation()` to stop scheduling (equivalent to sleep "
+            "level 0), and the weight-update session "
+            "(`start_weight_update`/`finish_weight_update`) to release and "
+            "restore KV cache memory.")
+
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        raise NotImplementedError(
+            "Sleep mode is not supported on TPU; see TPUWorker.sleep.")
 
     def add_lora(self, lora_request: Any) -> bool:
         return self.model_runner.add_lora(lora_request)
