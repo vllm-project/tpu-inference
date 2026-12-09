@@ -34,6 +34,8 @@ from tpu_inference.kernels.flash_attention.kernel import (
 from tpu_inference.kernels.mla.v2.kernel import mla_ragged_paged_attention
 from tpu_inference.kernels.mla.v2.tuned_params import (TuningKey,
                                                        get_tuned_params)
+from tpu_inference.layers.common.attention_backend import (AttentionBackend,
+                                                           RPAAttentionBackend)
 from tpu_inference.layers.common.attention_metadata import (
     AttentionMetadata, SharedAttentionMetadata)
 from tpu_inference.layers.common.cp_attention import dcp_forward, pcp_forward
@@ -403,6 +405,26 @@ def sharded_splash_attention(
         ))
 
 
+def rpa_block_size_kwargs() -> dict[str, tuple[int, int, int, int]]:
+    """Optional RPA v3 block-size overrides from env, for the call site to
+    forward with ``**``.
+
+    The kernel is self-contained and never reads env, so every call site must
+    supply these (the vLLM-model path in layers/jax/attention/attention.py and
+    the MaxText path below). Without it the RPA_V3_*_BLOCK_SIZES vars are
+    silently ignored and the kernel falls back to get_default_block_sizes().
+    Each var is a comma-separated 4-tuple ``(bq_sz, bkv_sz, bq_csz, bkv_csz)``;
+    a key is included only when its var is non-empty, so the default call is
+    unchanged.
+    """
+    env_to_kwarg = {
+        "d_block_sizes": envs.RPA_V3_DECODE_BLOCK_SIZES,
+        "p_block_sizes": envs.RPA_V3_PREFILL_BLOCK_SIZES,
+        "m_block_sizes": envs.RPA_V3_MIXED_BLOCK_SIZES,
+    }
+    return {k: tuple(v) for k, v in env_to_kwarg.items() if v}
+
+
 def sharded_ragged_paged_attention(
     mesh: Mesh,
     q: jax.Array,
@@ -476,6 +498,11 @@ def sharded_ragged_paged_attention(
             "update_kv_cache=False (KV-share) is not supported on the "
             "head_dim==64 RPA kernel.")
 
+    if use_hd64 and not use_causal_mask:
+        raise NotImplementedError(
+            "Bidirectional attention is not supported on the head_dim==64 "
+            "RPA kernel")
+
     def _ragged_paged_attention(*args):
         kwargs = dict(
             sm_scale=sm_scale,
@@ -493,6 +520,10 @@ def sharded_ragged_paged_attention(
             kwargs["use_causal_mask"] = use_causal_mask
             if envs.USE_BATCHED_RPA_KERNEL:
                 kwargs["decode_query_size"] = decode_query_size
+            else:
+                # RPA_V3_*_BLOCK_SIZES are v3-kernel knobs; the experimental
+                # batched kernel takes its own BlockSizes configs instead.
+                kwargs.update(rpa_block_size_kwargs())
         return func(*args, **kwargs)
 
     return jax.shard_map(
@@ -519,11 +550,13 @@ def attention(
     v_scale: float | None = None,
     sinks: jax.Array | None = None,
     update_kv_cache: bool = True,
-    use_causal_mask: bool = True,
+    use_causal_mask: bool | None = None,
     shared_attention_metadata: SharedAttentionMetadata | None = None,
     attn_logits_soft_cap: float | None = None,
     decode_query_size: int = 1,
+    attention_backend: AttentionBackend | None = None,
 ) -> Tuple[jax.Array, jax.Array]:
+    # attention_backend: the TPU attention backend to run; None runs RPA.
     # T: seq_len
     # N: num_heads
     # K: num_kv_heads
@@ -543,10 +576,60 @@ def attention(
         sm_scale = head_dim_original**-0.5
 
     md = attention_metadata
+    if use_causal_mask is None:
+        use_causal_mask = md.use_causal_mask
     # shared_attention_metadata is None for flax models, and is used for vllm models to share the metadata across layers.
     shared_md = shared_attention_metadata if shared_attention_metadata is not None else md
 
+    return (attention_backend or RPAAttentionBackend()).attention(
+        kv_cache,
+        q,
+        k,
+        v,
+        md,
+        shared_md,
+        mesh,
+        head_dim_original=head_dim_original,
+        sm_scale=sm_scale,
+        attention_chunk_size=attention_chunk_size,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        sinks=sinks,
+        update_kv_cache=update_kv_cache,
+        use_causal_mask=use_causal_mask,
+        attn_logits_soft_cap=attn_logits_soft_cap,
+        decode_query_size=decode_query_size)
+
+
+def rpa_attention(
+    kv_cache: jax.Array,
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    md: AttentionMetadata,
+    shared_md: AttentionMetadata | SharedAttentionMetadata,
+    mesh: Mesh,
+    *,
+    head_dim_original: int,
+    sm_scale: float,
+    attention_chunk_size: int | None,
+    q_scale: float | None,
+    k_scale: float | None,
+    v_scale: float | None,
+    sinks: jax.Array | None,
+    update_kv_cache: bool,
+    use_causal_mask: bool,
+    attn_logits_soft_cap: float | None,
+    decode_query_size: int,
+) -> Tuple[jax.Array, jax.Array]:
+    """The body of RPAAttentionBackend.attention, its only caller: ragged
+    paged attention, or dcp_forward / pcp_forward under decode / prefill
+    context parallelism."""
     if 'dcp' in mesh.shape and mesh.shape['dcp'] > 1:
+        if not use_causal_mask:
+            raise NotImplementedError(
+                "Bidirectional attention is not supported with DCP")
         return dcp_forward(
             mesh,
             q,
@@ -560,6 +643,7 @@ def attention(
             q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
+            is_decode=shared_md.is_decode,
         )
     if 'pcp' in mesh.shape and mesh.shape['pcp'] > 1:
         return pcp_forward(
