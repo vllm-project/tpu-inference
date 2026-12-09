@@ -150,7 +150,13 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
                             (0, max_num_seq + 1 - cu_q_lens.shape[0]))
         kv_lens = jnp.array(kv_lens, dtype=jnp.int32)
         kv_lens = jnp.pad(kv_lens, (0, max_num_seq - kv_lens.shape[0]))
-        distribution = jnp.array([0, 0, len(seq_lens)], dtype=jnp.int32)
+        if decode_only:
+            # As in the fused decode loop: every sequence is in the decode
+            # range, so the decode launch alone covers the batch.
+            assert all(q_len == 1 for q_len, _ in seq_lens)
+            distribution = jnp.array([len(seq_lens)] * 3, dtype=jnp.int32)
+        else:
+            distribution = jnp.array([0, 0, len(seq_lens)], dtype=jnp.int32)
 
         args = (
             q,
