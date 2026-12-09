@@ -28,6 +28,7 @@ vllm serve Qwen/Qwen3-4B \
     --port 8000 \
     --tensor-parallel-size 8 \
     --enable-prefix-caching \
+    --enable-prompt-tokens-details \
     --async-scheduling \
     --max-num-seqs 256 \
     --max-model-len 32768

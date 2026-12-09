@@ -347,6 +347,8 @@ def save_trajectory_metrics(
                     stat.get("output_tokens"),
                     "input_history_tokens":
                     stat.get("input_history_tokens"),
+                    "cached_tokens":
+                    stat.get("cached_tokens"),
                     "success":
                     stat.get("success"),
                 }
@@ -481,6 +483,10 @@ async def run_grpo_stream(
 
             prompt_tokens = usage["prompt_tokens"]
             assistant_tokens = usage["completion_tokens"]
+            # Prompt tokens served from the prefix cache. vLLM reports them
+            # only when started with --enable-prompt-tokens-details.
+            cached_tokens = (usage.get("prompt_tokens_details")
+                             or {}).get("cached_tokens")
 
             if ttft is None:
                 ttft = total_time_ms
@@ -510,6 +516,7 @@ async def run_grpo_stream(
                 "total_time_ms": round(total_time_ms, 2),
                 "output_tokens": assistant_tokens,
                 "input_history_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
                 "success": True,
                 "response_text": assistant_response,
             }
@@ -662,6 +669,19 @@ async def run_group(
     return flat_results
 
 
+def format_cache_hit_rate(stats: list[dict[str, Any]]) -> str:
+    """Formats the share of prompt tokens served from the prefix cache."""
+    if not stats:
+        return "N/A"
+    if any(s.get("cached_tokens") is None for s in stats):
+        return ("not reported by server (start vLLM with "
+                "--enable-prompt-tokens-details)")
+    cached = sum(s["cached_tokens"] for s in stats)
+    prompt = sum(s["input_history_tokens"] for s in stats)
+    rate = cached / prompt * 100.0 if prompt > 0 else 0.0
+    return f"{cached:,}/{prompt:,} tokens ({rate:.2f}%)"
+
+
 def print_report(
     all_stats: list[dict[str, Any]],
     total_duration_sec: float,
@@ -737,9 +757,10 @@ def print_report(
     print(f"Output Tokens / sec:       {output_tokens_per_sec:.2f}")
     print(f"Total Tokens / sec:        {total_tokens_per_sec:.2f}")
 
-    # Divide Turn 1 TTFT into "Prefill/Miss" vs "Cached/Hit" streams
-    turn1_miss_ttft = []
-    turn1_hit_ttft = []
+    # Split Turn 1 TTFT into the slowest request of each group and the rest.
+    # This says nothing about the cache; see the prefix cache section below.
+    turn1_slowest_ttft = []
+    turn1_rest_ttft = []
     subsequent_ttft = []
     all_tpot = []
 
@@ -760,9 +781,9 @@ def print_report(
         if not stats:
             continue
         sorted_stats = sorted(stats, key=lambda x: x["ttft_ms"], reverse=True)
-        turn1_miss_ttft.append(sorted_stats[0]["ttft_ms"])
+        turn1_slowest_ttft.append(sorted_stats[0]["ttft_ms"])
         for rem in sorted_stats[1:]:
-            turn1_hit_ttft.append(rem["ttft_ms"])
+            turn1_rest_ttft.append(rem["ttft_ms"])
 
     print("-" * 80)
     print("LATENCY METRICS")
@@ -779,26 +800,21 @@ def print_report(
         print(f"{label:<30} Avg: {avg:8.2f}ms | p50: {p50:8.2f}ms | "
               f"p90: {p90:8.2f}ms | p99: {p99:8.2f}ms")
 
-    print_latency_row("Turn 1 - Cache Miss (Prefill)", turn1_miss_ttft)
-    print_latency_row("Turn 1 - Cache Hit (Cached)", turn1_hit_ttft)
+    print_latency_row("Turn 1 - Slowest in Group", turn1_slowest_ttft)
+    print_latency_row("Turn 1 - Rest of Group", turn1_rest_ttft)
     print_latency_row("Turns 2+ - TTFT (Multi-turn)", subsequent_ttft)
     print_latency_row("TPOT (Time per Output Token)", all_tpot)
 
-    # Prefix Cache Hit Ratio Analysis
-    total_turn1 = len(turn1_miss_ttft) + len(turn1_hit_ttft)
-    if total_turn1 > 0:
-        hit_ratio = (len(turn1_hit_ttft) / total_turn1) * 100.0
-        print(
-            f"\nTurn 1 Prefix Cache Hits:  {len(turn1_hit_ttft)}/{total_turn1} ({hit_ratio:.2f}%)"
-        )
-        if turn1_miss_ttft:
-            miss_avg = sum(turn1_miss_ttft) / len(turn1_miss_ttft)
-            hit_avg = sum(turn1_hit_ttft) / len(
-                turn1_hit_ttft) if turn1_hit_ttft else 0
-            speedup = miss_avg / hit_avg if hit_avg > 0 else 1.0
-            print(
-                f"Prefix Cache Speedup:      {speedup:.2f}x faster TTFT on hits!"
-            )
+    # Prefix cache hit rate, from the cached prompt tokens the server reports
+    print("-" * 80)
+    print("PREFIX CACHE (cached / prompt tokens, as reported by the server)")
+    print("-" * 80)
+    successful = [s for s in all_stats if s["success"]]
+    for label, turn_stats in (
+        ("Turn 1:", [s for s in successful if s["turn"] == 1]),
+        ("Turns 2+:", [s for s in successful if s["turn"] > 1]),
+    ):
+        print(f"{label:<27}{format_cache_hit_rate(turn_stats)}")
     print("=" * 80 + "\n")
 
 
