@@ -400,7 +400,7 @@ class _DisaggOrchestrator:
 def _create_engine_cores(
     slice_sizes: tuple[int, ...],
     vllm_config: VllmConfig,
-    log_stats: bool,
+    collect_stats: bool,
     executor_fail_callback: Optional[Callable] = None,
 ) -> list[vLLMEngineCore]:
     engine_cores = []
@@ -408,7 +408,7 @@ def _create_engine_cores(
         engine_core = vLLMEngineCore(
             vllm_config,
             disagg_executor.DisaggExecutor,
-            log_stats,
+            collect_stats,
             executor_fail_callback,
         )
 
@@ -451,7 +451,7 @@ class DisaggEngineCore(vLLMEngineCore):
         self,
         vllm_config: VllmConfig,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         executor_fail_callback: Optional[Callable] = None,
     ):
         self.vllm_config = vllm_config
@@ -480,7 +480,7 @@ class DisaggEngineCore(vLLMEngineCore):
         self._prefill_engines = _create_engine_cores(
             prefill_slice_sizes,
             vllm_config,
-            log_stats,
+            collect_stats,
             executor_fail_callback,
         )
         logger.info(
@@ -490,7 +490,7 @@ class DisaggEngineCore(vLLMEngineCore):
         self._decode_engines = _create_engine_cores(
             decode_slice_sizes,
             vllm_config,
-            log_stats,
+            collect_stats,
             executor_fail_callback,
         )
         logger.info(
@@ -615,7 +615,7 @@ class DisaggEngineCoreProc(vLLMEngineCoreProc):
         local_client: bool,
         handshake_address: str,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         client_handshake_address: Optional[str] = None,
         engine_index: int = 0,
         **kwargs,
@@ -686,7 +686,7 @@ class DisaggEngineCoreProc(vLLMEngineCoreProc):
             self._prefill_engines = _create_engine_cores(
                 prefill_slice_sizes,
                 vllm_config,
-                log_stats,
+                collect_stats,
                 executor_fail_callback,
             )
             logger.info(
@@ -696,7 +696,7 @@ class DisaggEngineCoreProc(vLLMEngineCoreProc):
             self._decode_engines = _create_engine_cores(
                 decode_slice_sizes,
                 vllm_config,
-                log_stats,
+                collect_stats,
                 executor_fail_callback,
             )
             logger.info(
