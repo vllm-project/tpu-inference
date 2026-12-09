@@ -2354,12 +2354,12 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                 key=rejection_rng,
             )
 
-        logits = logits.astype(jnp.float32)
         if full_logits is not None:
             full_logits = full_logits.astype(jnp.float32)
         # Provide mesh context for out_shardings=P() on logprobs jits.
         with self.maybe_forbid_compile, jax.set_mesh(self.mesh):
             if tpu_sampling_metadata.logprobs:
+                logits = logits.astype(jnp.float32)
                 if spec_decode_metadata is not None:
                     if (logprobs_use_processed_logits(
                             self.model_config.logprobs_mode)
