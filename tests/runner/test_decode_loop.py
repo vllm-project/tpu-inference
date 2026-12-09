@@ -1015,10 +1015,14 @@ def test_continue_decode_marks_attention_metadata_decode_only():
     the attention kernels skip their prefill and mixed launches; not with
     decode context parallelism, which has its own path behind is_decode."""
     seen = []
+    seen_shared = []
 
     def mock_model_fn(state, kv_caches, current_tokens, attn_metadata, *args,
                       **kwargs):
         seen.append(attn_metadata.is_decode)
+        # For vLLM models, rpa_attention reads is_decode from the shared
+        # metadata, so the loop has to set it there too.
+        seen_shared.append(kwargs["shared_attention_metadata"].is_decode)
         hidden_states = attn_metadata.input_positions.astype(jnp.float32)[:,
                                                                           None,
                                                                           None]
@@ -1059,6 +1063,7 @@ def test_continue_decode_marks_attention_metadata_decode_only():
         sampling_metadata=None,
     )
     assert seen and all(seen)
+    assert seen_shared and all(seen_shared)
     assert decode_loop_module._loop_is_decode(None)
     assert decode_loop_module._loop_is_decode(
         SimpleNamespace(shape={
