@@ -242,10 +242,18 @@ def hbm_usage_bytes(devices: Any) -> List[Tuple[int, int]]:
             estimate = pathways_hbm_usage_gb(devices)
         except (RuntimeError, ValueError) as e:
             logger.warning(
-                "Failed to estimate HBM usage from live arrays: %s; "
-                "falling back to default %dGB limit.", e,
+                "Failed to estimate HBM limit from device kind: %s; "
+                "counting live arrays with default %dGB limit.", e,
                 _DEFAULT_HBM_LIMIT_BYTES // GBYTES)
-            return [(0, _DEFAULT_HBM_LIMIT_BYTES)] * len(devices)
+            try:
+                hbm_used = _live_arrays_bytes_by_device(devices)
+            except Exception as live_err:
+                logger.warning(
+                    "Failed to count live arrays (%s); defaulting used=0.",
+                    live_err)
+                hbm_used = {}
+            estimate = [(hbm_used.get(device, 0), _DEFAULT_HBM_LIMIT_BYTES)
+                        for device in devices]
         if not any(is_local):
             return estimate
         usage = [e if local else None for e, local in zip(estimate, is_local)]
@@ -319,10 +327,10 @@ def _resolve_buffer_device(buffer_data: Any, device_set: set[Any]) -> Any:
     return dev_attr()
 
 
-def pathways_hbm_usage_gb(devices: Any) -> List[Tuple[float, float]]:
+def _live_arrays_bytes_by_device(devices: Any) -> dict[Any, int]:
+    """Sum unique live JAX array buffer sizes per device."""
     live_arrays = jax.live_arrays()
-    hbm_used = defaultdict(int)
-    hbm_limit = get_device_hbm_limit()
+    hbm_used: dict[Any, int] = defaultdict(int)
     device_set = set(devices)
 
     # Track unique buffers to avoid double-counting when multiple Python
@@ -337,6 +345,12 @@ def pathways_hbm_usage_gb(devices: Any) -> List[Tuple[float, float]]:
                 dev = _resolve_buffer_device(buffer.data, device_set)
                 hbm_used[dev] += buffer.data.nbytes
 
+    return hbm_used
+
+
+def pathways_hbm_usage_gb(devices: Any) -> List[Tuple[float, float]]:
+    hbm_used = _live_arrays_bytes_by_device(devices)
+    hbm_limit = get_device_hbm_limit()
     return [(hbm_used[device], hbm_limit) for device in devices]
 
 

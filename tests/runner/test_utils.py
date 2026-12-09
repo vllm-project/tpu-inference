@@ -993,6 +993,33 @@ def test_host_extract_sampled_tokens_multihost_partitioned_shards():
     assert tokens == [[10], [11], [12], [13]]
 
 
+def test_host_extract_sampled_tokens_multihost_partial_shards_raises():
+    """Raises when local shards do not cover the full sampled token array."""
+    shard0 = MagicMock()
+    shard0.data = np.array([10, 11], dtype=np.int32)
+    shard0.index = (slice(0, 2), )
+
+    fake_arr = MagicMock(spec=jax.Array)
+    fake_arr.shape = (4, )
+    fake_arr.dtype = np.int32
+    fake_arr.is_fully_addressable = False
+    fake_arr.is_fully_replicated = False
+    fake_arr.sharding.has_addressable_devices = True
+    fake_arr.addressable_shards = [shard0]
+
+    with patch("tpu_inference.runner.utils.common_utils.safe_device_get",
+               side_effect=RuntimeError("Non-addressable array")):
+        with pytest.raises(RuntimeError, match="covered 2/4"):
+            host_extract_sampled_tokens(
+                runner=MagicMock(),
+                spec_decode_metadata=None,
+                sampled_output=fake_arr,
+                logits_indices_selector=None,
+                discard_sampled_tokens_req_indices=[],
+                num_reqs=4,
+            )
+
+
 def test_host_extract_sampled_tokens_no_addressable_devices():
     """Returns zero-initialized tokens when sharding has no addressable devices."""
     fake_arr = MagicMock(spec=jax.Array)

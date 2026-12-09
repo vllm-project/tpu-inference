@@ -209,9 +209,8 @@ def test_hbm_usage_bytes_multihost_device_without_process_index(_pi, _pc):
                 raise self._err
             return self._stats
 
-    remote_like = _FakeDevice(
-        err=RuntimeError("MemoryStats is only supported for addressable PjRt devices")
-    )
+    remote_like = _FakeDevice(err=RuntimeError(
+        "MemoryStats is only supported for addressable PjRt devices"))
     local1 = _FakeDevice(stats={
         "bytes_in_use": 90 * GBYTES,
         "bytes_limit": 128 * GBYTES
@@ -233,16 +232,30 @@ def test_hbm_usage_bytes_multihost_device_without_process_index(_pi, _pc):
 
 
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", False)
-@patch("tpu_inference.utils.pathways_hbm_usage_gb",
-       side_effect=RuntimeError("Expected TPU devices"))
-def test_hbm_usage_bytes_fallback_when_estimation_fails(_):
-    """Falls back to default 32GB limit when memory_stats and estimation both fail."""
+@patch("tpu_inference.utils.get_device_hbm_limit",
+       side_effect=ValueError("Unknown device kind: TPU v8"))
+@patch("jax.live_arrays")
+def test_hbm_usage_bytes_fallback_when_estimation_fails(
+        mock_live_arrays, _mock_limit):
+    """Counts live-array bytes with default 32GB limit on limit error."""
     dev1 = MagicMock()
     dev1.memory_stats.side_effect = RuntimeError("unsupported")
     dev2 = MagicMock()
     dev2.memory_stats.side_effect = RuntimeError("unsupported")
 
-    assert hbm_usage_bytes([dev1, dev2]) == [(0, 32 * GBYTES)] * 2
+    buf1 = MagicMock()
+    buf1.device = dev1
+    buf1.nbytes = 4 * GBYTES
+    shard1 = MagicMock()
+    shard1.data = buf1
+    arr1 = MagicMock()
+    arr1.addressable_shards = [shard1]
+    mock_live_arrays.return_value = [arr1]
+
+    assert hbm_usage_bytes([dev1, dev2]) == [
+        (4 * GBYTES, 32 * GBYTES),
+        (0, 32 * GBYTES),
+    ]
 
 
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", True)

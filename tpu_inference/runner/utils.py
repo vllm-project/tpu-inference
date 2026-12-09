@@ -994,8 +994,16 @@ def _extract_tokens_to_host(next_tokens: Any) -> np.ndarray:
         if shards[0].data.shape == next_tokens.shape:
             return np.asarray(jax.device_get(shards[0].data))
         out = np.zeros(next_tokens.shape, dtype=next_tokens.dtype)
+        covered = np.zeros(next_tokens.shape, dtype=bool)
         for shard in shards:
             out[shard.index] = np.asarray(jax.device_get(shard.data))
+            covered[shard.index] = True
+        if not np.all(covered):
+            raise RuntimeError(
+                "safe_device_get failed and local addressable_shards only "
+                f"covered {int(covered.sum())}/{covered.size} elements of "
+                f"sampled tokens (shape={next_tokens.shape}); refusing to "
+                "return zero-filled remote slots as sampled tokens.") from e
         return out
 
 
