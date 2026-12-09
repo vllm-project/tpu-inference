@@ -80,7 +80,6 @@ _COORD_KWARGS = dict(
     enable_caching=True,
     enable_kv_cache_events=False,
     dcp_world_size=1,
-    pcp_world_size=1,
     scheduler_block_size=16,
     hash_block_size=16,
 )
@@ -343,7 +342,6 @@ class TestTPUHybridKVCacheCoordinator:
             enable_caching=True,
             enable_kv_cache_events=False,
             dcp_world_size=1,
-            pcp_world_size=1,
             scheduler_block_size=16,
             hash_block_size=16,
         )
@@ -403,7 +401,6 @@ class TestTPUHybridKVCacheCoordinator:
             enable_caching=True,
             enable_kv_cache_events=False,
             dcp_world_size=1,
-            pcp_world_size=1,
             scheduler_block_size=16,
             hash_block_size=16,
         )
@@ -429,7 +426,6 @@ class TestTPUHybridKVCacheCoordinator:
             enable_caching=True,
             enable_kv_cache_events=False,
             dcp_world_size=1,
-            pcp_world_size=1,
             scheduler_block_size=16,
             hash_block_size=16,
         )
@@ -500,7 +496,6 @@ class TestTPUHybridKVCacheCoordinator:
             enable_caching=True,
             enable_kv_cache_events=False,
             dcp_world_size=1,
-            pcp_world_size=1,
             scheduler_block_size=16,
             hash_block_size=16,
         )
@@ -573,7 +568,6 @@ class TestHybridCoordinatorHooks:
             enable_caching=True,
             enable_kv_cache_events=False,
             dcp_world_size=1,
-            pcp_world_size=1,
             scheduler_block_size=16,
             hash_block_size=16,
         )
@@ -765,7 +759,6 @@ class TestHybridCoordinatorHooks:
             enable_caching=True,
             enable_kv_cache_events=False,
             dcp_world_size=1,
-            pcp_world_size=1,
             scheduler_block_size=16,
             hash_block_size=16,
         )
