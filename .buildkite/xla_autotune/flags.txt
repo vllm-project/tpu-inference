@@ -1,5 +1,5 @@
 # Full OFAT candidate set generated from /workspace/autotuner/tpu_comp_env_tuning.json
-# 562 unique flags expanded to 854 (--flag=value) trials.
+# 553 unique flags expanded to 840 (--flag=value) trials.
 --xla_tpu_enable_flash_attention=false
 --xla_tpu_prefuse_self_attention=true
 --xla_tpu_enable_pincer_short_fusion_emitter=true

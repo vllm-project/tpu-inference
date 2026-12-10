@@ -47,6 +47,7 @@ def checker() -> types.ModuleType:
     "sample",
     [
         "See " + "go" + "/my-doc for details",
+        "See " + "go" + "/MyDoc for details",
         "https://" + "go" + "/my-doc",
         "Go" + "/my-link starts a sentence",
         "GO" + "/foo-doc in uppercase heading",
@@ -230,7 +231,11 @@ def test_file_cli_names_all_five_reference_kinds(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """File CLI output names all five matched kinds without echoing tokens."""
+    """File CLI prints the fixed five-kind error message on hits.
+
+    Verifies that job-ID and code-path lines each report a hit using the
+    standard message without echoing the matched tokens.
+    """
     job_token = "j-" + "0123abcd"
     path_token = "google" + "3"
     dirty = tmp_path / "hits.py"
