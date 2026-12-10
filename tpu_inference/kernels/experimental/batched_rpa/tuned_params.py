@@ -268,9 +268,8 @@ def calculate_block_sizes(
             bq_stride = 0
         if (sliding_window :=
                 model_cfgs.sliding_window) is not None and sliding_window > 0:
-            sw_max_bkv_sz = (bkv_stride
-                             if fixed_bq_sz is not None else utils.align_to(
-                                 max(bkv_stride, sliding_window), bkv_stride))
+            sw_max_bkv_sz = utils.align_to(max(bkv_stride, sliding_window),
+                                           bkv_stride)
             max_bkv_sz = (sw_max_bkv_sz if max_bkv_sz is None else min(
                 max_bkv_sz, sw_max_bkv_sz))
         if max_bkv_sz is not None:
@@ -278,17 +277,17 @@ def calculate_block_sizes(
                                         bkv_stride)
         batch_size = max_batch_size
 
-        # Step 1: Lower batch_size (and bq_sz if needed for large page_size) if
-        # even the starting tile size triggers OOM.
-        while (batch_size > 1 and calculate_vmem_usage(
-                batch_size, bq_sz, bkv_sz) > capped_vmem_limit_bytes):
-            batch_size -= 1
-
+        # Step 1: Lower bq_sz (for prefill with large page_size), then
+        # batch_size if even the starting tile size triggers OOM.
         if fixed_bq_sz is None:
             while (bq_sz > mxu_column_size and calculate_vmem_usage(
                     batch_size, bq_sz, bkv_sz) > capped_vmem_limit_bytes):
                 bq_sz = max(mxu_column_size, bq_sz - mxu_column_size)
                 bq_stride = mxu_column_size
+
+        while (batch_size > 1 and calculate_vmem_usage(
+                batch_size, bq_sz, bkv_sz) > capped_vmem_limit_bytes):
+            batch_size -= 1
 
         # Indicates OOM was triggered even when batch_size=1.
         # NOTE: If the function does not exit at this point even when the value is
@@ -296,10 +295,18 @@ def calculate_block_sizes(
         if batch_size == 0:
             raise ValueError(
                 "Cannot find batch size that fits within VMEM limit.")
-        if calculate_vmem_usage(batch_size, bq_sz,
-                                bkv_sz) > capped_vmem_limit_bytes:
-            raise ValueError(
-                "Cannot find block sizes that fit within VMEM limit.")
+        estimated_vmem_bytes = calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
+        if estimated_vmem_bytes > capped_vmem_limit_bytes:
+            logger.warning(
+                "Minimum batched_rpa block size (batch_size=%d, bq_sz=%d, "
+                "bkv_sz=%d) estimated VMEM usage (%.1f MiB) exceeds 80%% "
+                "budget (%.1f MiB); proceeding with minimum tile.",
+                batch_size,
+                bq_sz,
+                bkv_sz,
+                estimated_vmem_bytes / (1024 * 1024),
+                capped_vmem_limit_bytes / (1024 * 1024),
+            )
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
