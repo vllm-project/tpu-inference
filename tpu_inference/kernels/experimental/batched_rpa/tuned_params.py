@@ -354,6 +354,9 @@ def calculate_block_sizes(
                     threshold = 800
                 case 7:
                     threshold = 1500
+                case 6 if (not is_8bit and serve_cfgs.kv_layout
+                           == configs.KVLayout.HEAD_ALONG_SUBLANE):
+                    threshold = configs.V6E_PREFILL_COMPUTE_THRESHOLD
                 case _:
                     threshold = 1500
 

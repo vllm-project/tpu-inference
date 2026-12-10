@@ -191,14 +191,19 @@ class ServingConfigs:
     def prefill_tile_caps(self, tpu_info) -> tuple[int | None, int | None]:
         """Returns (max_bq_sz, max_bkv_sz) for the prefill tile search.
 
-        (None, None) means uncapped. See SFS_PREFILL_MAX_* for where the numbers
-        come from.
+        (None, None) means uncapped. See SFS_PREFILL_MAX_* and
+        V6E_PREFILL_MAX_* for where the numbers come from.
         """
-        if not is_sfs(tpu_info):
-            return None, None
-        if self.matmuls_are_8bit:
-            return SFS_PREFILL_MAX_BQ_SZ, SFS_PREFILL_MAX_BKV_SZ_8BIT
-        return SFS_PREFILL_MAX_BQ_SZ, SFS_PREFILL_MAX_BKV_SZ_16BIT
+        if is_sfs(tpu_info):
+            if self.matmuls_are_8bit:
+                return SFS_PREFILL_MAX_BQ_SZ, SFS_PREFILL_MAX_BKV_SZ_8BIT
+            return SFS_PREFILL_MAX_BQ_SZ, SFS_PREFILL_MAX_BKV_SZ_16BIT
+        # Only the measured combination is capped on v6e: 16-bit matmuls and
+        # the default KV layout.
+        if (tpu_info.generation == 6 and not self.matmuls_are_8bit
+                and self.kv_layout == KVLayout.HEAD_ALONG_SUBLANE):
+            return V6E_PREFILL_MAX_BQ_SZ, V6E_PREFILL_MAX_BKV_SZ
+        return None, None
 
     @property
     def max_decode_bkv_p_new(self) -> int:
@@ -278,6 +283,41 @@ def is_sfs(tpu_info) -> bool:
 SFS_PREFILL_MAX_BQ_SZ = 512
 SFS_PREFILL_MAX_BKV_SZ_8BIT = 1024
 SFS_PREFILL_MAX_BKV_SZ_16BIT = 512
+
+# Prefill tile caps and compute-block budget on v6e. EMPIRICAL, not derived:
+# uncapped, the VMEM-driven search in tuned_params.find_best_block_sizes grows
+# bq = bkv to 512-1280 on v6e and the generic compute threshold (1500) then
+# cuts bq_c down to 8-16, which makes prefill 1.2x-2.9x slower than RPA v3.
+# Measured kernel latency per call (us) on v6e, bf16 q and kv, head_dim=128,
+# max_model_len=2048, page_size=128, prefill batch_size=2. A is one 1024-token
+# chunk at kv_len=1024; B is two sequences in one call (776 new tokens at
+# kv_len=1800 and 248 at kv_len=248):
+#
+#   q heads / kv heads      32/8   28/4   12/2   8/1
+#   A  RPA v3                 89     91     38    23
+#   A  uncapped, T=1500      171    129    105    66
+#   A  these caps, T=4096     85     82     40    24
+#   B  RPA v3                172    162     70    50
+#   B  uncapped, T=1500      290    191    172   105
+#   B  these caps, T=4096    153    148     66    47
+#
+# With these caps the threshold picks bq_c = 32 / 32 / 64 / 128 for the four
+# shapes. Both knobs matter. bq_c at bq=256, bkv=512 (32/8, A): c8 155, c16 91,
+# c32 85, c64 86, c256 86, so the generic threshold's c8 keeps the full
+# slowdown even when capped. bq at c32, bkv=512 (32/8, A): bq=512 118, bq=256
+# 85. A longer context does not want a bigger kv tile: 1024 new tokens at
+# kv_len=7168 (max_model_len=8192, page_size=256, 32/8) is 523 for RPA v3, 873
+# uncapped, 405 with these caps and 399 with bkv=1024.
+#
+# The threshold is not the optimum for few heads: 8/1 on B measured c32 41,
+# c64 43, c128 47 (the pick), c256 46. Only bf16 matmuls with the default KV
+# layout were measured, so both the caps and the threshold apply only to
+# 16-bit matmuls with HEAD_ALONG_SUBLANE (leaving SEQ_ALONG_LANE and 8-bit
+# matmuls uncapped at the generic 1500 threshold). bkv must stay a multiple of
+# the bkv stride (256 here).
+V6E_PREFILL_MAX_BQ_SZ = 256
+V6E_PREFILL_MAX_BKV_SZ = 512
+V6E_PREFILL_COMPUTE_THRESHOLD = 4096
 
 
 @dataclasses.dataclass(frozen=True, eq=True)
