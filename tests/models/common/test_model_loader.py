@@ -23,7 +23,7 @@ import pytest
 import torch
 from jax.sharding import Mesh
 from transformers import PretrainedConfig
-from vllm.config import (ModelConfig, ParallelConfig, VllmConfig,
+from vllm.config import (LoadConfig, ModelConfig, ParallelConfig, VllmConfig,
                          set_current_vllm_config)
 from vllm.distributed.parallel_state import (ensure_model_parallel_initialized,
                                              init_distributed_environment)
@@ -70,10 +70,7 @@ def vllm_config() -> MagicMock:
     mock_config = MagicMock(spec=VllmConfig)
     mock_config.model_config = ModelConfig(model)
     mock_config.model_config.dtype = jnp.bfloat16
-    mock_config.load_config = MagicMock()
-    mock_config.load_config.download_dir = None
-    mock_config.load_config.load_format = "auto"
-    mock_config.load_config.model_loader_extra_config = dict()
+    mock_config.load_config = LoadConfig()
     mock_config.additional_config = dict()
     mock_config.cache_config = MagicMock(cache_dtype="auto")
     mock_config.parallel_config = ParallelConfig(pipeline_parallel_size=1)
@@ -669,3 +666,115 @@ class TestGetModel:
         mock_get_vllm.assert_called_once_with(vllm_config, rng, mesh, False,
                                               None)
         assert result == "vllm_model_sentinel"
+
+    def test_get_model_auto_selects_native_sequence_classification(
+            self, monkeypatch, rng, mesh):
+        from tests.models.jax.test_gemma4_classification import \
+            _make_supported_vllm_config
+        from tpu_inference.models.jax.gemma4_classification import \
+            Gemma4ForSequenceClassification
+
+        monkeypatch.setattr(model_loader.envs, "MODEL_IMPL_TYPE", "auto")
+        cfg = _make_supported_vllm_config()
+        assert model_loader.resolve_model_impl_type(cfg) == "flax_nnx"
+
+        unsupported_cfg = _make_supported_vllm_config()
+        unsupported_cfg.model_config.pooler_config.seq_pooling_type = "MEAN"
+        assert model_loader.resolve_model_impl_type(unsupported_cfg) == "vllm"
+        # An explicit flax_nnx request still falls back through get_model's
+        # UnsupportedArchitectureError handler instead of loading the class.
+        with pytest.raises(model_loader.UnsupportedArchitectureError):
+            model_loader.get_flax_model(unsupported_cfg, rng, mesh)
+
+        captured = []
+
+        class SentinelError(Exception):
+            pass
+
+        def fake_get_nnx_model(model_class, *args, **kwargs):
+            captured.append(model_class)
+            raise SentinelError
+
+        monkeypatch.setattr(model_loader, "_get_nnx_model", fake_get_nnx_model)
+        # Goes through get_model so the default "auto" resolution is covered.
+        with set_current_vllm_config(cfg), pytest.raises(SentinelError):
+            model_loader.get_model(cfg, rng, mesh)
+        assert captured == [Gemma4ForSequenceClassification]
+
+    def test_get_flax_model_replicates_expert_indices_sharding(
+            self, vllm_config, rng, mesh):
+        """get_flax_model must specify replicated NamedSharding(mesh, PartitionSpec())
+        for the 4th output (expert_indices) of run_model_impl."""
+        from flax import nnx
+        from jax.sharding import NamedSharding, PartitionSpec
+
+        class DummyMoETarget(nnx.Module):
+            _self_manages_sharding = True
+
+            def __init__(self, vllm_config, rng, mesh):
+                self.w = nnx.Param(jnp.ones((4, 4), dtype=jnp.bfloat16))
+
+            def __call__(self, kv_caches, input_ids, attention_metadata, *args,
+                         **kwargs):
+                out = jnp.ones((input_ids.shape[0], 4), dtype=jnp.bfloat16)
+                expert_ids = jnp.zeros((1, input_ids.shape[0], 2),
+                                       dtype=jnp.int32)
+                return kv_caches, out, [out], expert_ids
+
+            def compute_logits(self, hidden_states):
+                return hidden_states @ self.w.value
+
+        vllm_config.load_config.load_format = "dummy"
+        vllm_config.model_config.runner_type = "generate"
+
+        real_jit = jax.jit
+        captured_out_shardings = []
+
+        def spy_jit(*args, **kwargs):
+
+            def _wrap(f):
+                if getattr(f, "__name__", None) == "run_model_impl":
+                    captured_out_shardings.append(kwargs.get("out_shardings"))
+                return real_jit(f, *args[1:], **kwargs)
+
+            if args and callable(args[0]):
+                return _wrap(args[0])
+            return _wrap
+
+        with jax.set_mesh(mesh), patch(
+                "tpu_inference.models.common.model_loader._get_model_architecture",
+                return_value=DummyMoETarget
+        ), patch(
+                "tpu_inference.models.common.model_loader.maybe_create_mm_encoder_jit_manager",
+                return_value=None
+        ), patch(
+                "tpu_inference.models.common.model_loader.get_step_fn_compiler_options",
+                return_value={}), patch(
+                    "tpu_inference.models.common.model_loader.jax.jit",
+                    side_effect=spy_jit):
+            iface = model_loader.get_flax_model(vllm_config,
+                                                rng,
+                                                mesh,
+                                                is_draft_model=False)
+            kv_caches = [jnp.zeros((2, 4), dtype=jnp.bfloat16)]
+            input_ids = jnp.zeros((2, ), dtype=jnp.int32)
+            _, _, _, expert_ids = iface.model_fn(
+                iface.state_leaves,
+                kv_caches,
+                input_ids,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                True,
+                True,
+            )
+
+        assert len(captured_out_shardings) == 1
+        assert captured_out_shardings[0] is not None
+        assert captured_out_shardings[0][3] == NamedSharding(
+            mesh, PartitionSpec())
+        assert expert_ids is not None
+        assert expert_ids.sharding.spec == PartitionSpec()
