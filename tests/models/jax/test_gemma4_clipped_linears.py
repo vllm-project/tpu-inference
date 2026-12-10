@@ -26,16 +26,27 @@ serving-side clip-bound contract WITHOUT requiring a gated HF checkpoint:
   8. q and k carry DISTINCT bounds (not accidentally shared)
   9. the walker discovers EXACTLY num_blocks*7 modules; ZERO/partial -> hard-fail
  10. 448-bound accounting for a 16-block tower; audio (480 keys) is out of scope
+ 11. the real vision tower (attention + MLP layers) loads checkpoint-named bound
+     tensors through Gemma4ForConditionalGeneration.load_weights
 
 Synthetic tiny modules — fast, no network, CPU-only.
 """
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import torch
 from flax import nnx
+from jax.sharding import Mesh
 
-from tpu_inference.models.jax.gemma4_mm import Gemma4ClippableEinsum
+from tpu_inference.distributed.jax_parallel_state import GroupCoordinator
+from tpu_inference.layers.jax import JaxModule
+from tpu_inference.models.jax.gemma4_mm import (Gemma4ClippableEinsum,
+                                                Gemma4ForConditionalGeneration,
+                                                Gemma4VisionModel)
 
 
 def _rngs():
@@ -275,6 +286,92 @@ def test_walker_clipping_off_is_noop():
     # use_clipped_linears False on the config -> validation is a no-op (returns None).
     h = _Harness(num_blocks=16, finite=True, use_clipped=False)
     assert h._validate_vision_clip_bounds() is None
+
+
+# ---------------------------------------------------------------------------
+# 11. Real loading path: the real vision tower (Gemma4VisionFlashAttention +
+# Gemma4VisionMLP) built with use_clipped_linears=True on a tiny config, fed
+# checkpoint-named bound tensors through Gemma4ForConditionalGeneration's own
+# load_weights (same WeightsMapper, skip list and JaxAutoWeightsLoader).
+# ---------------------------------------------------------------------------
+_CLIP_PROJS = (("self_attn", "q_proj"), ("self_attn", "k_proj"),
+               ("self_attn", "v_proj"), ("self_attn", "o_proj"),
+               ("mlp", "gate_proj"), ("mlp", "up_proj"), ("mlp", "down_proj"))
+
+
+def _bound(layer, proj_idx):
+    # Distinct per (layer, projection), so a bound loaded into the wrong
+    # module is caught.
+    return float(10 * layer + proj_idx + 1)
+
+
+def _checkpoint_clip_bounds(num_layers):
+    for i in range(num_layers):
+        for j, (block, proj) in enumerate(_CLIP_PROJS):
+            key = f"model.vision_tower.encoder.layers.{i}.{block}.{proj}"
+            v = _bound(i, j)
+            yield f"{key}.input_min", torch.tensor(-v)
+            yield f"{key}.input_max", torch.tensor(v)
+            yield f"{key}.output_min", torch.tensor(-2 * v)
+            yield f"{key}.output_max", torch.tensor(2 * v)
+
+
+class _MmModelStub(JaxModule):
+
+    def __init__(self, vision_tower):
+        self.vision_tower = vision_tower
+
+
+class _LoadHarness(JaxModule):
+    """The real load_weights + validator over a real Gemma4VisionModel."""
+    packed_modules_mapping = Gemma4ForConditionalGeneration.packed_modules_mapping
+    load_weights = Gemma4ForConditionalGeneration.load_weights
+    _validate_vision_clip_bounds = (
+        Gemma4ForConditionalGeneration._validate_vision_clip_bounds)
+
+    def __init__(self, vision_tower):
+        self.model = _MmModelStub(vision_tower)
+
+
+def _tiny_vision_config(num_layers):
+    return SimpleNamespace(hidden_size=8,
+                           num_attention_heads=2,
+                           num_key_value_heads=2,
+                           head_dim=4,
+                           intermediate_size=16,
+                           patch_size=2,
+                           num_hidden_layers=num_layers,
+                           use_clipped_linears=True)
+
+
+def _build_vision_tower(num_layers, pp_rank, pp_world_size, mesh):
+    with patch("tpu_inference.layers.jax.pp_utils.get_pp_group",
+               return_value=GroupCoordinator(pp_rank, pp_world_size)):
+        return Gemma4VisionModel(_tiny_vision_config(num_layers), jnp.float32,
+                                 nnx.Rngs(0), mesh)
+
+
+@pytest.mark.parametrize("pp_rank,pp_world_size", [(0, 1)])
+def test_load_weights_loads_vision_clip_bounds(pp_rank, pp_world_size):
+    num_layers = 4
+    mesh = Mesh(
+        np.array(jax.devices("cpu")[:1]).reshape((1, 1, 1, 1)),
+        ("data", "attn_dp", "expert", "model"))
+    with jax.set_mesh(mesh):
+        vt = _build_vision_tower(num_layers, pp_rank, pp_world_size, mesh)
+        h = _LoadHarness(vt)
+        # load_weights runs _validate_vision_clip_bounds itself after loading.
+        h.load_weights(_checkpoint_clip_bounds(num_layers))
+    owned = range(vt.start_layer, vt.end_layer)
+    assert h._validate_vision_clip_bounds() == len(owned) * 7
+    for i in owned:
+        for j, (block, proj) in enumerate(_CLIP_PROJS):
+            m = getattr(getattr(vt.layers[i], block), proj)
+            v = _bound(i, j)
+            assert float(m.input_min.get_value()) == -v
+            assert float(m.input_max.get_value()) == v
+            assert float(m.output_min.get_value()) == -2 * v
+            assert float(m.output_max.get_value()) == 2 * v
 
 
 if __name__ == "__main__":
