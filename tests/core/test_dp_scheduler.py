@@ -37,6 +37,7 @@ from vllm.v1.core.sched.request_queue import (SchedulingPolicy,
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.metrics.perf import PerfStats
 from vllm.v1.metrics.stats import (PrefixCacheStats, SchedulerIterationDetails,
                                    SchedulerStats)
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
@@ -1539,6 +1540,9 @@ class TestDPScheduler:
                                                           hits=2),
             spec_decoding_stats=None,
             kv_connector_stats=None,
+            perf_stats=PerfStats(num_flops_per_gpu=600,
+                                 num_read_bytes_per_gpu=80,
+                                 num_write_bytes_per_gpu=40),
         )
 
         stats_1 = SchedulerStats(
@@ -1557,6 +1561,9 @@ class TestDPScheduler:
                                                           hits=3),
             spec_decoding_stats=None,
             kv_connector_stats=None,
+            perf_stats=PerfStats(num_flops_per_gpu=400,
+                                 num_read_bytes_per_gpu=40,
+                                 num_write_bytes_per_gpu=20),
         )
 
         scheduler._send_command = MagicMock()
@@ -1575,6 +1582,11 @@ class TestDPScheduler:
         assert combined_stats.num_skipped_waiting_reqs == 4
         assert combined_stats.num_preempted_reqs == 3
         assert combined_stats.kv_cache_usage == 0.6
+        assert combined_stats.perf_stats == PerfStats(
+            num_flops_per_gpu=500,
+            num_read_bytes_per_gpu=60,
+            num_write_bytes_per_gpu=30,
+        )
 
     def test_combine_scheduler_stats_preemptions_and_iteration_records(
             self, mock_vllm_config, mock_kv_cache_config,

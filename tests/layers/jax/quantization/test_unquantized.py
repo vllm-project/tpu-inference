@@ -29,7 +29,13 @@ from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.layers.jax.linear import (JaxEinsum, JaxLinear,
                                              JaxMergedColumnParallelLinear)
 from tpu_inference.layers.jax.moe.moe import JaxRoutedExperts
+from tpu_inference.layers.common.quant_methods import (COMPRESSED_TENSORS, FP8,
+                                                        MXFP4, UNQUANTIZED)
 from tpu_inference.layers.jax.quantization import QuantizeMethodBase
+from tpu_inference.layers.jax.quantization.compressed_tensors import \
+    CompressedTensorsConfig
+from tpu_inference.layers.jax.quantization.fp8 import Fp8Config
+from tpu_inference.layers.jax.quantization.mxfp4 import Mxfp4Config
 from tpu_inference.layers.jax.quantization.unquantized import (
     UnquantizedConfig, UnquantizedMergedLinearMethod)
 
@@ -40,6 +46,13 @@ def rngs():
 
 
 class TestUnquantizedJaxLinear:
+
+    def test_quant_config_get_name(self):
+        assert UnquantizedConfig.get_name() == UNQUANTIZED
+        assert UnquantizedConfig({}).get_name() == UNQUANTIZED
+        assert Fp8Config.get_name() == FP8
+        assert Mxfp4Config.get_name() == MXFP4
+        assert CompressedTensorsConfig.get_name() == COMPRESSED_TENSORS
 
     @pytest.mark.parametrize("in_features,out_features", [(4, 6), (8, 16)])
     @pytest.mark.parametrize("use_bias", [True, False])

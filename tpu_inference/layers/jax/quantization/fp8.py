@@ -28,6 +28,7 @@ from tpu_inference.layers.common.process_weights.linear_weights import \
     shard_linear_weights
 from tpu_inference.layers.common.process_weights.moe_weights import (
     FusedMoEWeights, process_quantized_moe_weights)
+from tpu_inference.layers.common.quant_methods import FP8
 from tpu_inference.layers.common.quantization import fp8 as common_fp8
 from tpu_inference.layers.common.utils import cpu_mesh, cpu_mesh_context
 from tpu_inference.layers.jax import JaxModule
@@ -762,6 +763,10 @@ class Fp8FusedMoEMethod(QuantizeMethodBase):
 class Fp8Config(QuantizationConfig):
 
     ACTIVATION_SCHEMES = ["dynamic", "static"]
+
+    @classmethod
+    def get_name(cls) -> str:
+        return FP8
 
     def __init__(self, hf_quant_config: dict):
         # Replicating upstream https://github.com/vllm-project/vllm/blob/77c09e1130661197ccac2d968a28cd4a557922d5/vllm/model_executor/layers/quantization/fp8.py#L167-L175

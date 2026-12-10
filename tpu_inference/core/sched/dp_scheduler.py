@@ -43,6 +43,7 @@ from vllm.v1.core.sched.output import (CachedRequestData, GrammarOutput,
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.metrics.perf import PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -1474,6 +1475,10 @@ class DPScheduler(SchedulerInterface):
         combined_prefix_cache_stats = PrefixCacheStats()
         combined_connector_prefix_cache_stats: Optional[
             PrefixCacheStats] = None
+        total_flops_per_gpu = 0
+        total_read_bytes_per_gpu = 0
+        total_write_bytes_per_gpu = 0
+        perf_stats_ranks = 0
         combined_spec_decoding_stats: Optional[SpecDecodingStats] = None
         combined_iteration_records = []
         has_any_stats = False
@@ -1919,6 +1924,10 @@ class DPScheduler(SchedulerInterface):
         combined_prefix_cache_stats = PrefixCacheStats()
         combined_connector_prefix_cache_stats: Optional[
             PrefixCacheStats] = None
+        total_flops_per_gpu = 0
+        total_read_bytes_per_gpu = 0
+        total_write_bytes_per_gpu = 0
+        perf_stats_ranks = 0
 
         for rank in range(self.dp_size):
             self._send_command(rank, SchedulerCommand.MAKE_STATS,
@@ -1953,8 +1962,24 @@ class DPScheduler(SchedulerInterface):
                 combined_connector_prefix_cache_stats.queries += rank_stats.connector_prefix_cache_stats.queries
                 combined_connector_prefix_cache_stats.hits += rank_stats.connector_prefix_cache_stats.hits
 
+            if rank_stats.perf_stats is not None:
+                total_flops_per_gpu += rank_stats.perf_stats.num_flops_per_gpu
+                total_read_bytes_per_gpu += (
+                    rank_stats.perf_stats.num_read_bytes_per_gpu)
+                total_write_bytes_per_gpu += (
+                    rank_stats.perf_stats.num_write_bytes_per_gpu)
+                perf_stats_ranks += 1
+
         # Average KV cache usage across ranks
         avg_kv_cache_usage = total_kv_cache_usage / self.dp_size if self.dp_size else 0.0
+        combined_perf_stats = (
+            PerfStats(
+                num_flops_per_gpu=total_flops_per_gpu // self.dp_size,
+                num_read_bytes_per_gpu=(total_read_bytes_per_gpu //
+                                        self.dp_size),
+                num_write_bytes_per_gpu=(total_write_bytes_per_gpu //
+                                         self.dp_size),
+            ) if perf_stats_ranks > 0 and self.dp_size > 0 else None)
 
         self._log_dp_rank_balance(rank_stats_list, total_running_reqs,
                                   total_waiting_reqs)
@@ -1970,6 +1995,7 @@ class DPScheduler(SchedulerInterface):
             spec_decoding_stats=spec_decoding_stats,
             kv_connector_stats=kv_connector_stats.data
             if kv_connector_stats else None,
+            perf_stats=combined_perf_stats,
         )
 
     def update_draft_token_ids(self, draft_token_ids) -> None:

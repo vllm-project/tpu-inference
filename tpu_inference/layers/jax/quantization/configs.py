@@ -29,6 +29,12 @@ class QuantizationConfig(ABC):
     def __init__(self, hf_quant_config: dict):
         pass
 
+    @classmethod
+    @abstractmethod
+    def get_name(cls) -> str:
+        """Name of the quantization method (matches vLLM QuantizationConfig)."""
+        raise NotImplementedError
+
     @abstractmethod
     def get_quant_method(self, layer: JaxModule,
                          prefix: str) -> Optional[QuantizeMethodBase]:

@@ -27,6 +27,7 @@ from tpu_inference.layers.common.moe import (FusedMoEMethodBase, MoEBackend,
 from tpu_inference.layers.common.process_weights.moe_weights import (
     FusedMoEWeights, UnfusedMoEWeights, process_unquantized_moe_weights,
     shard_moe_weights)
+from tpu_inference.layers.common.quant_methods import UNQUANTIZED
 from tpu_inference.layers.common.quantization import unquantized as jax_common
 from tpu_inference.layers.common.quantization.configs import QuantLinearConfig
 from tpu_inference.layers.common.utils import (
@@ -345,6 +346,10 @@ class UnquantizedFusedMoEMethod(QuantizeMethodBase, FusedMoEMethodBase):
 
 
 class UnquantizedConfig(QuantizationConfig):
+
+    @classmethod
+    def get_name(cls) -> str:
+        return UNQUANTIZED
 
     def get_quant_method(self, layer: JaxModule,
                          prefix: str) -> Optional[QuantizeMethodBase]:
