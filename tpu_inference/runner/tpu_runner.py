@@ -303,6 +303,30 @@ def _check_gang_symmetric_eos_check_interval(eos_check_interval: int) -> None:
             "GANG_SYMMETRIC_DISPATCH.")
 
 
+def _check_gang_symmetric_speculative_decoding(
+        speculative_config: Optional[Any]) -> None:
+    """Fail closed at runner init for speculative decoding.
+
+    GANG_SYMMETRIC_DISPATCH collapses the logits padding buckets
+    (num_logits_paddings) to the single bucket
+    max_num_reqs * (num_speculative_tokens + 1), the only num_logits the
+    compilation manager precompiles. The runner pads each DP rank's logits
+    against that list and multiplies the result by dp_size, so with
+    dp_size > 1 every speculative step dispatches a larger num_logits. With
+    one DP rank the precompile skips that bucket whenever it is larger than
+    the single token bucket. Either way serving would compile new programs
+    (and raise under VLLM_XLA_CHECK_RECOMPILATION), so the combination is
+    rejected before serving, on every process alike.
+    """
+    if speculative_config:
+        raise ValueError(
+            "GANG_SYMMETRIC_DISPATCH does not support speculative decoding: "
+            "the single logits padding bucket it uses does not match the "
+            "logits shapes the runner dispatches with speculative decoding, "
+            "so serving would compile new programs. Disable speculative "
+            "decoding or unset GANG_SYMMETRIC_DISPATCH.")
+
+
 def _check_gang_symmetric_mamba_cache_mode(*, has_mamba_layers: bool,
                                            mamba_cache_mode: str) -> None:
     """Fail closed at KV cache init for Mamba models in mamba align mode.
@@ -1023,6 +1047,8 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         # every-step check.
         self.continue_decode_eos_check_interval = (
             envs.CONTINUE_DECODE_EOS_CHECK_INTERVAL)
+        if envs.GANG_SYMMETRIC_DISPATCH:
+            _check_gang_symmetric_speculative_decoding(self.speculative_config)
         if (envs.GANG_SYMMETRIC_DISPATCH
                 and self.enable_continue_decode is True):
             _check_gang_symmetric_eos_check_interval(

@@ -1174,8 +1174,12 @@ def test_gang_decode_mamba_window_check_is_per_process(monkeypatch):
     assert full.calls == 32
 
 
-def _real_runner(monkeypatch, *, gang, enable_continue_decode,
-                 eos_check_interval):
+def _real_runner(monkeypatch,
+                 *,
+                 gang,
+                 enable_continue_decode,
+                 eos_check_interval,
+                 speculative_config=None):
     """A real TPUModelRunner, with model loading and the device mesh stubbed
     the way tests/runner/test_tpu_runner.py does it."""
     from vllm.config import (CacheConfig, ModelConfig, ParallelConfig,
@@ -1211,6 +1215,7 @@ def _real_runner(monkeypatch, *, gang, enable_continue_decode,
                                              is_encoder_decoder=False),
             parallel_config=ParallelConfig(pipeline_parallel_size=1,
                                            tensor_parallel_size=1),
+            speculative_config=speculative_config,
             observability_config={},
             additional_config={
                 "enable_continue_decode": enable_continue_decode
@@ -1250,6 +1255,38 @@ def test_gang_runner_init_requires_no_eos_exit(monkeypatch, gang,
         runner = _real_runner(monkeypatch, **kwargs)
         assert (
             runner.continue_decode_eos_check_interval == eos_check_interval)
+
+
+@pytest.mark.parametrize(
+    "gang, speculative, rejected",
+    [
+        (True, True, True),
+        (True, False, False),
+        # Flag unset: unchanged.
+        (False, True, False),
+    ])
+def test_gang_runner_init_rejects_speculative_decoding(monkeypatch, gang,
+                                                       speculative, rejected):
+    """Under GANG_SYMMETRIC_DISPATCH the logits buckets collapse to one that
+    speculative decoding does not dispatch (DP ranks pad against it and then
+    multiply by dp_size) or that the precompile skips (larger than the token
+    bucket), so serving would compile. Runner init rejects the combination,
+    with or without continue_decode, before any request."""
+    from vllm.config import SpeculativeConfig
+
+    speculative_config = SpeculativeConfig(
+        model="ngram", num_speculative_tokens=5,
+        prompt_lookup_max=4) if speculative else None
+    kwargs = dict(gang=gang,
+                  enable_continue_decode=False,
+                  eos_check_interval=1,
+                  speculative_config=speculative_config)
+    if rejected:
+        with pytest.raises(ValueError, match="speculative decoding"):
+            _real_runner(monkeypatch, **kwargs)
+    else:
+        runner = _real_runner(monkeypatch, **kwargs)
+        assert (runner.num_logits_paddings is not None) == speculative
 
 
 class _KVCacheInitReached(Exception):

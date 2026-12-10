@@ -405,8 +405,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # enable_continue_decode, Mamba models are rejected at KV cache init in
     # mamba_cache_mode 'align'; in other modes a window that max_model_len
     # shortens raises, but only on the process whose batch holds the request.
-    # Costs compilation flexibility (one shape). Default false = stock
-    # per-process data-dependent dispatch.
+    # Speculative decoding is rejected at runner init: its logits shapes do
+    # not fit the single bucket. Costs compilation flexibility (one shape).
+    # Default false = stock per-process data-dependent dispatch.
     "GANG_SYMMETRIC_DISPATCH":
     env_bool("GANG_SYMMETRIC_DISPATCH"),
     # dictates whether to layout q-proj as NDH (q-heads, model dim, head dim)
