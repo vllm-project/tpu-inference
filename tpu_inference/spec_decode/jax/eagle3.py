@@ -13,7 +13,7 @@
 # limitations under the License.
 """Implements the Eagle3 proposer for speculative decoding on JAX/TPU."""
 from dataclasses import replace
-from typing import Any
+from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
@@ -28,6 +28,8 @@ from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.logger import init_logger
 from tpu_inference.models.common.model_loader import (get_model,
                                                       resolve_model_impl_type)
+from tpu_inference.spec_decode.jax.utils import get_draft_block_tables
+from tpu_inference.spec_decode.methods import uses_gemma4_mtp
 from tpu_inference.utils import device_array
 
 logger = init_logger(__name__)
@@ -65,8 +67,8 @@ class Eagle3Proposer:
         self.rng_key = jax.random.key(self.vllm_config.model_config.seed)
         self.max_num_tokens = runner.max_num_tokens
         self.token_arange = jnp.arange(self.max_num_tokens)
-        self.constant_draft_positions = self.speculative_config.use_gemma4_mtp(
-        )
+        self.constant_draft_positions = uses_gemma4_mtp(
+            self.speculative_config)
 
     def load_model(self, target_model: Any) -> None:
         """Loads the draft model."""
@@ -94,6 +96,7 @@ class Eagle3Proposer:
         self.state = model.state
         self.state_leaves = model.state_leaves
         self.model = model.model
+        self._shared_embed_paths: tuple[str, str] | None = None
 
         draft_model_impl = resolve_model_impl_type(self.vllm_config,
                                                    is_draft_model=True)
@@ -107,16 +110,22 @@ class Eagle3Proposer:
         # Reuse the target model's embedding if the draft model doesn't have its own or if they are identical, to save memory.
         # TODO(ranlihao): Unify the weight loading process for jax and torchax path.
         if draft_model_impl == "flax_nnx":
+            if callable(getattr(self.model, "bind_target_weights", None)):
+                self.refresh_shared_weights(target_model)
+                return
+
             from tpu_inference.models.jax.utils.weight_utils import get_param
 
             # 1. Resolve draft embed param in self.state
             draft_embed_param = None
+            draft_embed_path = None
             for path in [
                     "model.embed_tokens.weight", "model.embed.embedding",
                     "model.embed_tokens.embedding"
             ]:
                 try:
                     draft_embed_param = get_param(self.state, path)
+                    draft_embed_path = path
                     logger.info(f"Resolved draft model embedding path: {path}")
                     break
                 except ValueError:
@@ -124,6 +133,7 @@ class Eagle3Proposer:
 
             # 2. Resolve target embed param in target_model (which is already the target state)
             target_embed_param = None
+            target_embed_path = None
             for path in [
                     "model.language_model.embed_tokens.weight",
                     "language_model.embed_tokens.weight",
@@ -132,6 +142,7 @@ class Eagle3Proposer:
             ]:
                 try:
                     target_embed_param = get_param(target_model, path)
+                    target_embed_path = path
                     logger.info(
                         f"Resolved target model embedding path: {path}")
                     break
@@ -145,17 +156,23 @@ class Eagle3Proposer:
                         "Draft model does not have embedding. Setting draft model's embed_tokens to target model's embed"
                     )
                     draft_embed_param.value = target_embed_param.value
-                elif self.speculative_config.use_gemma4_mtp():
+                    self._shared_embed_paths = (draft_embed_path,
+                                                target_embed_path)
+                elif uses_gemma4_mtp(self.speculative_config):
                     logger.info(
                         "Setting draft model's embed_tokens to target model's embed unconditionally (Gemma4-MTP/KV-sharing layout)"
                     )
                     draft_embed_param.value = target_embed_param.value
+                    self._shared_embed_paths = (draft_embed_path,
+                                                target_embed_path)
                 elif jnp.array_equal(draft_embed_param.value,
                                      target_embed_param.value):
                     logger.info(
                         "Draft model's embed_tokens is identical to target model's embed. Sharing the embedding."
                     )
                     draft_embed_param.value = target_embed_param.value
+                    self._shared_embed_paths = (draft_embed_path,
+                                                target_embed_path)
                 else:
                     logger.info("Draft model has its own embed_tokens.")
             else:
@@ -165,6 +182,25 @@ class Eagle3Proposer:
 
         # The embed_tokens assignment above may have mutated `self.state`;
         # re-derive `state_leaves` so the dispatch-side view matches.
+        if isinstance(self.state, nnx.State):
+            self.state_leaves = tuple(jax.tree_util.tree_leaves(self.state))
+        else:
+            self.state_leaves = self.state
+
+    def refresh_shared_weights(self, target_state: Any) -> None:
+        """Re-binds target-shared weights (e.g. embeddings/LM head) after target state updates."""
+        if callable(getattr(self.model, "bind_target_weights", None)):
+            self.model.bind_target_weights(self.state, target_state)
+        elif getattr(self, "_shared_embed_paths", None) is not None:
+            from tpu_inference.models.jax.utils.weight_utils import get_param
+
+            draft_path, target_path = self._shared_embed_paths
+            get_param(self.state,
+                      draft_path).value = get_param(target_state,
+                                                    target_path).value
+        else:
+            return
+
         if isinstance(self.state, nnx.State):
             self.state_leaves = tuple(jax.tree_util.tree_leaves(self.state))
         else:
@@ -314,6 +350,7 @@ class Eagle3Proposer:
         is_in_prefill: jax.Array,
         num_rejected_tokens: jax.Array,
         num_reqs_dp: jax.Array,
+        req_indices_dp: Optional[dict[int, list[int]]] = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array, AttentionMetadata]:
         """Prepare drafter inputs based on target forward outputs.
 
@@ -332,10 +369,7 @@ class Eagle3Proposer:
         )
 
         # The last KV cache group is for the draft model.
-        num_kv_cache_groups = len(self.runner.kv_cache_config.kv_cache_groups)
-        draft_kv_cache_group_id = num_kv_cache_groups - 1
-        block_tables = self.runner.input_batch.block_table[
-            draft_kv_cache_group_id].get_cpu_tensor().reshape(-1)
+        block_tables = get_draft_block_tables(self.runner, req_indices_dp)
         block_tables = device_array(self.mesh,
                                     block_tables,
                                     sharding=PartitionSpec(
