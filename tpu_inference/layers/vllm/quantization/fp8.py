@@ -55,8 +55,9 @@ from tpu_inference.layers.vllm.quantization.base import VllmQuantizationMethod
 from tpu_inference.layers.vllm.quantization.configs import (
     VllmQuantConfig, VllmQuantLinearConfig)
 from tpu_inference.layers.vllm.quantization.unquantized import (
-    VllmUnquantizedFusedMoEMethod, VllmUnquantizedLinearMethod,
-    _load_weight_for_layer)
+    VllmQuantizedBf16LinearMethod, VllmUnquantizedFusedMoEMethod,
+    VllmUnquantizedLinearMethod, _load_weight_for_layer,
+    should_quantize_bf16_linear)
 from tpu_inference.logger import init_logger
 
 P = PartitionSpec
@@ -114,6 +115,9 @@ class VllmFp8Config(vllm_fp8.Fp8Config, VllmQuantConfig):
                         ignored_layers=self.ignored_layers,
                         fused_mapping=self.packed_modules_mapping,
                 ):
+                    if should_quantize_bf16_linear(
+                            prefix, self.packed_modules_mapping):
+                        return VllmQuantizedBf16LinearMethod(linear_config)
                     return VllmUnquantizedLinearMethod(linear_config)
                 return VllmFp8LinearMethod(self, linear_config)
             case RoutedExperts():
@@ -161,6 +165,22 @@ class VllmFp8LinearMethod(
         # We need to monkeypatch init_fp8_linear_kernel and explicitly set use_marlin = True
         # in order to bypass using native vLLM's vllm/vllm/model_executor/layers/quantization/utils/quant_utils.py:scaled_quantize.
         vllm_fp8.init_fp8_linear_kernel = lambda *args, **kwargs: None
+
+        # Per https://github.com/vllm-project/vllm/pull/69778,
+        # Fp8LinearMethod.create_weights calls expose_input_quant_key(layer, self.fp8_linear)
+        # for blockwise FP8, where self.fp8_linear is None on TPU.
+        if not getattr(vllm_fp8.expose_input_quant_key, "_tpu_safe_wrapper",
+                       False):
+            original_expose = vllm_fp8.expose_input_quant_key
+
+            def safe_expose_input_quant_key(layer, kernel):
+                if kernel is None:
+                    return
+                original_expose(layer, kernel)
+
+            safe_expose_input_quant_key._tpu_safe_wrapper = True
+            vllm_fp8.expose_input_quant_key = safe_expose_input_quant_key
+
         super().__init__(quant_config)
         self.use_marlin = True
 
@@ -370,7 +390,21 @@ class VllmFp8MoEMethod(vllm_fp8.Fp8MoEMethod, VllmQuantizationMethod):
         self.block_quant: bool = self.weight_block_size is not None
         self.weight_scale_name = ("weight_scale_inv"
                                   if self.block_quant else "weight_scale")
+        self.weight_scale_refine = None
+        self.moe_block_shape = self.weight_block_size
+        if self.block_quant:
+            assert self.weight_block_size is not None
+            # activation_key is only consulted for non-"auto" (CUDA) moe_backend.
+            self.moe_block_shape, self.weight_scale_refine = (
+                vllm_fp8.resolve_fp8_moe_weight_block_shape(
+                    self.moe,
+                    self.weight_block_size,
+                    vllm_fp8.kFp8Dynamic128Sym,
+                    self.quant_config.is_checkpoint_fp8_serialized,
+                ))
+
         self.fp8_backend = None
+        self.per_act_token_quant = False
 
         self.mesh = mesh
         self.moe_backend = select_moe_backend_from_fused_moe_config(self.moe)
@@ -426,15 +460,30 @@ class VllmFp8MoEMethod(vllm_fp8.Fp8MoEMethod, VllmQuantizationMethod):
 
         ep_sharding = NamedSharding(self.mesh, P(ShardingAxisName.EXPERT))
 
-        w13_weight = _load_weight_for_layer(layer, "w13_weight", ep_sharding)
-        w2_weight = _load_weight_for_layer(layer, "w2_weight", ep_sharding)
+        # process_quantized_moe_weights below opens by putting each of these
+        # four at exactly `ep_sharding`, so building them there in the first
+        # place gives the same array without a full-size stop on one device.
+        on_host = envs.MOE_STAGE_WEIGHTS_ON_HOST
+
+        w13_weight = _load_weight_for_layer(layer,
+                                            "w13_weight",
+                                            ep_sharding,
+                                            stage_on_host=on_host)
+        w2_weight = _load_weight_for_layer(layer,
+                                           "w2_weight",
+                                           ep_sharding,
+                                           stage_on_host=on_host)
 
         scale_w13_name = f"w13_{self.weight_scale_name}"
         scale_w2_name = f"w2_{self.weight_scale_name}"
-        w13_weight_scale = _load_weight_for_layer(layer, scale_w13_name,
-                                                  ep_sharding)
-        w2_weight_scale = _load_weight_for_layer(layer, scale_w2_name,
-                                                 ep_sharding)
+        w13_weight_scale = _load_weight_for_layer(layer,
+                                                  scale_w13_name,
+                                                  ep_sharding,
+                                                  stage_on_host=on_host)
+        w2_weight_scale = _load_weight_for_layer(layer,
+                                                 scale_w2_name,
+                                                 ep_sharding,
+                                                 stage_on_host=on_host)
 
         p_w13_scale = getattr(layer, scale_w13_name)
         p_w2_scale = getattr(layer, scale_w2_name)

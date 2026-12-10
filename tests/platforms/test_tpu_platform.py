@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import jax.numpy as jnp
@@ -20,6 +21,9 @@ import pytest
 import torch
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 
+from tpu_inference import envs
+from tpu_inference.core.mamba_prefix_caching import (
+    mamba_prefix_caching_enabled, set_mamba_prefix_caching)
 from tpu_inference.platforms.tpu_platform import TpuPlatform
 
 
@@ -53,6 +57,7 @@ class TestTpuPlatform:
         vllm_config.sharding_config = MagicMock()
         vllm_config.compilation_config = MagicMock(backend="eager")
         vllm_config.kv_transfer_config = None
+        vllm_config.speculative_config = None
         vllm_config.additional_config = {}
         vllm_config.scheduler_config.async_scheduling = False
         return vllm_config
@@ -89,6 +94,66 @@ class TestTpuPlatform:
         expected_communicator = "vllm.distributed.device_communicators.tpu_communicator.TpuCommunicator"
         assert TpuPlatform.get_device_communicator_cls(
         ) == expected_communicator
+
+    def test_additional_env_vars_covers_moe_stage_weights_on_host(self):
+        """A weight-loading flag the workers never see is a flag that does
+        nothing.
+
+        Ray copies only vLLM-prefixed variables plus this list into the worker
+        actors, and process_weights_after_loading runs there -- which is why
+        the MOE_REQUANTIZE_* flags beside it are listed too.
+        """
+        assert "MOE_STAGE_WEIGHTS_ON_HOST" in TpuPlatform.additional_env_vars
+        assert "MOE_STAGE_WEIGHTS_ON_HOST" in envs.environment_variables
+
+    def test_additional_env_vars_covers_moe_hierarchical_dispatch(self):
+        """The dispatch gather is traced in the workers, so they must see the
+        flag."""
+        assert "MOE_HIERARCHICAL_DISPATCH" in TpuPlatform.additional_env_vars
+        assert "MOE_HIERARCHICAL_DISPATCH" in envs.environment_variables
+
+    def test_additional_env_vars_covers_moe_hierarchical_collect(self):
+        """The collect is traced in the workers, so they must see the flag."""
+        assert "MOE_HIERARCHICAL_COLLECT" in TpuPlatform.additional_env_vars
+        assert "MOE_HIERARCHICAL_COLLECT" in envs.environment_variables
+
+    def test_additional_env_vars_covers_moe_fold_routing(self):
+        """The dispatch gather is traced in the workers, so they must see the
+        flag."""
+        assert ("MOE_FOLD_ROUTING_INTO_DISPATCH"
+                in TpuPlatform.additional_env_vars)
+        assert "MOE_FOLD_ROUTING_INTO_DISPATCH" in envs.environment_variables
+
+    def test_additional_env_vars_covers_full_kvcache_for_sliding_window(self):
+        """The workers build the KV cache specs, so they must see the flag."""
+        assert ("USE_FULL_KVCACHE_FOR_SLIDING_WINDOW"
+                in TpuPlatform.additional_env_vars)
+        assert "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW" in envs.environment_variables
+
+    @pytest.mark.parametrize(
+        "name", ["MOE_TC_PERMUTE", "MOE_TC_PERMUTE_CAPACITY_FACTOR"])
+    def test_additional_env_vars_covers_moe_tc_permute(self, name):
+        """Workers trace the TensorCore permute, so they need both env vars."""
+        assert name in TpuPlatform.additional_env_vars
+        assert name in envs.environment_variables
+
+    @pytest.mark.parametrize("name", [
+        "USE_FUSED_EP_MOE_V2", "FUSED_EP_MOE_V2_CAPACITY",
+        "FUSED_EP_MOE_V2_SHARDED_PLAN"
+    ])
+    def test_additional_env_vars_covers_fused_ep_moe_v2(self, name):
+        """Workers pick the MoE backend and trace the kernel, so they need
+        its env vars."""
+        assert name in TpuPlatform.additional_env_vars
+        assert name in envs.environment_variables
+
+    @pytest.mark.parametrize("name",
+                             ["USE_ROUTING_MOE", "ROUTING_MOE_REMOTE_SCATTER"])
+    def test_additional_env_vars_covers_routing_moe(self, name):
+        """Workers pick the MoE backend and trace the kernel, so they need
+        its env vars."""
+        assert name in TpuPlatform.additional_env_vars
+        assert name in envs.environment_variables
 
     def test_get_device_total_memory(self):
         with pytest.raises(NotImplementedError):
@@ -231,9 +296,12 @@ class TestTpuPlatform:
 
         assert mm_cfg.mm_device_do_normalize == expected_flag
 
-    @pytest.mark.parametrize("is_hybrid,expected_prefix_caching", [
-        (True, False),
-        (False, True),
+    @pytest.mark.parametrize("is_hybrid,unsupported,expected_prefix_caching", [
+        (True, None, True),
+        (True, "dp", True),
+        (True, "spec", False),
+        (True, "continue_decode", True),
+        (False, None, True),
     ])
     @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
            "")
@@ -241,12 +309,21 @@ class TestTpuPlatform:
     @patch(
         "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
     )
+    # The real patch rewrites vLLM's Scheduler for the rest of the pytest
+    # process; tests/core/test_sched_utils.py then applies it a second time.
+    @patch(
+        "tpu_inference.core.sched.utils.patch_vllm_scheduler_for_continue_decode"
+    )
     def test_check_and_update_config_hybrid_prefix_caching(
-            self, mock_update, mock_sharding, vllm_config, is_hybrid,
-            expected_prefix_caching):
-        """Prefix caching is force-disabled for hybrid (mamba/linear-attention)
-        models on TPU — cached-prefix reuse garbles GDN outputs — and left
-        untouched for non-hybrid models."""
+            self, mock_continue_decode_patch, mock_update, mock_sharding,
+            vllm_config, is_hybrid, unsupported, expected_prefix_caching):
+        """Hybrid (mamba/linear-attention) models keep prefix caching.
+
+        Their recurrent state is addressed by block id in
+        `mamba_cache_mode="align"`. It is turned off only for the setups that
+        addressing scheme cannot serve, so those keep working rather than
+        failing at runtime.
+        """
         vllm_config.parallel_config.pipeline_parallel_size = 1
         vllm_config.scheduler_config.is_multimodal_model = False
         vllm_config.compilation_config.mode = "dummy"
@@ -257,19 +334,82 @@ class TestTpuPlatform:
         # Simulate vLLM's hybrid config-verify having derived the mamba cache
         # fields from the prefix-caching-enabled state (post-init assignment
         # keeps user_specified_mamba_block_size False).
-        vllm_config.cache_config.mamba_cache_mode = "align"
+        set_mamba_prefix_caching(vllm_config.cache_config, True)
         vllm_config.cache_config.mamba_block_size = 256
+
+        # check_and_update_config replaces sharding_config with the manager's
+        # output, so the DP size has to come from the patched manager.
+        mock_sharding.from_vllm_config.return_value.total_dp_size = (
+            2 if unsupported == "dp" else 1)
+        vllm_config.speculative_config = (SimpleNamespace(
+            method="eagle3") if unsupported == "spec" else None)
+        vllm_config.additional_config = {
+            "enable_continue_decode": unsupported == "continue_decode"
+        }
 
         TpuPlatform.check_and_update_config(vllm_config)
 
         assert (vllm_config.cache_config.enable_prefix_caching ==
                 expected_prefix_caching)
-        if is_hybrid:
+        if not expected_prefix_caching:
             # Derived mamba fields must be reset to their prefix-caching-off
             # defaults or vLLM's "--mamba-block-size can only be set with
             # --enable-prefix-caching" validator rejects the config.
-            assert vllm_config.cache_config.mamba_cache_mode == "none"
+            assert not mamba_prefix_caching_enabled(vllm_config.cache_config)
             assert vllm_config.cache_config.mamba_block_size == 4096
+
+    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
+           "")
+    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch(
+        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
+    )
+    def test_check_and_update_config_rejects_mamba_cache_mode_all(
+            self, mock_update, mock_sharding, vllm_config):
+        """'all' keeps a state per block of the sequence, not per request.
+
+        The TPU pool is sized for resident state only, so accepting 'all'
+        would hand out block ids past the end of each layer's array -- which
+        JAX clips silently instead of raising. Fail at config time instead.
+        """
+        vllm_config.parallel_config.pipeline_parallel_size = 1
+        vllm_config.scheduler_config.is_multimodal_model = False
+        vllm_config.compilation_config.mode = "dummy"
+        vllm_config.compilation_config.backend = ""
+        vllm_config.model_config.is_hybrid = True
+        vllm_config.cache_config.enable_prefix_caching = True
+        vllm_config.cache_config.mamba_cache_mode = "all"
+        vllm_config.speculative_config = None
+
+        with pytest.raises(NotImplementedError,
+                           match="'all' is not supported on TPU"):
+            TpuPlatform.check_and_update_config(vllm_config)
+
+    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
+           "")
+    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch(
+        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
+    )
+    def test_check_and_update_config_hybrid_prefix_match_unit_raises(
+            self, mock_update, mock_sharding, vllm_config):
+        vllm_config.parallel_config.pipeline_parallel_size = 1
+        vllm_config.scheduler_config.is_multimodal_model = False
+        vllm_config.compilation_config.mode = "dummy"
+        vllm_config.compilation_config.backend = ""
+        vllm_config.model_config.is_hybrid = True
+        vllm_config.cache_config.enable_prefix_caching = True
+        set_mamba_prefix_caching(vllm_config.cache_config, True)
+        vllm_config.cache_config.block_size = 16
+        vllm_config.cache_config.prefix_match_unit = 8
+        vllm_config.speculative_config = None
+
+        with pytest.raises(
+                NotImplementedError,
+                match=
+                "Prefix match unit smaller than the block size is not supported"
+        ):
+            TpuPlatform.check_and_update_config(vllm_config)
 
     @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
            "")
@@ -321,35 +461,9 @@ class TestTpuPlatform:
     @patch(
         "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
     )
-    def test_check_and_update_config_ray(self, mock_update, mock_sharding,
-                                         vllm_config, monkeypatch):
-        vllm_config.cache_config = None
-        monkeypatch.setattr(
-            "tpu_inference.platforms.tpu_platform.vllm_envs.VLLM_USE_RAY_V2_EXECUTOR_BACKEND",
-            False,
-        )
-
-        with patch.dict(
-                'sys.modules',
-            {'tpu_inference.executors.ray_distributed_executor': MagicMock()}):
-            from tpu_inference.executors.ray_distributed_executor import \
-                RayDistributedExecutor
-            TpuPlatform.check_and_update_config(vllm_config)
-            assert vllm_config.parallel_config.distributed_executor_backend == RayDistributedExecutor
-
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "ray")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
-    @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
     def test_check_and_update_config_ray_v2(self, mock_update, mock_sharding,
-                                            vllm_config, monkeypatch):
+                                            vllm_config):
         vllm_config.cache_config = None
-        monkeypatch.setattr(
-            "tpu_inference.platforms.tpu_platform.vllm_envs.VLLM_USE_RAY_V2_EXECUTOR_BACKEND",
-            True,
-        )
 
         with patch.dict(
                 'sys.modules', {
@@ -431,12 +545,140 @@ class TestTpuPlatform:
             torch.bfloat16, torch.float32)
         mock_backend.get_supported_kernel_block_sizes.return_value = [256]
 
-        with patch.object(TpuPlatform, '_find_non_ssm_backend', return_value=mock_backend), \
+        with patch.object(TpuPlatform, '_find_non_ssm_backends', return_value=[mock_backend]), \
              patch('vllm.model_executor.models.ModelRegistry.resolve_model_cls', return_value=(mock_backend, MagicMock())), \
              patch("tpu_inference.envs.USE_BATCHED_RPA_KERNEL", enable_batch_rpa):
             TpuPlatform.update_block_size_for_backend(vllm_config)
 
         assert vllm_config.cache_config.block_size == expected_block_size
+
+    def test_update_block_size_for_backend_prefix_match_unit_raises(
+            self, vllm_config):
+        vllm_config.cache_config.block_size = 16
+        vllm_config.cache_config.mamba_block_size = 16
+        vllm_config.model_config.is_hybrid = True
+        set_mamba_prefix_caching(vllm_config.cache_config, True)
+        vllm_config.cache_config.prefix_match_unit = 8
+
+        with pytest.raises(
+                NotImplementedError,
+                match=
+                "Prefix match unit smaller than the block size is not supported"
+        ):
+            TpuPlatform.update_block_size_for_backend(vllm_config)
+
+    @patch(
+        "tpu_inference.core.hybrid_coordinator.maybe_install_hybrid_coordinator_hooks"
+    )
+    def test_update_block_size_for_backend_align_hooks_and_spec_limit(
+            self, mock_maybe_install, vllm_config):
+        """update_block_size_for_backend syncs mamba_block_size, installs
+        hybrid coordinator hooks inside spawned EngineCoreProc, and rejects
+        num_speculative_tokens >= block_size."""
+        vllm_config.cache_config.block_size = 16
+        vllm_config.cache_config.mamba_block_size = 32
+        vllm_config.model_config.is_hybrid = True
+        set_mamba_prefix_caching(vllm_config.cache_config, True)
+        vllm_config.cache_config.prefix_match_unit = None
+
+        TpuPlatform.update_block_size_for_backend(vllm_config)
+        assert vllm_config.cache_config.mamba_block_size == 16
+        mock_maybe_install.assert_called_once_with(vllm_config)
+
+        vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", num_speculative_tokens=16)
+        with pytest.raises(
+                ValueError,
+                match=r"num_speculative_tokens \(16\) < mamba_block_size \(16\)"
+        ):
+            TpuPlatform.update_block_size_for_backend(vllm_config)
+
+    @pytest.mark.parametrize(
+        "method,batched_rpa,pp_size,expect_align",
+        [
+            ("ngram", True, 1, True),
+            ("ngram", False, 1, False),
+            ("mtp", True, 1, True),
+            ("mtp", False, 1, False),
+            ("eagle3", True, 1, False),
+            ("ngram", True, 2, False),
+            ("mtp", True, 2, False),
+        ],
+    )
+    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
+           "")
+    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch(
+        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
+    )
+    @patch(
+        "tpu_inference.core.hybrid_coordinator.install_hybrid_coordinator_hooks"
+    )
+    def test_align_mode_kept_for_ngram_and_mtp_spec_decode_disabled_for_others(
+            self, mock_install_hooks, mock_dp_update, mock_sharding,
+            vllm_config, method, batched_rpa, pp_size, expect_align):
+        """Mamba prefix caching (align mode) is supported with n-gram and MTP
+        spec decode on PP=1 when USE_BATCHED_RPA_KERNEL=1, and disabled
+        otherwise."""
+        vllm_config.model_config.is_hybrid = True
+        vllm_config.model_config.max_model_len = 2048
+        vllm_config.parallel_config.pipeline_parallel_size = pp_size
+        set_mamba_prefix_caching(vllm_config.cache_config, True)
+        vllm_config.cache_config.mamba_block_size = 16
+        vllm_config.cache_config.prefix_match_unit = None
+        vllm_config.speculative_config = SimpleNamespace(
+            method=method, num_speculative_tokens=3)
+
+        with patch(
+                "tpu_inference.executors.multiproc_executor.MultiprocExecutor"
+        ), patch(
+                "tpu_inference.platforms.tpu_platform.envs.USE_BATCHED_RPA_KERNEL",
+                batched_rpa):
+            TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.cache_config.enable_prefix_caching is expect_align
+        assert mamba_prefix_caching_enabled(
+            vllm_config.cache_config, vllm_config.model_config) is expect_align
+        if expect_align:
+            assert vllm_config.cache_config.mamba_block_size == 16
+            mock_install_hooks.assert_called_once_with(vllm_config)
+        else:
+            assert vllm_config.cache_config.mamba_block_size == 2048
+            mock_install_hooks.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "initial_async,method,expect_async",
+        [
+            (True, "ngram", False),
+            (None, "ngram", False),
+            (True, "eagle3", True),
+            (True, None, True),
+        ],
+    )
+    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
+           "")
+    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    def test_ngram_spec_decode_disables_async_scheduling_before_dp_scheduler(
+            self, mock_sharding, vllm_config, initial_async, method,
+            expect_async):
+        """N-gram proposer runs synchronously on host CPU, so async_scheduling
+        must be disabled before DPScheduler selects its per-rank scheduler."""
+        from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        mock_sharding.from_vllm_config.return_value.total_dp_size = 2
+        set_mamba_prefix_caching(vllm_config.cache_config, False)
+        vllm_config.scheduler_config.async_scheduling = initial_async
+        vllm_config.scheduler_config.scheduler_cls = None
+        vllm_config.speculative_config = (SimpleNamespace(
+            method=method, num_speculative_tokens=3)
+                                          if method is not None else None)
+
+        TpuPlatform.check_and_update_config(vllm_config)
+        assert vllm_config.scheduler_config.async_scheduling is expect_async
+        expected_cls = AsyncScheduler if expect_async else Scheduler
+        assert (vllm_config.scheduler_config._original_scheduler_cls
+                is expected_cls)
 
     def test_check_and_update_config_mla_checks(self):
         vllm_config = MagicMock()
@@ -655,12 +897,14 @@ class TestTpuPlatform:
         mock_patch.assert_called_once()
 
     @pytest.mark.parametrize(
-        "pp_size, runner_type, async_sched, expected_error",
+        "pp_size, runner_type, async_sched, spec_config, expected_error",
         [
-            (2, "generate", False,
+            (2, "generate", False, None,
              "continue_decode is not supported with pipeline parallelism"),
-            (1, "pooling", False,
+            (1, "pooling", False, None,
              "continue_decode is not supported for pooling models"),
+            (1, "generate", False, SimpleNamespace(method="eagle3"),
+             "continue_decode is not supported with speculative decoding"),
         ],
     )
     @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
@@ -679,12 +923,14 @@ class TestTpuPlatform:
         pp_size,
         runner_type,
         async_sched,
+        spec_config,
         expected_error,
     ):
         vllm_config.additional_config = {"enable_continue_decode": True}
         vllm_config.parallel_config.pipeline_parallel_size = pp_size
         vllm_config.model_config.runner_type = runner_type
         vllm_config.scheduler_config.async_scheduling = async_sched
+        vllm_config.speculative_config = spec_config
         vllm_config.cache_config = None
 
         with pytest.raises(ValueError, match=expected_error):
@@ -746,3 +992,101 @@ class TestTorchAcceleratorGetMemoryInfoShim:
                           return_value=(1, 2)) as orig:
             assert torch.accelerator.get_memory_info(0) == (1, 2)
             orig.assert_called_once_with(0)
+
+
+class TestDisableUniprocStartupThreadCap:
+    """vllm#58946 startup thread cap is disabled for the TPU UniProc path."""
+
+    def _fake_engine_utils(self, monkeypatch, with_helper=True):
+        import contextlib
+        import sys
+        import types
+        fake = types.ModuleType("vllm.v1.engine.utils")
+        calls = []
+        if with_helper:
+
+            @contextlib.contextmanager
+            def _orig(executor_class, local_engine_count):
+                calls.append((executor_class, local_engine_count))
+                yield
+
+            fake._configure_uniproc_startup_threads = _orig
+        monkeypatch.setitem(sys.modules, "vllm.v1.engine.utils", fake)
+        return fake, calls
+
+    def test_replaces_vllm_helper_with_noop(self, monkeypatch):
+        import tpu_inference.platforms.tpu_platform as tpu_platform
+        fake, calls = self._fake_engine_utils(monkeypatch)
+
+        tpu_platform._disable_uniproc_startup_thread_cap()
+
+        assert (fake._configure_uniproc_startup_threads
+                is tpu_platform._no_uniproc_startup_threads)
+        threads = torch.get_num_threads()
+        with fake._configure_uniproc_startup_threads(object, 1):
+            assert torch.get_num_threads() == threads
+        assert calls == []
+
+    def test_is_idempotent(self, monkeypatch):
+        import tpu_inference.platforms.tpu_platform as tpu_platform
+        fake, _ = self._fake_engine_utils(monkeypatch)
+
+        tpu_platform._disable_uniproc_startup_thread_cap()
+        tpu_platform._disable_uniproc_startup_thread_cap()
+
+        assert (fake._configure_uniproc_startup_threads
+                is tpu_platform._no_uniproc_startup_threads)
+
+    def test_noop_when_vllm_has_no_helper(self, monkeypatch):
+        import tpu_inference.platforms.tpu_platform as tpu_platform
+        fake, _ = self._fake_engine_utils(monkeypatch, with_helper=False)
+
+        tpu_platform._disable_uniproc_startup_thread_cap()
+
+        assert not hasattr(fake, "_configure_uniproc_startup_threads")
+
+
+class TestEnvOverrideSamplingParamsCircularImport:
+    """`from vllm import SamplingParams` in a fresh process loads
+    `vllm.sampling_params`, which imports `vllm.config` -> `current_platform`
+    -> `tpu_inference.env_override` before `SamplingParams` is defined on
+    `vllm.sampling_params`. `env_override` must not raise `AttributeError`
+    (which `from vllm.platforms import current_platform` turns into
+    `ImportError: cannot import name 'current_platform'`)."""
+
+    def test_partially_initialized_sampling_params_does_not_raise(
+            self, monkeypatch):
+        import importlib
+        import sys
+        import types
+
+        import tpu_inference.env_override as env_override
+
+        fake_vllm = types.ModuleType("vllm")
+        partial_sampling_params = types.ModuleType("vllm.sampling_params")
+        fake_vllm.sampling_params = partial_sampling_params
+
+        monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+        monkeypatch.setitem(sys.modules, "vllm.sampling_params",
+                            partial_sampling_params)
+
+        # Should not raise AttributeError when SamplingParams is not yet
+        # defined on vllm.sampling_params.
+        importlib.reload(env_override)
+
+    def test_env_override_does_not_eagerly_import_vllm(self, monkeypatch):
+        """Regression test for #3962: env_override must not eagerly import
+        vllm or vllm.sampling_params, preventing circular import loops and
+        opaque type re-registration errors during platform resolution."""
+        import importlib
+        import sys
+
+        from tpu_inference import env_override
+
+        monkeypatch.delitem(sys.modules, "vllm.sampling_params", raising=False)
+        monkeypatch.delitem(sys.modules,
+                            "vllm.utils.torch_utils",
+                            raising=False)
+        importlib.reload(env_override)
+        assert "vllm.sampling_params" not in sys.modules
+        assert "vllm.utils.torch_utils" not in sys.modules
