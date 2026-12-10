@@ -17,7 +17,7 @@ from unittest import mock
 import jax
 import jax.numpy as jnp
 import numpy as np
-from absl.testing import absltest
+from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -63,12 +63,15 @@ class UtilsTest(jtu.JaxTestCase):
         self.assertEqual(result['b'][0].sharding, self.sharding)
         self.assertAllClose(result['a'], t1)
 
-    def test_general_device_put_multihost_passes_dtype(self):
+    # Both multi-host backends ("ray" and bare jax.distributed "spmd") take
+    # the jax.make_array_from_callback path.
+    @parameterized.parameters('ray', 'spmd')
+    def test_general_device_put_multihost_passes_dtype(self, backend):
         # A host that owns no shard never calls the callback, so the dtype
         # must be passed explicitly.
         tensor = jnp.ones((8, 8), dtype=jnp.bfloat16)
 
-        with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', 'ray'):
+        with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', backend):
             with mock.patch('jax.make_array_from_callback') as mock_make_array:
                 mock_make_array.return_value = tensor
 
@@ -77,10 +80,11 @@ class UtilsTest(jtu.JaxTestCase):
                 _, kwargs = mock_make_array.call_args
                 self.assertEqual(kwargs['dtype'], jnp.bfloat16)
 
-    def test_general_device_put_multihost_single_tensor(self):
+    @parameterized.parameters('ray', 'spmd')
+    def test_general_device_put_multihost_single_tensor(self, backend):
         tensor = jnp.ones((8, 8))
 
-        with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', 'ray'):
+        with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', backend):
             with mock.patch('jax.make_array_from_callback') as mock_make_array:
                 mock_make_array.return_value = tensor
 
@@ -95,11 +99,12 @@ class UtilsTest(jtu.JaxTestCase):
                 # We can check the length of x_split
                 self.assertAllClose(result, tensor)
 
-    def test_general_device_put_multihost_pytree(self):
+    @parameterized.parameters('ray', 'spmd')
+    def test_general_device_put_multihost_pytree(self, backend):
         t1 = jnp.ones((8, 8))
         tree = [t1, t1]
 
-        with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', 'ray'):
+        with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', backend):
             with mock.patch('jax.make_array_from_callback') as mock_make_array:
                 mock_make_array.return_value = t1
 

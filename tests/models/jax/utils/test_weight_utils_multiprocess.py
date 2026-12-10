@@ -18,7 +18,9 @@ mesh), while the CPU client spans every process. Weights are staged on a CPU
 device before they are placed on the mesh, so that device has to belong to
 the loading process. This test starts two CPU processes in one
 jax.distributed domain and, in each, loads a tiny param through the real
-weight-load path onto a mesh built from that process's local devices.
+weight-load path onto a mesh built from that process's local devices. Under
+TPU_MULTIHOST_BACKEND=spmd it also loads one onto a mesh over every
+process's devices, where each process fills only the shards it addresses.
 """
 
 import argparse
@@ -113,6 +115,38 @@ def _worker(args) -> dict:
                 np.asarray(val), want)
         except Exception as e:  # pylint: disable=broad-except
             res[f"load[{backend}]"] = _error(e)
+
+    # A mesh over every process's devices: one engine spanning the domain.
+    # With the tensor fully addressable on this process's CPU device,
+    # general_device_put must take its multi-host path and fill only the
+    # shards this process addresses.
+    os.environ["TPU_MULTIHOST_BACKEND"] = "spmd"
+    global_devs = jax.devices()
+    global_mesh = Mesh(
+        np.array(global_devs).reshape(1, len(global_devs)), ("data", "model"))
+    global_vocab = 8 * len(global_devs)
+    global_weight = torch.arange(global_vocab * hidden,
+                                 dtype=torch.float32).reshape(
+                                     global_vocab, hidden)
+    global_want = np.ascontiguousarray(global_weight.numpy().T)
+    zeros = np.zeros((hidden, global_vocab), np.float32)
+    try:
+        init = jax.make_array_from_callback(zeros.shape,
+                                            NamedSharding(global_mesh, P()),
+                                            lambda index: zeros[index])
+        param = nnx.Param(init,
+                          out_sharding=P(None, "model"),
+                          mesh=global_mesh)
+        weight_utils.load_nnx_param_from_reshaped_torch(
+            param, global_weight, param_name="lm_head.weight")
+        val = param.get_value()
+        shards = val.addressable_shards
+        res["load_global[spmd]"] = (
+            not val.is_fully_addressable and len(shards) == len(devs)
+            and all(s.device.process_index == me and np.array_equal(
+                np.asarray(s.data), global_want[s.index]) for s in shards))
+    except Exception as e:  # pylint: disable=broad-except
+        res["load_global[spmd]"] = _error(e)
 
     # The safetensors file generator stages flax tensors on a CPU device too.
     path = os.path.join(args.out, f"w{args.pid}.safetensors")
@@ -211,7 +245,8 @@ def test_weight_staging_is_process_local(tmp_path):
         if any(proc != pid for _, proc in r["cpu_mesh_devices"]):
             failures.append(f"process {pid}: cpu_mesh() is on another "
                             f"process's device {r['cpu_mesh_devices']}")
-        for key in ("load[]", "load[spmd]", "safetensors_flax"):
+        for key in ("load[]", "load[spmd]", "load_global[spmd]",
+                    "safetensors_flax"):
             if r[key] is not True:
                 failures.append(f"process {pid}: {key} -> {r[key]}")
     assert not failures, "\n".join(failures)
