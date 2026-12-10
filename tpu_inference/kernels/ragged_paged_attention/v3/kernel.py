@@ -1009,13 +1009,20 @@ def _ragged_paged_attention_kernel_loop(
 
                 @pl.loop(0, num_loops, unroll=False)
                 def attention_loop(idx):
-                    prev_lm_slice = None
-                    prev_p = None
-                    prev_v = None
-                    prev_exp_m_diff = None
                     bkv_start = idx * bkv_csz
+                    # `processed_q_len` is in KV coordinates: the position of
+                    # this block's first query row, `kv_len - q_len + row`. A
+                    # query row is a real token iff its position is < kv_len,
+                    # so the block has no padding iff its last row is.
+                    is_full_bq = processed_q_len + actual_bq_sz <= kv_len
 
-                    for bq_start in range(0, actual_bq_sz, actual_bq_csz):
+                    # Path 1: full prompt block (no padding) -> single actual_bq_sz pass
+                    @pl.when(is_full_bq)
+                    def _run_full_bq():
+                        prev_lm_slice = None
+                        prev_p = None
+                        prev_v = None
+                        prev_exp_m_diff = None
                         for kv_head_idx in range(actual_num_kv_heads):
                             bk_c, bv_c = load_bkv(
                                 bkv_sem_idx,
@@ -1023,13 +1030,12 @@ def _ragged_paged_attention_kernel_loop(
                                 bkv_start,
                                 bkv_csz,
                             )
-                            bq_c = load_bq(bq_sem_idx, kv_head_idx, bq_start,
-                                           actual_bq_csz)
-
-                            lm_slice_start = bq_start * num_q_heads_per_kv_head
-                            lm_slice_size = actual_bq_csz * num_q_heads_per_kv_head
+                            bq_c = load_bq(bq_sem_idx, kv_head_idx, 0,
+                                           actual_bq_sz)
                             lm_slice = (kv_head_idx,
-                                        pl.ds(lm_slice_start, lm_slice_size))
+                                        pl.ds(
+                                            0, actual_bq_sz *
+                                            num_q_heads_per_kv_head))
 
                             # FlashAttn is divided into `flash_attention_step1_qk_softmax`
                             # and `flash_attention_step2_pv` to pipeline the computation.
@@ -1042,7 +1048,7 @@ def _ragged_paged_attention_kernel_loop(
                                 bv_c,
                                 l_ref.at[*lm_slice],
                                 m_ref.at[*lm_slice],
-                                processed_q_len=processed_q_len + bq_start,
+                                processed_q_len=processed_q_len,
                                 processed_kv_len=processed_kv_len + bkv_start,
                                 effective_kv_len=effective_kv_len,
                             )
@@ -1053,19 +1059,70 @@ def _ragged_paged_attention_kernel_loop(
                                     prev_exp_m_diff,
                                     acc_ref.at[*prev_lm_slice],
                                 )
-                            prev_lm_slice = lm_slice
-                            prev_p = cur_p
-                            prev_v = cur_v
-                            prev_exp_m_diff = cur_exp_m_diff
+                            prev_lm_slice, prev_p, prev_v, prev_exp_m_diff = (
+                                lm_slice, cur_p, cur_v, cur_exp_m_diff)
+                        assert prev_lm_slice is not None
+                        flash_attention_step2_pv(
+                            prev_p,
+                            prev_v,
+                            prev_exp_m_diff,
+                            acc_ref.at[*prev_lm_slice],
+                        )
 
-                    # Execute pv of last iteration.
-                    assert prev_lm_slice is not None
-                    flash_attention_step2_pv(
-                        prev_p,
-                        prev_v,
-                        prev_exp_m_diff,
-                        acc_ref.at[*prev_lm_slice],
-                    )
+                    # Path 2: partial / verify block -> skip empty bq_csz sub-chunks at run time
+                    @pl.when(jnp.logical_not(is_full_bq))
+                    def _run_partial_bq():
+                        for bq_start in range(0, actual_bq_sz, actual_bq_csz):
+
+                            @pl.when(processed_q_len + bq_start < kv_len)
+                            def _run_bq_chunk(bq_start=bq_start):
+                                prev_lm_slice = None
+                                prev_p = None
+                                prev_v = None
+                                prev_exp_m_diff = None
+                                for kv_head_idx in range(actual_num_kv_heads):
+                                    bk_c, bv_c = load_bkv(
+                                        bkv_sem_idx,
+                                        kv_head_idx,
+                                        bkv_start,
+                                        bkv_csz,
+                                    )
+                                    bq_c = load_bq(bq_sem_idx, kv_head_idx,
+                                                   bq_start, actual_bq_csz)
+                                    lm_slice_start = bq_start * num_q_heads_per_kv_head
+                                    lm_slice_size = actual_bq_csz * num_q_heads_per_kv_head
+                                    lm_slice = (kv_head_idx,
+                                                pl.ds(lm_slice_start,
+                                                      lm_slice_size))
+                                    # Same step1/step2 pipelining across KV heads as above.
+                                    cur_p, cur_v, cur_exp_m_diff = flash_attention_step1_qk_softmax(
+                                        bq_c,
+                                        bk_c,
+                                        bv_c,
+                                        l_ref.at[*lm_slice],
+                                        m_ref.at[*lm_slice],
+                                        processed_q_len=processed_q_len +
+                                        bq_start,
+                                        processed_kv_len=processed_kv_len +
+                                        bkv_start,
+                                        effective_kv_len=effective_kv_len,
+                                    )
+                                    if prev_lm_slice is not None:
+                                        flash_attention_step2_pv(
+                                            prev_p,
+                                            prev_v,
+                                            prev_exp_m_diff,
+                                            acc_ref.at[*prev_lm_slice],
+                                        )
+                                    prev_lm_slice, prev_p, prev_v, prev_exp_m_diff = (
+                                        lm_slice, cur_p, cur_v, cur_exp_m_diff)
+                                assert prev_lm_slice is not None
+                                flash_attention_step2_pv(
+                                    prev_p,
+                                    prev_v,
+                                    prev_exp_m_diff,
+                                    acc_ref.at[*prev_lm_slice],
+                                )
 
             # Load acc and calculate final output.
             acc = acc_ref[...]
