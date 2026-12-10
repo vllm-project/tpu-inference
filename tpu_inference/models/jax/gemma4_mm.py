@@ -153,9 +153,11 @@ class Gemma4ClippableEinsum(JaxEinsum):
     ``use_clipped_linears`` is False no bound state is created and this is an exact
     no-op relative to the plain einsum. MODEL-LOCAL: does not change generic JaxEinsum.
 
-    Required-bound hard failure: bounds initialize to a NON-FINITE NaN sentinel;
-    ``validate_clip_bounds`` hard-fails if any required bound is missing (still at the
-    sentinel), non-finite, or not scalar-compatible — refusing a silent identity clamp.
+    Required-bound hard failure: bounds initialize to a NON-FINITE NaN sentinel (or stay
+    abstract ``jax.ShapeDtypeStruct`` leaves when the model is built under ``nnx.eval_shape``,
+    as in serving); ``validate_clip_bounds`` hard-fails if any required bound is missing
+    (still at the sentinel or never loaded), non-finite, or not scalar-compatible — refusing
+    a silent identity clamp.
     """
 
     def __init__(self, einsum_str, kernel_shape, *, use_clipped_linears,
@@ -186,6 +188,11 @@ class Gemma4ClippableEinsum(JaxEinsum):
                     f"Gemma4ClippableEinsum[{pfx}]: required clip bound '{nm}' is absent "
                     f"while use_clipped_linears=True.")
             v = p.get_value()
+            if isinstance(v, jax.ShapeDtypeStruct):
+                # Built under nnx.eval_shape (serving) and never assigned by the loader.
+                raise ValueError(
+                    f"Gemma4ClippableEinsum[{pfx}]: required clip bound '{nm}' was not loaded "
+                    "from the checkpoint while use_clipped_linears=True.")
             if v.shape not in ((), (1, )):
                 raise ValueError(
                     f"Gemma4ClippableEinsum[{pfx}]: clip bound '{nm}' has non-scalar shape "

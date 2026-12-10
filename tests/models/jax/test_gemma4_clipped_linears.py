@@ -29,6 +29,8 @@ serving-side clip-bound contract WITHOUT requiring a gated HF checkpoint:
  11. the real vision tower (attention + MLP layers) loads checkpoint-named bound
      tensors through Gemma4ForConditionalGeneration.load_weights, including as
      one pipeline-parallel rank that builds only its own encoder blocks
+ 12. a bound the checkpoint does not provide, left abstract by nnx.eval_shape
+     (as in serving), fails with a ValueError naming it
 
 Synthetic tiny modules — fast, no network, CPU-only.
 """
@@ -347,6 +349,12 @@ def _tiny_vision_config(num_layers):
                            use_clipped_linears=True)
 
 
+def _cpu_mesh():
+    return Mesh(
+        np.array(jax.devices("cpu")[:1]).reshape((1, 1, 1, 1)),
+        ("data", "attn_dp", "expert", "model"))
+
+
 def _build_vision_tower(num_layers, pp_rank, pp_world_size, mesh):
     with patch("tpu_inference.layers.jax.pp_utils.get_pp_group",
                return_value=GroupCoordinator(pp_rank, pp_world_size)):
@@ -357,9 +365,7 @@ def _build_vision_tower(num_layers, pp_rank, pp_world_size, mesh):
 @pytest.mark.parametrize("pp_rank,pp_world_size", [(0, 1), (0, 2), (1, 2)])
 def test_load_weights_loads_vision_clip_bounds(pp_rank, pp_world_size):
     num_layers = 4
-    mesh = Mesh(
-        np.array(jax.devices("cpu")[:1]).reshape((1, 1, 1, 1)),
-        ("data", "attn_dp", "expert", "model"))
+    mesh = _cpu_mesh()
     with jax.set_mesh(mesh):
         vt = _build_vision_tower(num_layers, pp_rank, pp_world_size, mesh)
         h = _LoadHarness(vt)
@@ -378,6 +384,34 @@ def test_load_weights_loads_vision_clip_bounds(pp_rank, pp_world_size):
             assert float(m.input_max.get_value()) == v
             assert float(m.output_min.get_value()) == -2 * v
             assert float(m.output_max.get_value()) == 2 * v
+
+
+# ---------------------------------------------------------------------------
+# 12. Serving builds the model under nnx.eval_shape, so a bound the checkpoint
+# does not provide is still an abstract jax.ShapeDtypeStruct (not the NaN
+# sentinel) when it is validated.
+# ---------------------------------------------------------------------------
+def test_unloaded_abstract_bound_fails():
+    m = nnx.eval_shape(lambda: _make_einsum(use_clipped=True))
+    assert isinstance(m.input_min.get_value(), jax.ShapeDtypeStruct)
+    with pytest.raises(ValueError, match="'input_min' was not loaded"):
+        m.validate_clip_bounds()
+
+
+def test_load_weights_missing_bound_under_eval_shape_fails():
+    num_layers = 2
+    missing = "model.vision_tower.encoder.layers.1.mlp.up_proj.output_max"
+    mesh = _cpu_mesh()
+    with jax.set_mesh(mesh):
+        vt = nnx.eval_shape(
+            lambda: _build_vision_tower(num_layers, 0, 1, mesh))
+        h = _LoadHarness(vt)
+        with pytest.raises(
+                ValueError,
+                match=r"layers\.1\.mlp\.up_proj.*'output_max' was not loaded"):
+            h.load_weights((k, w)
+                           for k, w in _checkpoint_clip_bounds(num_layers)
+                           if k != missing)
 
 
 if __name__ == "__main__":
