@@ -452,13 +452,21 @@ def test_gang_decode_mamba_context_limit_fails_closed(monkeypatch):
 
 def test_gang_decode_mamba_full_window_matches_stock(monkeypatch):
     """A Mamba model whose window is not shortened needs no masking, so the
-    gang path runs and is identical to the stock path."""
-    reqs = [Req(num_tokens=100, row=0), Req(num_tokens=300, row=1)]
+    gang path runs and is identical to the stock path. That includes a
+    request 5 tokens short of its max_tokens: as in the stock loop it
+    decodes the whole window and the scheduler drops the tokens past
+    max_tokens, because masking it would advance its recurrent state past
+    the tokens it keeps."""
+    reqs = [
+        Req(num_tokens=100, row=0, num_prompt=95, max_tokens=10),
+        Req(num_tokens=300, row=1),
+    ]
     config = dict(max_model_len=1024, static_steps=16, has_mamba=True)
     stock = _run_window(monkeypatch, False, reqs, **config)
     gang = _run_window(monkeypatch, True, reqs, **config)
     assert gang.error is None
     assert stock.calls == gang.calls == 16
+    assert [len(t) for t in gang.tokens] == [16, 16]
     _assert_same_as_stock(gang, stock)
     np.testing.assert_array_equal(gang.folded, stock.folded)
 
