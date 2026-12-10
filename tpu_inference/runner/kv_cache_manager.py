@@ -898,12 +898,15 @@ class KVCacheManager:
             # the common case.
             kv_share_map = compute_kv_share_map(text_config)
 
-            def jax_layer_kv_shape(i: int) -> tuple[int, int]:
-                """Padded (num_kv_heads, head_size) of attention layer i."""
-                layer_type = "full_attention"
+            def jax_layer_type(i: int) -> str:
                 if hasattr(text_config, "layer_types") and i < len(
                         text_config.layer_types):
-                    layer_type = text_config.layer_types[i]
+                    return text_config.layer_types[i]
+                return "full_attention"
+
+            def jax_layer_kv_shape(i: int) -> tuple[int, int]:
+                """Padded (num_kv_heads, head_size) of attention layer i."""
+                layer_type = jax_layer_type(i)
 
                 # transformers >= 5.15 stores head_dim / num_kv_heads per
                 # layer; older versions use flat attributes split by
@@ -923,6 +926,19 @@ class KVCacheManager:
                     num_kv_heads, model_cnt)
                 head_size = common_utils.get_padded_head_dim(head_size)
                 return num_kv_heads, head_size
+
+            # Only emit per-layer sliding_window on the JAX path for models
+            # whose forward pass supports GroupedAttentionMetadata dicts and
+            # layer_name_to_kvcache_index remapping (e.g. Gemma 4; JAX gpt_oss
+            # still assumes a single AttentionMetadata and kv_caches[i]).
+            jax_model_types = {
+                getattr(text_config, "model_type", None),
+                getattr(model_config.hf_config, "model_type", None),
+            }
+            enable_jax_sliding_window = (
+                not self.runner.vllm_config.scheduler_config.
+                disable_hybrid_kv_cache_manager
+                and bool(jax_model_types & {"gemma4", "gemma4_text"}))
 
             num_layers = model_config.get_num_layers(parallel_config)
             hybrid_mamba_configs = self._jax_hybrid_mamba_layer_configs(
@@ -948,13 +964,11 @@ class KVCacheManager:
                 else:
                     # TODO: unify the hybrid kv cache of jax path and tochax path.
                     num_kv_heads, head_size = jax_layer_kv_shape(i)
-                    layer_type = "full_attention"
-                    if hasattr(text_config, "layer_types") and i < len(
-                            text_config.layer_types):
-                        layer_type = text_config.layer_types[i]
-                    sliding_window = (getattr(text_config, "sliding_window",
-                                              None) if layer_type
-                                      == "sliding_attention" else None)
+                    sliding_window = (
+                        getattr(text_config, "sliding_window", None) if
+                        (enable_jax_sliding_window
+                         and jax_layer_type(i) == "sliding_attention") else
+                        None)
                     layer_configs[
                         f"layer.{i}"] = self._create_attention_layer_config(
                             block_size,

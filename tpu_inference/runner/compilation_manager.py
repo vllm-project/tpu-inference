@@ -264,6 +264,7 @@ class CompilationManager:
         num_tasks = len(tasks)
         warmup_start = time.perf_counter()
         with jax.set_mesh(self.runner.mesh):
+            tasks.reverse()
             while tasks:
                 # Pop each task and explicitly delete `out` and input references
                 # at the end of each iteration. `tasks` holds materialized HBM
@@ -271,7 +272,7 @@ class CompilationManager:
                 # evaluates the RHS call `warmup_handler(...)` before rebinding
                 # `out`, so `del out` frees the previous bucket's output buffer
                 # before the next (larger) bucket compiles and executes.
-                _name, fn, args, call_kwargs, warmup_handler = tasks.pop(0)
+                _name, fn, args, call_kwargs, warmup_handler = tasks.pop()
                 if warmup_handler is not None:
                     out = warmup_handler(fn, args, call_kwargs)
                 else:

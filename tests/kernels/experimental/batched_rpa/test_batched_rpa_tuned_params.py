@@ -213,6 +213,8 @@ def test_calculate_block_sizes_page_size_and_sliding_window():
             assert d_sw.bkv_sz % s_sw.page_size == 0
             assert p_sw.bkv_sz % s_sw.page_size == 0
             assert d_sw.bkv_sz <= 1024
+            if tp >= 2:
+                assert d_sw.bkv_sz > s_sw.page_size
             assert p_sw.bkv_sz <= 1024
 
         # 2. Global layer across TP=1..4 & dtypes (head_dim=512, page_size=512)

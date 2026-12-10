@@ -179,8 +179,6 @@ def _install_tpu_kv_cache_utils_hooks() -> None:
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-    os.environ.setdefault("TPU_SKIP_MDS_QUERY", "true")
-
     if getattr(kv_cache_utils, "_tpu_kv_cache_hooks_installed", False):
         return
 

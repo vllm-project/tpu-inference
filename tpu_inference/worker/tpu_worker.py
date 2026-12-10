@@ -692,6 +692,17 @@ class TPUWorker(WorkerBase):
                     f"{total_hbm_avail_gb=}GiB")
 
         if total_hbm_avail <= 0:
+            if (headroom_shortfall_bytes > 0
+                    and total_hbm_limit_cap - total_hbm_used > 0):
+                post_kv_headroom_gb = round(
+                    post_kv_headroom_bytes / utils.GBYTES, 2)
+                raise ValueError(
+                    f"{total_hbm_used_gb=}GiB plus post-KV-cache XLA "
+                    f"compilation headroom ({post_kv_headroom_gb}GiB) exceeds "
+                    f"{total_hbm_limit_gb=}GiB by {-total_hbm_avail_gb}GiB. "
+                    f"Raising --gpu-memory-utilization cannot reclaim this "
+                    f"headroom; consider lowering --max-num-batched-tokens or "
+                    f"increasing tensor parallelism.")
             raise ValueError(f"{total_hbm_used_gb=}GiB exceeds "
                              f"{total_hbm_limit_cap_gb=}GiB by "
                              f"{-total_hbm_avail_gb}GiB. Please consider "
