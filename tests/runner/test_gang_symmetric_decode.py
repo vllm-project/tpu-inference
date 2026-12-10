@@ -285,6 +285,11 @@ def _make_runner(reqs,
         request_distribution=jnp.zeros((3 * dp_size, ), jnp.int32),
         mamba=None,
     )
+    # As in _prepare_input_metadata: with one DP rank the rows are the input
+    # batch order and there is no tokens_indices_selector.
+    rows = [r.row for r in reqs]
+    tokens_indices_selector = (None if dp_size == 1
+                               and rows == list(range(num_reqs)) else rows)
     runner._prepare_inputs.return_value = (
         jnp.asarray(input_ids),
         None,
@@ -296,7 +301,7 @@ def _make_runner(reqs,
         batch_size,
         None,
         None,
-        [r.row for r in reqs],
+        tokens_indices_selector,
         None,
     )
     return runner, sample_fn
