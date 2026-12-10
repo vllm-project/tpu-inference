@@ -630,12 +630,11 @@ class TPUWorker(WorkerBase):
                 _synced_mib = int(jax.numpy.min(_gathered))
                 _synced = _synced_mib * _MIB
                 if _synced > 0 and _synced != total_hbm_avail:
-                    logger.info(
-                        "Cross-host KV-budget min-sync across "
-                        f"{jax.process_count()} hosts: "
-                        f"local total_hbm_avail={total_hbm_avail} -> "
-                        f"synced={_synced} "
-                        f"(delta={total_hbm_avail - _synced} bytes)")
+                    logger.info("Cross-host KV-budget min-sync across "
+                                f"{jax.process_count()} hosts: "
+                                f"local total_hbm_avail={total_hbm_avail} -> "
+                                f"synced={_synced} "
+                                f"(delta={total_hbm_avail - _synced} bytes)")
                 if _synced > 0:
                     total_hbm_avail = _synced
         except Exception as _e:  # pragma: no cover - defensive
