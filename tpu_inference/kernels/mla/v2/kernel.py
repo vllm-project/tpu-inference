@@ -1556,7 +1556,7 @@ def _mla_ragged_paged_attention_kernel(
                     wait,
                 )
 
-    # TODO(b/506245022): Split out the KV handling functions into separate files.
+    # TODO: Split out the KV handling functions into separate files.
     if not transpose_kv_cache:
         _fetch_bkv_fn = _fetch_bkv
     else:
@@ -1595,7 +1595,7 @@ def _mla_ragged_paged_attention_kernel(
                      bo_sem_idx,
                      wait=True)
 
-    # TODO(b/506245022): Split out the KV handling functions into separate files.
+    # TODO: Split out the KV handling functions into separate files.
     def start_update_kv_cache(start_seq_idx, bkv_sem_idx, offsets, update_szs):
         for b in range(batch_size):
             offset = offsets[b]
@@ -1794,8 +1794,7 @@ def _mla_ragged_paged_attention_kernel(
                 offsets, update_szs = wait_fetch_bkv(batch_start_seq_idx,
                                                      bkv_idx, bkv_sem_idx)
 
-                # TODO(b/506245022): Split out the KV handling functions into separate
-                # files.
+                # TODO: Split out the KV handling functions into separate files.
                 # Pack and align new KVs in VMEM if the block has new KVs.
                 # We may have to do this for each block of KV in VMEM.
                 if not transpose_kv_cache:
@@ -1815,8 +1814,7 @@ def _mla_ragged_paged_attention_kernel(
                 # because the score of invalid Q.K^T pairs are masked (to be zero) in
                 # flash attention, so that the invalid kv entries
                 # (as long as they are not NaN or inf) won't affect to the output.
-                # TODO(b/506245022): Split out the KV handling functions into separate
-                # files.
+                # TODO: Split out the KV handling functions into separate files.
                 if not transpose_kv_cache:
                     load_bkv_fn = load_bkv
                 else:

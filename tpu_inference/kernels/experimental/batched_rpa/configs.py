@@ -273,8 +273,7 @@ def is_sfs(tpu_info) -> bool:
 # bkv=2048 at batch_size=4 is 281.2 us and bkv=4096 at 1 is 316.1 us, so the
 # surface has cliffs. Revisit the cap and prefill batch_size together, on
 # multi-sequence prefill and the other models, before moving either; and
-# re-measure when the per-block cost of the kernel changes (b/503493392
-# softmax work).
+# re-measure when the per-block cost of the kernel changes (softmax work).
 SFS_PREFILL_MAX_BQ_SZ = 512
 SFS_PREFILL_MAX_BKV_SZ_8BIT = 1024
 SFS_PREFILL_MAX_BKV_SZ_16BIT = 512

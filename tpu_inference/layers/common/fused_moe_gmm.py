@@ -440,9 +440,8 @@ def _hierarchical_collect_plan(mesh: Mesh, hidden: int) -> tuple | None:
     return pair_axis, perm
 
 
-# MOE_TC_PERMUTE thresholds, found by sweeping Qwen3.8-2.4T with random 8k
-# input / 1k output requests. The best values depend on the model and on how
-# evenly tokens spread over the experts.
+# Empirical thresholds for MOE_TC_PERMUTE. The best values depend on the model
+# and on how evenly tokens spread over the experts.
 #
 # Up to this many tokens, the gather is a one-hot matmul, which beats a plain
 # gather on small batches. Its cost grows with the square of the token count,
