@@ -396,6 +396,53 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         )
 
     @parameterized.product(
+        dtype=[jnp.float32, jnp.bfloat16],
+        block_sizes=[
+            # (bq_sz, bkv_sz, bq_csz, bkv_csz): bq_sz = 4 * bq_csz, so a
+            # partial query block runs 1-4 of its sub-chunks and skips the
+            # rest. The second entry also splits each KV range into
+            # several bkv blocks.
+            (128, 1024, 32, 512),
+            (128, 256, 32, 128),
+        ],
+    )
+    def test_ragged_paged_attention_skip_empty_bq_chunks(
+            self, dtype, block_sizes):
+        # Each q_len targets one branch of the attention loop for a
+        # 128-row query block split into 32-row sub-chunks.
+        seq_lens = [
+            (8, 1000),  # spec verify, k=7: 1 sub-chunk run, 3 skipped
+            (16, 1500),  # spec verify, k=15: 1 run, 3 skipped
+            (32, 700),  # exactly one full sub-chunk: 1 run, 3 skipped
+            (33, 600),  # crosses a sub-chunk boundary: 2 run, 2 skipped
+            (96, 400),  # 3 run, 1 skipped
+            (127, 300),  # 4 run (last one partial), none skipped
+            (128, 900),  # full block: single-pass path
+            (300, 800),  # 2 full blocks + 44-row tail (2 run, 2 skipped)
+            (1, 64),  # decode-sized request in the mixed batch
+        ]
+        num_heads = (32, 8)
+        head_dim = 128
+        page_size = 16
+        num_pages = 1000
+
+        bq_sz, bkv_sz, bq_csz, bkv_csz = block_sizes
+
+        self._test_ragged_paged_attention(
+            seq_lens,
+            num_heads,
+            head_dim,
+            page_size,
+            dtype,
+            dtype,
+            num_pages,
+            bq_sz=bq_sz,
+            bkv_sz=bkv_sz,
+            bq_csz=bq_csz,
+            bkv_csz=bkv_csz,
+        )
+
+    @parameterized.product(
         num_seqs=[1, 17],
         num_heads=[(32, 8), (12, 2), (5, 1), (3, 3)],
         head_dim=[80, 240],
