@@ -24,8 +24,8 @@ repeats its last in-window step, while requests with more room keep decoding.
 The number of calls per request thus follows the longest request rather than
 the shortest one of each process, so gang members whose longest requests
 match make the same calls. Mamba models fail closed where a window would be
-shortened: in align mode at KV cache init, and per window (on the process
-concerned) when max_model_len shortens one.
+shortened: with prefix caching (align mode) at KV cache init, and per window
+(on the process concerned) when max_model_len shortens one.
 
 These tests run the real runner + decode loop with a small stand-in model on
 CPU and check that no request decodes or writes KV past its own limit, that
@@ -46,6 +46,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tpu_inference.core.mamba_prefix_caching import set_mamba_prefix_caching
 from tpu_inference.layers.common.attention_metadata import AttentionMetadata
 from tpu_inference.runner import decode_loop
 from tpu_inference.runner.decode_loop import TpuSamplingState, continue_decode
@@ -177,7 +178,7 @@ def _make_runner(reqs,
                  dp_size=1,
                  batch_size=8,
                  has_mamba=False,
-                 mamba_cache_mode="none",
+                 mamba_prefix_caching=False,
                  mamba_block_size=None,
                  eos_check_interval=1,
                  async_scheduling=False,
@@ -239,8 +240,11 @@ def _make_runner(reqs,
     runner.rng_params_for_sampling = jax.random.PRNGKey(0)
     runner.kv_caches = kv
     runner.kv_cache_config.has_mamba_layers = has_mamba
-    runner.cache_config.mamba_cache_mode = mamba_cache_mode
-    runner.cache_config.mamba_block_size = mamba_block_size
+    # The CacheConfig shape since vllm-project/vllm#63830: Mamba prefix
+    # caching (align mode) is enable_prefix_caching, not mamba_cache_mode.
+    runner.cache_config = SimpleNamespace(
+        enable_prefix_caching=mamba_prefix_caching,
+        mamba_block_size=mamba_block_size)
     runner.block_size = 16
 
     req_ids = [f"req{i}" for i in range(num_reqs)]
@@ -390,7 +394,7 @@ def test_gang_decode_mamba_align_boundary_fails_closed(monkeypatch, others):
     config = dict(max_model_len=1024,
                   static_steps=16,
                   has_mamba=True,
-                  mamba_cache_mode="align",
+                  mamba_prefix_caching=True,
                   mamba_block_size=128)
     stock = _run_window(monkeypatch, False, reqs, **config)
     assert stock.calls == 2
@@ -408,14 +412,30 @@ def test_gang_decode_mamba_align_boundary_fails_closed(monkeypatch, others):
     assert all(t == [] for t in gang.tokens)
 
 
+def test_gang_decode_mamba_prefix_caching_fails_closed_with_full_window(
+        monkeypatch):
+    """With Mamba prefix caching the per-window backstop refuses even a
+    window that is not shortened (seq len 96, block boundary 128,
+    max_decode_steps 16), as a later window will be."""
+    reqs = [Req(num_tokens=96, row=0)]
+    config = dict(max_model_len=1024,
+                  static_steps=16,
+                  has_mamba=True,
+                  mamba_prefix_caching=True,
+                  mamba_block_size=128)
+    stock = _run_window(monkeypatch, False, reqs, **config)
+    assert stock.calls == 16
+    gang = _run_window(monkeypatch, True, reqs, catch=True, **config)
+    assert isinstance(gang.error, RuntimeError)
+    assert "prefix caching on" in str(gang.error)
+    assert gang.calls == 0
+
+
 def test_gang_decode_mamba_context_limit_fails_closed(monkeypatch):
     """Without align mode the window is still bounded by max_model_len; a
     Mamba model cannot be padded with masked iterations either."""
     reqs = [Req(num_tokens=500, row=0)]
-    config = dict(max_model_len=512,
-                  static_steps=32,
-                  has_mamba=True,
-                  mamba_cache_mode="none")
+    config = dict(max_model_len=512, static_steps=32, has_mamba=True)
     gang = _run_window(monkeypatch, True, reqs, catch=True, **config)
     folded = int(gang.folded[0])
     assert 500 + folded <= 512, (
@@ -429,10 +449,7 @@ def test_gang_decode_mamba_full_window_matches_stock(monkeypatch):
     """A Mamba model whose window is not shortened needs no masking, so the
     gang path runs and is identical to the stock path."""
     reqs = [Req(num_tokens=100, row=0), Req(num_tokens=300, row=1)]
-    config = dict(max_model_len=1024,
-                  static_steps=16,
-                  has_mamba=True,
-                  mamba_cache_mode="none")
+    config = dict(max_model_len=1024, static_steps=16, has_mamba=True)
     stock = _run_window(monkeypatch, False, reqs, **config)
     gang = _run_window(monkeypatch, True, reqs, **config)
     assert gang.error is None
@@ -1078,23 +1095,23 @@ def test_check_gang_symmetric_decode_window():
         check(safe_steps=safe,
               static_max_decode_steps=32,
               has_mamba_layers=False,
-              mamba_cache_mode="none")
+              mamba_prefix_caching=False)
     # Mamba without align mode: fine while the window is full.
     check(safe_steps=32,
           static_max_decode_steps=32,
           has_mamba_layers=True,
-          mamba_cache_mode="none")
+          mamba_prefix_caching=False)
     with pytest.raises(RuntimeError, match=GANG_ENV):
         check(safe_steps=12,
               static_max_decode_steps=32,
               has_mamba_layers=True,
-              mamba_cache_mode="none")
+              mamba_prefix_caching=False)
     # Align mode bounds windows at every block boundary: always rejected.
-    with pytest.raises(RuntimeError, match="align"):
+    with pytest.raises(RuntimeError, match="prefix caching on"):
         check(safe_steps=16,
               static_max_decode_steps=16,
               has_mamba_layers=True,
-              mamba_cache_mode="align")
+              mamba_prefix_caching=True)
 
 
 @pytest.mark.parametrize("gang", [False, True])
@@ -1156,10 +1173,7 @@ def test_gang_decode_mamba_window_check_is_per_process(monkeypatch):
     """Outside align mode the Mamba check depends on the batch: it raises on
     the gang member whose request shortens the window and not on a member
     whose window is full, which keeps decoding."""
-    config = dict(max_model_len=512,
-                  static_steps=32,
-                  has_mamba=True,
-                  mamba_cache_mode="none")
+    config = dict(max_model_len=512, static_steps=32, has_mamba=True)
     short = _run_window(monkeypatch,
                         True, [Req(num_tokens=500, row=0)],
                         catch=True,
@@ -1294,35 +1308,37 @@ class _KVCacheInitReached(Exception):
 
 
 @pytest.mark.parametrize(
-    "gang, enable_continue_decode, has_mamba, mamba_cache_mode, rejected",
+    "gang, enable_continue_decode, has_mamba, prefix_caching, rejected",
     [
-        (True, True, True, "align", True),
-        # Other Mamba modes are checked per window instead.
-        (True, True, True, "none", False),
-        (True, True, False, "align", False),
-        (True, False, True, "align", False),
+        (True, True, True, True, True),
+        # Without prefix caching, Mamba windows are checked per window.
+        (True, True, True, False, False),
+        (True, True, False, True, False),
+        (True, False, True, True, False),
         # Flag unset: unchanged.
-        (False, True, True, "align", False),
+        (False, True, True, True, False),
     ])
 def test_gang_kv_cache_init_rejects_mamba_align(monkeypatch, gang,
                                                 enable_continue_decode,
-                                                has_mamba, mamba_cache_mode,
+                                                has_mamba, prefix_caching,
                                                 rejected):
-    """Mamba align mode is a static config, so KV cache init rejects it under
-    GANG_SYMMETRIC_DISPATCH with continue_decode, before allocating the KV
-    cache, instead of the first continue_decode window."""
+    """Mamba prefix caching (align mode) is a static config, so KV cache init
+    rejects it under GANG_SYMMETRIC_DISPATCH with continue_decode, before
+    allocating the KV cache, instead of the first continue_decode window.
+    Prefix caching is set the way the installed vLLM's CacheConfig records
+    it (enable_prefix_caching since vllm-project/vllm#63830)."""
     runner = _real_runner(monkeypatch,
                           gang=gang,
                           enable_continue_decode=enable_continue_decode,
                           eos_check_interval=0)
-    runner.cache_config.mamba_cache_mode = mamba_cache_mode
+    set_mamba_prefix_caching(runner.cache_config, prefix_caching)
     runner.kv_cache_manager = MagicMock()
     runner.kv_cache_manager.initialize_kv_cache.side_effect = (
         _KVCacheInitReached)
     kv_cache_config = SimpleNamespace(has_mamba_layers=has_mamba,
                                       kv_cache_groups=[])
     if rejected:
-        with pytest.raises(ValueError, match="mamba_cache_mode='align'"):
+        with pytest.raises(ValueError, match="prefix caching on"):
             runner.initialize_kv_cache(kv_cache_config)
         runner.kv_cache_manager.initialize_kv_cache.assert_not_called()
     else:

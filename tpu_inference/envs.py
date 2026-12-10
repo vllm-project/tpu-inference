@@ -402,8 +402,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # max_model_len and its max_tokens): past it, it is masked and only repeats
     # its last in-window step, while the other requests keep decoding. So the
     # number of calls follows the longest request, not the shortest. With
-    # enable_continue_decode, Mamba models are rejected at KV cache init in
-    # mamba_cache_mode 'align'; in other modes a window that max_model_len
+    # enable_continue_decode, Mamba models are rejected at KV cache init with
+    # prefix caching on (align mode); otherwise a window that max_model_len
     # shortens raises, but only on the process whose batch holds the request.
     # Speculative decoding is rejected at runner init: its logits shapes do
     # not fit the single bucket. Costs compilation flexibility (one shape).

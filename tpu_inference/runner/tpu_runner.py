@@ -243,7 +243,7 @@ def _check_gang_symmetric_decode_window(
     safe_steps: int,
     static_max_decode_steps: int,
     has_mamba_layers: bool,
-    mamba_cache_mode: str,
+    mamba_prefix_caching: bool,
 ) -> None:
     """Fail closed where gang-symmetric continue_decode cannot stay exact.
 
@@ -253,13 +253,14 @@ def _check_gang_symmetric_decode_window(
     its last in-window step. That keeps attention KV intact, but each repeat
     runs the model on the request again, which would advance its recurrent
     state. Reject models with Mamba layers whenever a window can be shorter
-    than static_max_decode_steps: always in align mode (every block boundary
-    shortens the window), otherwise whenever the smallest window bounded by
-    max_model_len (the stock safe window, `safe_steps`) is. For these models
-    the runner does not bound windows by max_tokens (see
-    _get_gang_row_decode_steps), so no request is ever masked.
+    than static_max_decode_steps: always with Mamba prefix caching (align
+    mode: every block boundary shortens the window), otherwise whenever the
+    smallest window bounded by max_model_len (the stock safe window,
+    `safe_steps`) is. For these models the runner does not bound windows by
+    max_tokens (see _get_gang_row_decode_steps), so no request is ever
+    masked.
 
-    Align mode is static config: _check_gang_symmetric_mamba_cache_mode
+    Prefix caching is static config: _check_gang_symmetric_mamba_cache_mode
     already rejects it at KV cache init, on every process alike, and it is
     checked here again only as a backstop. The safe-window check depends on
     this process's batch, so it runs per window and raises only on the
@@ -268,17 +269,18 @@ def _check_gang_symmetric_decode_window(
     """
     if not has_mamba_layers:
         return
-    if mamba_cache_mode == "align" or safe_steps < static_max_decode_steps:
+    if mamba_prefix_caching or safe_steps < static_max_decode_steps:
         raise RuntimeError(
             "GANG_SYMMETRIC_DISPATCH does not support models with Mamba "
             "layers when the decode window can be shorter than "
-            f"max_decode_steps (mamba_cache_mode={mamba_cache_mode!r}, safe "
-            f"window {safe_steps} step(s), max_decode_steps "
+            "max_decode_steps (Mamba prefix caching "
+            f"{'on' if mamba_prefix_caching else 'off'}, safe window "
+            f"{safe_steps} step(s), max_decode_steps "
             f"{static_max_decode_steps}): the masked iterations that keep the "
             "trip count gang-symmetric would advance the recurrent state of "
-            "the requests they mask. Disable GANG_SYMMETRIC_DISPATCH, or use a "
-            "mamba_cache_mode other than 'align' with max_model_len >= "
-            "longest prompt + generated tokens + max_decode_steps.")
+            "the requests they mask. Disable GANG_SYMMETRIC_DISPATCH, or "
+            "disable prefix caching and use max_model_len >= longest prompt "
+            "+ generated tokens + max_decode_steps.")
 
 
 def _check_gang_symmetric_eos_check_interval(eos_check_interval: int) -> None:
@@ -328,23 +330,24 @@ def _check_gang_symmetric_speculative_decoding(
 
 
 def _check_gang_symmetric_mamba_cache_mode(*, has_mamba_layers: bool,
-                                           mamba_cache_mode: str) -> None:
-    """Fail closed at KV cache init for Mamba models in mamba align mode.
+                                           mamba_prefix_caching: bool) -> None:
+    """Fail closed at KV cache init for Mamba models with prefix caching.
 
-    In align mode every Mamba block boundary shortens the continue_decode
-    window, so the gang-symmetric loop keeps needing masked iterations, which
-    advance the recurrent state (see _check_gang_symmetric_decode_window).
-    The config alone decides this, so it is rejected before serving, on every
-    process of the gang alike, instead of at the first window.
+    With Mamba prefix caching (align mode) every Mamba block boundary
+    shortens the continue_decode window, so the gang-symmetric loop keeps
+    needing masked iterations, which advance the recurrent state (see
+    _check_gang_symmetric_decode_window). The config alone decides this, so
+    it is rejected before serving, on every process of the gang alike,
+    instead of at the first window.
     """
-    if has_mamba_layers and mamba_cache_mode == "align":
+    if has_mamba_layers and mamba_prefix_caching:
         raise ValueError(
             "GANG_SYMMETRIC_DISPATCH with enable_continue_decode does not "
-            "support models with Mamba layers in mamba_cache_mode='align': "
-            "every Mamba block boundary shortens the decode window, and the "
-            "masked iterations that keep the trip count gang-symmetric would "
-            "advance the recurrent state of continuing requests. Disable "
-            "prefix caching (mamba_cache_mode='none'), disable "
+            "support models with Mamba layers with prefix caching on (Mamba "
+            "align mode): every Mamba block boundary shortens the decode "
+            "window, and the masked iterations that keep the trip count "
+            "gang-symmetric would advance the recurrent state of continuing "
+            "requests. Disable prefix caching, disable "
             "enable_continue_decode, or unset GANG_SYMMETRIC_DISPATCH.")
 
 
@@ -1597,10 +1600,12 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                             topology_order_id: int = 0) -> None:
         if (envs.GANG_SYMMETRIC_DISPATCH
                 and self.enable_continue_decode is True):
+            # The same check as _get_min_remaining_slots, which stops
+            # windows at Mamba block boundaries.
             _check_gang_symmetric_mamba_cache_mode(
                 has_mamba_layers=kv_cache_config.has_mamba_layers,
-                mamba_cache_mode=getattr(self.cache_config, "mamba_cache_mode",
-                                         "none"))
+                mamba_prefix_caching=mamba_prefix_caching_enabled(
+                    self.cache_config))
         self.topology_order_id = topology_order_id
         self.kv_cache_config = kv_cache_config
         self.use_hybrid_kvcache = len(kv_cache_config.kv_cache_groups) > 1
@@ -2202,7 +2207,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         Mamba layers keep max_tokens to the scheduler, as the stock loop
         does: _check_gang_symmetric_decode_window already guarantees that
         their max_model_len windows are full, so none of their rows is ever
-        masked (mamba_cache_mode 'align' is rejected outright).
+        masked (Mamba prefix caching is rejected outright).
         """
         num_reqs = self.input_batch.num_reqs
         num_tokens = self.input_batch.num_tokens[:num_reqs].astype(np.int64)
@@ -2301,8 +2306,8 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                 safe_steps=max_decode_steps,
                 static_max_decode_steps=self.static_max_decode_steps,
                 has_mamba_layers=self.kv_cache_config.has_mamba_layers,
-                mamba_cache_mode=getattr(self.cache_config, "mamba_cache_mode",
-                                         "none"),
+                mamba_prefix_caching=mamba_prefix_caching_enabled(
+                    self.cache_config),
             )
             max_decode_steps = self.static_max_decode_steps
             row_steps = self._get_gang_row_decode_steps()
