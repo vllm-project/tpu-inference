@@ -327,6 +327,56 @@ class TestTPUConnectorScheduler(unittest.TestCase):
         self.assertEqual(params["remote_block_ids"], [1, 2])
         self.assertEqual(params["remote_host"], "1.1.1.1")
         self.assertEqual(params["remote_port"], 12345)
+        self.assertEqual(params["remote_kv_bucket_size"], 2)
+        self.assertEqual(send_meta.bucket_size, 2)
+
+    @patch("tpu_inference.distributed.tpu_connector.get_uuid",
+           return_value=789)
+    def test_request_finished_producer_buckets_and_caps_block_count(
+            self, mock_get_uuid):
+        self.scheduler.is_producer = True
+        self.scheduler.vllm_config.model_config = MagicMock()
+        self.scheduler.vllm_config.model_config.max_model_len = 12000
+        self.scheduler.vllm_config.cache_config.block_size = 16  # cap = 750
+
+        # 3 full blocks -> bucketed to 4
+        req_small = MagicMock()
+        req_small.request_id = "req-3"
+        req_small.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        req_small.num_computed_tokens = 48
+        delay, params = self.scheduler.request_finished(req_small, [10, 11, 12])
+        self.assertTrue(delay)
+        self.assertEqual(params["remote_kv_bucket_size"], 4)
+        self.assertEqual(self.scheduler.reqs_to_send["req-3"].bucket_size, 4)
+
+        # 600 full blocks -> pow2 is 1024, capped at 750
+        req_large = MagicMock()
+        req_large.request_id = "req-600"
+        req_large.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        req_large.num_computed_tokens = 600 * 16
+        delay, params = self.scheduler.request_finished(
+            req_large, list(range(600)))
+        self.assertTrue(delay)
+        self.assertEqual(params["remote_kv_bucket_size"], 750)
+        self.assertEqual(self.scheduler.reqs_to_send["req-600"].bucket_size,
+                         750)
+
+    def test_update_state_after_alloc_propagates_remote_kv_bucket_size(self):
+        self.scheduler.is_producer = False
+        mock_request = MagicMock()
+        mock_request.request_id = "req-bucket"
+        mock_request.kv_transfer_params = {
+            "uuid": 321,
+            "remote_block_ids": [10, 11, 12],
+            "remote_kv_bucket_size": 4,
+            "remote_host": "2.2.2.2",
+            "remote_port": 54321,
+        }
+        mock_blocks = MagicMock()
+        mock_blocks.get_block_ids.return_value = [[1, 2, 3]]
+        self.scheduler.update_state_after_alloc(mock_request, mock_blocks, 48)
+        load_meta = self.scheduler.reqs_to_load["req-bucket"]
+        self.assertEqual(load_meta.remote_kv_bucket_size, 4)
 
     def test_request_finished_producer_not_finished(self):
         """Tests producer logic when a request is not yet finished."""
@@ -806,6 +856,100 @@ class TestTPUConnectorWorker(unittest.TestCase):
         self.assertEqual(worker._pull_kv("req1", conn, load_meta), [chunk])
 
     @patch(
+        "tpu_inference.distributed.tpu_connector.dist_utils.get_enable_d2h_transfer",
+        return_value=True)
+    def test_prepare_kv_and_wait_pads_block_ids_and_d2h_size(self, _):
+        self.vllm_config.kv_transfer_config.is_kv_producer = True
+        self.vllm_config.model_config = MagicMock()
+        self.vllm_config.model_config.max_model_len = 12000
+        self.vllm_config.cache_config.block_size = 16
+        worker = tpu_connector.TPUConnectorWorker(self.vllm_config)
+        worker.runner = MagicMock()
+        worker.mesh = MagicMock()
+        worker.multi_host = False
+        worker.kv_d2h_executor = MagicMock()
+        fake_kv = [MagicMock()]
+        self.all_mocks["select_from_kv_caches"].return_value = fake_kv
+
+        # 3 blocks -> padded to 4, D2H submit receives bucket_size=4
+        send_meta = tpu_connector.SendMeta(uuid=1,
+                                           local_block_ids=[10, 11, 12],
+                                           expiration_time=999.0,
+                                           bucket_size=4)
+        worker._prepare_kv_and_wait("req-3", send_meta)
+        da_args = self.all_mocks["device_array"].call_args[0]
+        self.assertEqual(da_args[0], worker.mesh)
+        np.testing.assert_array_equal(da_args[1], [10, 11, 12, 12])
+        self.assertEqual(da_args[1].dtype, np.int32)
+        worker.kv_d2h_executor.submit.assert_called_once_with(
+            worker._async_d2h_and_transfer, "req-3", send_meta, fake_kv, 4)
+
+        # Without explicit bucket_size on SendMeta, falls back to local cap (750)
+        worker.kv_d2h_executor.reset_mock()
+        self.all_mocks["device_array"].reset_mock()
+        send_meta_capped = tpu_connector.SendMeta(
+            uuid=2,
+            local_block_ids=list(range(600)),
+            expiration_time=999.0)
+        worker._prepare_kv_and_wait("req-600", send_meta_capped)
+        da_args2 = self.all_mocks["device_array"].call_args[0]
+        self.assertEqual(len(da_args2[1]), 750)
+        worker.kv_d2h_executor.submit.assert_called_once_with(
+            worker._async_d2h_and_transfer, "req-600", send_meta_capped,
+            fake_kv, 750)
+
+    @patch(
+        "tpu_inference.distributed.tpu_connector.dist_utils.get_p2p_wait_pull_timeout",
+        return_value=180)
+    @patch(
+        "tpu_inference.distributed.tpu_connector.dist_utils.get_enable_block_kv_transfer",
+        return_value=True)
+    def test_pull_kv_uses_remote_kv_bucket_size_and_fallback(self, *_):
+        self.vllm_config.kv_transfer_config.is_kv_producer = False
+        # D has larger max_model_len (cap 1024) than P (cap 750)
+        self.vllm_config.model_config = MagicMock()
+        self.vllm_config.model_config.max_model_len = 16384
+        self.vllm_config.cache_config.block_size = 16
+        worker = tpu_connector.TPUConnectorWorker(self.vllm_config)
+        worker._get_kv_spec = MagicMock(return_value="kv_spec")
+        self.all_mocks[
+            "jax"].profiler.TraceAnnotation.is_enabled.return_value = False
+        chunk = MagicMock(nbytes=1024 * 1024)
+        chunk.is_ready.return_value = True
+        conn = MagicMock()
+        conn.pull.return_value = [chunk]
+        self.all_mocks["time"].perf_counter.return_value = 0.0
+
+        # 3 blocks with P-provided bucket size 4 -> _get_kv_spec(4)
+        meta_bucketed = tpu_connector.LoadMeta(uuid=7,
+                                               local_block_ids=[1, 2, 3],
+                                               remote_block_ids=[10, 11, 12],
+                                               remote_host="host",
+                                               remote_port=123,
+                                               remote_kv_bucket_size=4)
+        worker._pull_kv("req-3", conn, meta_bucketed)
+        worker._get_kv_spec.assert_called_with(4)
+
+        # Different max_model_len on P (750) vs D (1024): D honors P's 750
+        meta_capped = tpu_connector.LoadMeta(uuid=8,
+                                             local_block_ids=list(range(600)),
+                                             remote_block_ids=list(range(600)),
+                                             remote_host="host",
+                                             remote_port=123,
+                                             remote_kv_bucket_size=750)
+        worker._pull_kv("req-600", conn, meta_capped)
+        worker._get_kv_spec.assert_called_with(750)
+
+        # Rolling upgrade (old P omits remote_kv_bucket_size): falls back to exact len (3)
+        meta_legacy = tpu_connector.LoadMeta(uuid=9,
+                                             local_block_ids=[1, 2, 3],
+                                             remote_block_ids=[10, 11, 12],
+                                             remote_host="host",
+                                             remote_port=123)
+        worker._pull_kv("req-legacy", conn, meta_legacy)
+        worker._get_kv_spec.assert_called_with(3)
+
+    @patch(
         'tpu_inference.distributed.tpu_connector.dist_utils.get_p2p_wait_pull_timeout',
         return_value=180)
     @patch(
@@ -1116,6 +1260,89 @@ class TestTPUConnectorStats(unittest.TestCase):
     def test_prometheus_gauge_requests_waiting_pull(self):
         gauge = self.metrics.gauge_tpu_num_requests_waiting_pull[0]
         assert gauge._value.get() == 4.0
+
+
+class TestTPUConnectorBlockBucketing(unittest.TestCase):
+
+    def test_get_kv_transfer_bucket_size(self):
+        self.assertEqual(tpu_connector.get_kv_transfer_bucket_size(0), 0)
+        self.assertEqual(tpu_connector.get_kv_transfer_bucket_size(1), 1)
+        self.assertEqual(tpu_connector.get_kv_transfer_bucket_size(2), 2)
+        self.assertEqual(tpu_connector.get_kv_transfer_bucket_size(3), 4)
+        self.assertEqual(tpu_connector.get_kv_transfer_bucket_size(5), 8)
+        self.assertEqual(tpu_connector.get_kv_transfer_bucket_size(64), 64)
+        self.assertEqual(tpu_connector.get_kv_transfer_bucket_size(65), 128)
+        # Respects max_blocks cap (e.g., HostKVPool max_blocks_per_req)
+        self.assertEqual(
+            tpu_connector.get_kv_transfer_bucket_size(600, max_blocks=750),
+            750)
+        self.assertEqual(
+            tpu_connector.get_kv_transfer_bucket_size(200, max_blocks=750),
+            256)
+
+    def test_pad_block_ids(self):
+        padded = tpu_connector.pad_block_ids([5, 6, 7], 4)
+        self.assertEqual(padded.dtype, np.int32)
+        np.testing.assert_array_equal(padded, [5, 6, 7, 7])
+        exact = tpu_connector.pad_block_ids([1, 2], 2)
+        np.testing.assert_array_equal(exact, [1, 2])
+        empty = tpu_connector.pad_block_ids([], 0)
+        self.assertEqual(empty.shape, (0, ))
+        with self.assertRaises(ValueError):
+            tpu_connector.pad_block_ids([1, 2, 3], 2)
+
+    @patch("tpu_inference.distributed.tpu_connector.multi_layer_copy")
+    def test_insert_kv_chunks_pads_offsets_to_bucketed_slice_len(
+            self, mock_multi_layer_copy):
+        y_slice = MagicMock()
+        y_slice.shape = [16, 10]  # bucketed slab size = 16 for 9 valid blocks
+        kv_slices = [y_slice]
+        kv_caches = [MagicMock()]
+        mesh = MagicMock()
+        spec = MagicMock()
+
+        block_numbers = [5, 6, 7, 8, 10, 11, 17, 18, 19]
+        tpu_connector.insert_kv_chunks(kv_caches, kv_slices, block_numbers,
+                                       mesh, spec)
+
+        mock_multi_layer_copy.assert_called_once()
+        _, kwargs = mock_multi_layer_copy.call_args
+        self.assertEqual(kwargs["src_offsets"].shape[0], 16)
+        self.assertEqual(kwargs["dest_offsets"].shape[0], 16)
+        self.assertEqual(kwargs["chunk_sizes"].shape[0], 16)
+        np.testing.assert_array_equal(kwargs["dest_offsets"][:3], [5, 10, 17])
+        np.testing.assert_array_equal(kwargs["chunk_sizes"][:3], [4, 2, 3])
+        np.testing.assert_array_equal(kwargs["chunk_sizes"][3:],
+                                      np.zeros(13, dtype=np.int32))
+        np.testing.assert_array_equal(kwargs["num_chunks"], [3])
+
+    def test_select_from_kv_caches_no_recompile_within_buckets(self):
+        import jax
+        from tpu_inference.runner.utils import ForbidCompile
+
+        kv_caches = [
+            jax.device_put(
+                np.arange(128 * 4 * 2 * 2 * 16,
+                          dtype=np.float32).reshape(128, 4, 2, 2, 16))
+            for _ in range(2)
+        ]
+        # Warm up only the 7 power-of-two bucket shapes (1, 2, 4, 8, 16, 32, 64)
+        for bucket in (1, 2, 4, 8, 16, 32, 64):
+            idx = jax.device_put(np.arange(bucket, dtype=np.int32))
+            jax.block_until_ready(
+                tpu_connector.select_from_kv_caches(kv_caches, idx))
+
+        # Every block count 1..64 must execute with zero recompilations and exact prefix parity
+        with ForbidCompile():
+            for n in range(1, 65):
+                b = tpu_connector.get_kv_transfer_bucket_size(n)
+                block_ids = list(range(1, n + 1))
+                idx = jax.device_put(tpu_connector.pad_block_ids(block_ids, b))
+                out = tpu_connector.select_from_kv_caches(kv_caches, idx)
+                self.assertEqual(out[0].shape[0], b)
+                np.testing.assert_array_equal(
+                    np.asarray(out[0])[:n],
+                    np.asarray(kv_caches[0])[block_ids])
 
 
 if __name__ == "__main__":

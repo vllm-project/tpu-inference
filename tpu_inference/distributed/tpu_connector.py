@@ -119,6 +119,7 @@ class SendMeta:
     # `list[list[int]]` used for HMA connector (per-kv-cache-group)
     local_block_ids: list[int] | list[list[int]]
     expiration_time: float
+    bucket_size: int | None = None
 
 
 @dataclass
@@ -130,6 +131,7 @@ class LoadMeta:
     remote_block_ids: list[int] | list[list[int]] | None
     remote_host: str | list[str]
     remote_port: int | list[int]
+    remote_kv_bucket_size: int | None = None
 
 
 # The metadata used for communicating between scheduler and worker connectors.
@@ -373,6 +375,7 @@ class TPUConnectorScheduler():
                 remote_block_ids=params["remote_block_ids"],
                 remote_host=params["remote_host"],
                 remote_port=params["remote_port"],
+                remote_kv_bucket_size=params.get("remote_kv_bucket_size"),
             )
         else:
             # This branch means two cases:
@@ -457,12 +460,17 @@ class TPUConnectorScheduler():
             uuid = get_uuid()
             expiration_time = time.perf_counter(
             ) + dist_utils.get_p2p_wait_pull_timeout()
+            bucket_size = get_kv_transfer_bucket_size(
+                len(computed_block_ids),
+                max_blocks=_get_max_blocks_per_req(self.vllm_config))
             self.reqs_to_send[request.request_id] = SendMeta(
                 uuid=uuid,
                 local_block_ids=computed_block_ids,
-                expiration_time=expiration_time)
+                expiration_time=expiration_time,
+                bucket_size=bucket_size)
             kv_transfer_params = dict(uuid=uuid,
                                       remote_block_ids=computed_block_ids,
+                                      remote_kv_bucket_size=bucket_size,
                                       remote_host=self.kv_ip,
                                       remote_port=self.kv_port)
             logger.info(
@@ -733,7 +741,6 @@ class TPUConnectorWorker:
 
                 # We execute device_array here so JAX sees the exact same sequence
                 # of local_block_ids across all TPU nodes simultaneously.
-                # TODO(xiang): pad block_ids to avoid recompilation
                 conn = self._maybe_build_kv_connection(req_meta)
                 if req_id not in self.reqs_pulling:
                     self.reqs_pulling[req_id] = [
@@ -785,12 +792,17 @@ class TPUConnectorWorker:
 
     def _prepare_kv_and_wait(self, req_id: str, req_meta: SendMeta):
         local_block_ids = req_meta.local_block_ids
-        # TODO(xiang): pad block_ids to avoid recompilation
-        indices = device_array(self.mesh, np.array(local_block_ids))
+        bucket_size = (
+            req_meta.bucket_size if req_meta.bucket_size is not None else
+            get_kv_transfer_bucket_size(
+                len(local_block_ids),
+                max_blocks=_get_max_blocks_per_req(self.vllm_config)))
+        padded_block_ids = pad_block_ids(local_block_ids, bucket_size)
+        indices = device_array(self.mesh, padded_block_ids)
         kv = select_from_kv_caches(self.runner.kv_caches, indices)
         if dist_utils.get_enable_d2h_transfer() and not self.multi_host:
             self.kv_d2h_executor.submit(self._async_d2h_and_transfer, req_id,
-                                        req_meta, kv, len(local_block_ids))
+                                        req_meta, kv, bucket_size)
         else:
             # NOTE(xiang): We need to manually store the kv because:
             # Although we can set use_raw_buffers=True to let kv be safely destroyed after
@@ -800,8 +812,7 @@ class TPUConnectorWorker:
             self._register_kv_for_pull(req_id, req_meta, kv, buffer_idx=-1)
 
     def _async_d2h_and_transfer(self, req_id: str, req_meta: SendMeta,
-                                kv_src: list[jax.Array],
-                                num_valid_blocks: int):
+                                kv_src: list[jax.Array], num_blocks: int):
         # (mrjunwan): we directly put the kv to host memory to reduce the memory pressure on device
         # add time log here to monitor the transfer speed.
         logger.info(
@@ -814,7 +825,7 @@ class TPUConnectorWorker:
 
         start_time = time.perf_counter()
         sliced_dest_buffer = [
-            jax.lax.slice_in_dim(dest, 0, num_valid_blocks)
+            jax.lax.slice_in_dim(dest, 0, num_blocks)
             for dest in dest_buffer
         ]
         time_1 = time.perf_counter()
@@ -885,7 +896,10 @@ class TPUConnectorWorker:
         # if partial prefix cache hit now.
         assert len(local_block_ids) == len(remote_block_ids)
 
-        kv_spec = self._get_kv_spec(len(remote_block_ids))
+        pull_num_blocks = (req_meta.remote_kv_bucket_size
+                           if req_meta.remote_kv_bucket_size is not None else
+                           len(remote_block_ids))
+        kv_spec = self._get_kv_spec(pull_num_blocks)
         logger.info(
             f"Worker {self.node_id} --> kv transfer | start pull req_id={req_id} | uuid={req_meta.uuid}"
         )
@@ -1082,6 +1096,51 @@ def get_uuid() -> int:
     return int128 >> 78
 
 
+def _get_max_blocks_per_req(vllm_config: Any) -> int | None:
+    """Return max KV blocks per request when configured as positive ints."""
+    model_cfg = getattr(vllm_config, "model_config", None)
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    max_model_len = getattr(model_cfg, "max_model_len", None)
+    block_size = getattr(cache_cfg, "block_size", None)
+    if (isinstance(max_model_len, int) and isinstance(block_size, int)
+            and max_model_len > 0 and block_size > 0):
+        return max_model_len // block_size
+    return None
+
+
+def get_kv_transfer_bucket_size(num_blocks: int,
+                                max_blocks: int | None = None) -> int:
+    """Round ``num_blocks`` up to the next power of two (capped at ``max_blocks``).
+
+    Prefill computes this bucket size and sends it in ``kv_transfer_params`` so
+    prefill and decode always agree on the wire slab shape even when their local
+    ``max_model_len`` configs differ, while bounding XLA compilations to
+    O(log2(max_blocks)).
+    """
+    if num_blocks <= 0:
+        return 0
+    bucket = 1 << (num_blocks - 1).bit_length()
+    if max_blocks is not None and max_blocks > 0:
+        bucket = min(bucket, max_blocks)
+    return bucket
+
+
+def pad_block_ids(block_ids: list[int], target_len: int) -> np.ndarray:
+    """Pad ``block_ids`` up to ``target_len`` with a valid in-bounds block id."""
+    if target_len < len(block_ids):
+        raise ValueError(
+            f"target_len ({target_len}) must be >= len(block_ids) ({len(block_ids)})"
+        )
+    if target_len == 0:
+        return np.empty((0, ), dtype=np.int32)
+    if len(block_ids) == target_len:
+        return np.asarray(block_ids, dtype=np.int32)
+    pad_val = block_ids[-1] if block_ids else 0
+    return np.asarray(
+        list(block_ids) + [pad_val] * (target_len - len(block_ids)),
+        dtype=np.int32)
+
+
 @jax.jit
 def select_from_kv_caches(kv_caches: list[jax.Array],
                           indices: list[jax.Array]) -> list[jax.Array]:
@@ -1110,9 +1169,10 @@ def insert_kv_chunks(kv_caches: list[jax.Array], kv_slices: list[jax.Array],
             start_idx = i
 
     num_chunks = len(src_offsets)
-    total_len = len(block_numbers)
+    total_len = (max(len(block_numbers), kv_slices[0].shape[0])
+                 if kv_slices else len(block_numbers))
 
-    # Pad to total_len to avoid recompilation
+    # Pad to the bucketed slab length to avoid recompilation
     while len(src_offsets) < total_len:
         src_offsets.append(0)
         dest_offsets.append(0)
