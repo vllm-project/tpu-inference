@@ -283,20 +283,42 @@ def _is_weight(name: str) -> bool:
     return not any(part in name for part in _NON_WEIGHT_PATH_PARTS)
 
 
+def _is_rng_state(arr: Any) -> bool:
+    """True for the state of an `nnx.Rngs` stream: its PRNG key and counter.
+
+    A flax_nnx model that keeps its `nnx.Rngs` (e.g. `self.rng` in llama3)
+    has them in the `nnx.split` state that bind() gets, next to the weights.
+    Both are 0-d, so never bindable, and the trainer has no counterpart.
+    """
+    try:
+        if jax.dtypes.issubdtype(arr.dtype, jax.dtypes.prng_key):
+            return True
+        # The stream's call counter.
+        return arr.ndim == 0 and jnp.issubdtype(arr.dtype, jnp.unsignedinteger)
+    except Exception:
+        return False
+
+
+def _is_weight_leaf(name: str, arr: Any) -> bool:
+    """Neither KV cache (by path) nor RNG state (by dtype)."""
+    return _is_weight(name) and not _is_rng_state(arr)
+
+
 def _filter_bindable(names: List[str],
                      arrays: List[Any]) -> Tuple[List[str], List[Any]]:
     """Drops leaves the native layer cannot bind, and non-weight state.
 
-    Dropping is silent by design for the RNG-key case, but a dropped *weight*
-    is a silent partial sync -- the rollout keeps a stale copy of that tensor
-    with no error anywhere. Log what went, so the drop is at least auditable.
+    Dropping non-weight state (KV cache, RNG keys and counters) is silent by
+    design, but a dropped *weight* is a silent partial sync -- the rollout
+    keeps a stale copy of that tensor with no error anywhere. Log what went,
+    so the drop is at least auditable.
     """
     keep_names: List[str] = []
     keep_arrays: List[Any] = []
     dropped_non_weight = 0
     dropped: List[str] = []
     for name, arr in zip(names, arrays):
-        if not _is_weight(name):
+        if not _is_weight_leaf(name, arr):
             dropped_non_weight += 1
             continue
         if _bindable(arr):
@@ -307,8 +329,9 @@ def _filter_bindable(names: List[str],
         else:
             dropped.append(name)
     if dropped_non_weight:
-        logger.info("skipped %d non-weight leaves (KV cache) when binding",
-                    dropped_non_weight)
+        logger.info(
+            "skipped %d non-weight leaves (KV cache, RNG state) when binding",
+            dropped_non_weight)
     if dropped:
         logger.warning(
             "raiden bind: %d of %d weight leaves are not bindable and will "
@@ -596,8 +619,10 @@ class RaidenWorkerSync:
         # sharding mesh* -- an accidental guard that names the wrong cause and
         # sends debugging at sharding config. Fail here, with the real one.
         if not self.names:
-            weight_names = [n for n in names if _is_weight(n)]
-            weight_arrays = [a for n, a in zip(names, arrays) if _is_weight(n)]
+            weights = [(n, a) for n, a in zip(names, arrays)
+                       if _is_weight_leaf(n, a)]
+            weight_names = [n for n, _ in weights]
+            weight_arrays = [a for _, a in weights]
             raise RuntimeError(
                 f"{self.job_name}: bind() found {len(weight_names)} weight "
                 f"array leaves in the state but none are bindable, so there "

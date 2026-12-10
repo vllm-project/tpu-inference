@@ -106,6 +106,57 @@ class TestIsWeight(unittest.TestCase):
         self.assertEqual(kept_arrays, [])
 
 
+class _RngModel(nnx.Module):
+    """A flax_nnx model that keeps its nnx.Rngs, as llama3 does (`self.rng`)."""
+
+    def __init__(self):
+        self.rng = nnx.Rngs(jax.random.key(0))
+        self.proj = nnx.Linear(4, 4, rngs=self.rng)
+        # A 0-d float weight (say, a per-tensor scale): unbindable, but real.
+        self.scale = nnx.Param(jnp.float32(2.0))
+
+
+def _bindable_off_tpu(arr):
+    """`_bindable` minus its tpu platform check: CPU arrays stand in."""
+    return arr.ndim >= 1 and jnp.issubdtype(arr.dtype, jnp.floating)
+
+
+class TestFilterBindableRngState(unittest.TestCase):
+    """The nnx.Rngs key and counter in a flax_nnx state are 0-d and never
+    bindable, but they are not weights: dropping them is not a partial sync
+    and must not be reported as one on every bind()."""
+
+    def test_rng_state_is_dropped_without_a_warning(self):
+        _, state = nnx.split(_RngModel())
+        names, arrays = rws.flatten_weights(state)
+        self.assertTrue(any("['rng']" in n for n in names))
+        with unittest.mock.patch.object(rws, "_bindable", _bindable_off_tpu), \
+             unittest.mock.patch.object(rws.logger, "info") as info, \
+             unittest.mock.patch.object(rws.logger, "warning") as warning:
+            kept, _ = rws._filter_bindable(names, arrays)
+        self.assertEqual(
+            kept, ["['proj']['bias'].value", "['proj']['kernel'].value"])
+        # Only the 0-d float weight is reported as not synced.
+        warning.assert_called_once()
+        self.assertEqual(warning.call_args.args[1:4],
+                         (1, 3, ["['scale'].value"]))
+        # The RNG key and counter count as non-weight leaves.
+        info.assert_called_once()
+        self.assertEqual(info.call_args.args[1], 2)
+
+    def test_is_rng_state(self):
+        self.assertTrue(rws._is_rng_state(jax.random.key(0)))
+        self.assertTrue(rws._is_rng_state(jnp.uint32(0)))
+        not_rng_state = [
+            jnp.float32(2.0),
+            jnp.zeros((2, ), jnp.uint32),
+            jnp.zeros((2, 2), jnp.int8),
+            object(),
+        ]
+        for leaf in not_rng_state:
+            self.assertFalse(rws._is_rng_state(leaf))
+
+
 class TestWaitUntilSettled(unittest.TestCase):
 
     def _sync_with_digests(self, digests):
