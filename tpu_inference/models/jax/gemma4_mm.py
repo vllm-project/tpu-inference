@@ -853,9 +853,10 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
 
         Uses an NNX graph traversal (``nnx.iter_graph``) over the vision tower to collect every
         ``Gemma4ClippableEinsum`` and calls ``validate_clip_bounds()`` on each (finite, scalar,
-        min<=max). Then asserts the EXACT expected module count, derived from the vision config:
-        ``num_hidden_layers`` encoder blocks x 7 clipped projections per block (q/k/v/o attention +
-        gate/up/down MLP). A missing/NaN/non-scalar/unordered bound raises inside validate_clip_bounds();
+        min<=max). Then asserts the EXACT expected module count: the encoder blocks this pipeline-parallel
+        rank builds (``[start_layer, end_layer)`` from ``make_layers``; the other slots are
+        ``PPMissingLayer``) x 7 clipped projections per block (q/k/v/o attention + gate/up/down MLP).
+        A missing/NaN/non-scalar/unordered bound raises inside validate_clip_bounds();
         an unexpected module count (including ZERO — e.g. a traversal that walks nothing because the
         module structure changed) raises here. This closes the hole where a hand-written __dict__ walk
         could silently find zero modules and still "pass".
@@ -870,16 +871,17 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
         if not bool(getattr(vt.config, "use_clipped_linears", False)):
             return
 
-        # Expected accounting derived from the vision config (single source of truth, not a magic 112):
-        #   num_hidden_layers encoder blocks x 7 clipped projections (q,k,v,o,gate,up,down).
+        # Expected accounting (not a magic 112): the encoder blocks make_layers() built on this
+        # pipeline-parallel rank, [start_layer, end_layer) -- all num_hidden_layers blocks when
+        # PP=1; the other slots are PPMissingLayer -- x 7 clipped projections (q,k,v,o,gate,up,down).
         _CLIPPED_PROJS_PER_BLOCK = 7
-        num_blocks = int(getattr(vt.config, "num_hidden_layers", 0))
+        num_blocks = vt.end_layer - vt.start_layer
         expected_modules = num_blocks * _CLIPPED_PROJS_PER_BLOCK
         if expected_modules <= 0:
             raise ValueError(
                 "Gemma-4 vision clip validation: could not derive a positive expected clip-module count "
-                f"from vision_config.num_hidden_layers={num_blocks!r}. Refusing to validate against an "
-                "unknown expected count.")
+                f"from this rank's vision encoder blocks [{vt.start_layer}, {vt.end_layer}). Refusing to "
+                "validate against an unknown expected count.")
 
         n_checked = 0
         for _, node in nnx.iter_graph(vt):
@@ -891,7 +893,7 @@ class Gemma4ForConditionalGeneration(JaxModule, LoadableWithIterator):
         if n_checked != expected_modules:
             raise ValueError(
                 f"Gemma-4 vision clip validation found {n_checked} clipped Gemma4ClippableEinsum modules, "
-                f"expected exactly {expected_modules} ({num_blocks} encoder blocks x "
+                f"expected exactly {expected_modules} ({num_blocks} encoder blocks on this rank x "
                 f"{_CLIPPED_PROJS_PER_BLOCK} projections). A mismatch (especially zero) means the traversal "
                 "did not reach the vision projections or the checkpoint mapped bounds onto the wrong modules; "
                 "refusing to serve a partially-clipped vision tower.")

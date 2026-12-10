@@ -27,7 +27,8 @@ serving-side clip-bound contract WITHOUT requiring a gated HF checkpoint:
   9. the walker discovers EXACTLY num_blocks*7 modules; ZERO/partial -> hard-fail
  10. 448-bound accounting for a 16-block tower; audio (480 keys) is out of scope
  11. the real vision tower (attention + MLP layers) loads checkpoint-named bound
-     tensors through Gemma4ForConditionalGeneration.load_weights
+     tensors through Gemma4ForConditionalGeneration.load_weights, including as
+     one pipeline-parallel rank that builds only its own encoder blocks
 
 Synthetic tiny modules — fast, no network, CPU-only.
 """
@@ -218,6 +219,8 @@ class _FakeVisionTower(nnx.Module):
     def __init__(self, num_blocks, finite=True, use_clipped=True):
         # config carried as a non-data attribute (mirrors the real tower's vt.config).
         self.config = _FakeVisionConfig(num_blocks, use_clipped)
+        # The real tower's make_layers() range; a single PP rank owns every block.
+        self.start_layer, self.end_layer = 0, num_blocks
         # Store blocks as individual attributes (layers_0 .. layers_{n-1}) so the nnx pytree
         # accepts them as data submodules (a plain Python list of modules is rejected as a
         # static attribute by this flax nnx variant). nnx.iter_graph still traverses them.
@@ -351,7 +354,7 @@ def _build_vision_tower(num_layers, pp_rank, pp_world_size, mesh):
                                  nnx.Rngs(0), mesh)
 
 
-@pytest.mark.parametrize("pp_rank,pp_world_size", [(0, 1)])
+@pytest.mark.parametrize("pp_rank,pp_world_size", [(0, 1), (0, 2), (1, 2)])
 def test_load_weights_loads_vision_clip_bounds(pp_rank, pp_world_size):
     num_layers = 4
     mesh = Mesh(
@@ -363,6 +366,9 @@ def test_load_weights_loads_vision_clip_bounds(pp_rank, pp_world_size):
         # load_weights runs _validate_vision_clip_bounds itself after loading.
         h.load_weights(_checkpoint_clip_bounds(num_layers))
     owned = range(vt.start_layer, vt.end_layer)
+    # Under PP each rank builds only its share of the blocks (the rest are
+    # PPMissingLayer) and validates exactly those.
+    assert len(owned) == num_layers // pp_world_size
     assert h._validate_vision_clip_bounds() == len(owned) * 7
     for i in owned:
         for j, (block, proj) in enumerate(_CLIP_PROJS):
