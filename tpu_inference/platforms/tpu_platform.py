@@ -82,6 +82,8 @@ if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "synchronize"):
 from vllm.platforms.interface import Platform, PlatformEnum
 
 from tpu_inference import envs
+from tpu_inference.core.mamba_prefix_caching import (
+    mamba_prefix_caching_enabled, set_mamba_prefix_caching)
 from tpu_inference.layers.common.attention_backend import (
     check_attention_backend_config, is_registered_attention_backend)
 from tpu_inference.layers.common.sharding import ShardingConfigManager
@@ -233,6 +235,7 @@ class TpuPlatform(Platform):
         "USE_GMM_FUSED_RS_KERNEL",
         "MOE_ALL_GATHER_ACTIVATION_DTYPE",
         "SKIP_MAMBA_SCHEDULER_BLOCKS",
+        "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW",
         "TPU_MESH_ATTN_DP_RING",
     ]
 
@@ -400,21 +403,29 @@ class TpuPlatform(Platform):
                 "pool is sized for resident state only. Use 'align' (the "
                 "default when prefix caching is enabled) or 'none'.")
 
-        # Hybrid (mamba/linear-attention) models cannot use prefix caching with
-        # speculative decoding because verify windows need consecutive state slots.
-        if (cache_config and getattr(cache_config, "mamba_cache_mode", "none")
-                == "align"):
-            if vllm_config.speculative_config is not None:
+        # Hybrid models only support prefix caching + spec decode with n-gram
+        # or MTP, batched RPA (verify windows in decode segment), and PP=1
+        # (non-last PP stages don't sample tokens to update `mamba_read_offset`).
+        if mamba_prefix_caching_enabled(cache_config,
+                                        vllm_config.model_config):
+            speculative_config = vllm_config.speculative_config
+            spec_method = getattr(speculative_config, "method", None)
+            pp_size = vllm_config.parallel_config.pipeline_parallel_size
+            if speculative_config is not None and (
+                    spec_method not in ("ngram", "mtp")
+                    or not envs.USE_BATCHED_RPA_KERNEL or pp_size > 1):
                 logger.warning(
                     "[tpu_platform] Disabling prefix caching: hybrid "
-                    "(mamba/linear-attention) models do not support cached "
-                    "prefixes with speculative decoding on TPU.")
-                cache_config.enable_prefix_caching = False
-                cache_config.mamba_cache_mode = "none"
-                if (getattr(cache_config, "mamba_block_size", None) is not None
-                        and
-                        not getattr(cache_config,
-                                    "user_specified_mamba_block_size", False)):
+                    "(mamba/linear-attention) models only support cached "
+                    "prefixes with n-gram or MTP speculative decoding, "
+                    "USE_BATCHED_RPA_KERNEL=1, and pipeline_parallel_size=1 "
+                    "on TPU (got method=%r, USE_BATCHED_RPA_KERNEL=%s, "
+                    "pipeline_parallel_size=%d).", spec_method,
+                    envs.USE_BATCHED_RPA_KERNEL, pp_size)
+                set_mamba_prefix_caching(cache_config, False)
+                # Override even an explicit --mamba-block-size: vLLM requires
+                # mamba_block_size == max_model_len when prefix caching is off.
+                if getattr(cache_config, "mamba_block_size", None) is not None:
                     cache_config.mamba_block_size = (
                         vllm_config.model_config.max_model_len)
             elif (cache_config.prefix_match_unit is not None and
@@ -536,6 +547,19 @@ class TpuPlatform(Platform):
             "enable_continue_decode", False)
         is_pooling_model = vllm_config.model_config.runner_type == "pooling"
 
+        # N-gram proposals run on host CPU and require synchronous scheduling.
+        # Pin False even when None so later defaults cannot re-enable it, and
+        # run before update_vllm_config_for_dp_scheduler wraps Scheduler.
+        if (scheduler_config.async_scheduling is not False
+                and vllm_config.speculative_config is not None
+                and vllm_config.speculative_config.method == "ngram"):
+            if scheduler_config.async_scheduling:
+                logger.warning(
+                    "[tpu_platform] Disabling async_scheduling: n-gram "
+                    "speculative decoding runs on host CPU and requires "
+                    "synchronous scheduling on TPU.")
+            scheduler_config.async_scheduling = False
+
         # Late initialization to avoid circular import.
         from tpu_inference.core.sched.dp_scheduler import \
             update_vllm_config_for_dp_scheduler
@@ -549,6 +573,10 @@ class TpuPlatform(Platform):
             if is_pooling_model:
                 raise ValueError(
                     "continue_decode is not supported for pooling models")
+            if vllm_config.speculative_config is not None:
+                raise ValueError(
+                    "continue_decode is not supported with speculative decoding"
+                )
 
             from tpu_inference.core.sched.utils import \
                 patch_vllm_scheduler_for_continue_decode
@@ -573,11 +601,12 @@ class TpuPlatform(Platform):
         # block size divides the attention one drives `hash_block_size` below
         # the block size, which turns on partial prefix-cache hits and their
         # copy-on-write state copies (unimplemented on TPU).
-        if getattr(cache_config, "mamba_cache_mode", "none") == "align":
+        if mamba_prefix_caching_enabled(cache_config,
+                                        vllm_config.model_config):
             if cache_config.mamba_block_size != cache_config.block_size:
                 logger.info(
                     "Setting mamba_block_size to %d to match the attention "
-                    "block size (was %d) for mamba prefix caching.",
+                    "block size (was %s) for mamba prefix caching.",
                     cache_config.block_size, cache_config.mamba_block_size)
                 cache_config.mamba_block_size = cache_config.block_size
             if (cache_config.prefix_match_unit is not None and
@@ -587,6 +616,19 @@ class TpuPlatform(Platform):
                     "supported on TPU with mamba prefix caching because the "
                     "TPU runner does not implement KV cache block copies; "
                     "leave --prefix-match-unit unset.")
+            spec_cfg = vllm_config.speculative_config
+            if (spec_cfg is not None
+                    and cache_config.mamba_block_size is not None
+                    and spec_cfg.num_speculative_tokens
+                    >= cache_config.block_size):
+                raise ValueError(
+                    f"Mamba prefix caching (align mode) with speculative "
+                    f"decoding requires num_speculative_tokens "
+                    f"({spec_cfg.num_speculative_tokens}) < mamba_block_size "
+                    f"({cache_config.block_size}).")
+            from tpu_inference.core.hybrid_coordinator import \
+                maybe_install_hybrid_coordinator_hooks
+            maybe_install_hybrid_coordinator_hooks(vllm_config)
 
     @classmethod
     def is_pin_memory_available(cls):
@@ -634,14 +676,6 @@ class TpuPlatform(Platform):
     @classmethod
     def support_hybrid_kv_cache(cls) -> bool:
         return True
-
-    @classmethod
-    def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        # Unconditional: the manager is only used for specs the runner emits
-        # under SKIP_MAMBA_SCHEDULER_BLOCKS.
-        from tpu_inference.core.runner_slot_mamba import \
-            register_runner_slot_mamba_spec
-        register_runner_slot_mamba_spec()
 
     @classmethod
     def current_device(cls) -> torch.device:
