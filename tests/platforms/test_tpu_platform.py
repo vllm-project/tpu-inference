@@ -477,18 +477,44 @@ class TestTpuPlatform:
             assert vllm_config.parallel_config.distributed_executor_backend == RayDistributedExecutorV2
 
     @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
+           "spmd")
+    @patch(
+        "tpu_inference.platforms.tpu_platform._disable_uniproc_startup_thread_cap"
+    )
+    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch(
+        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
+    )
+    def test_check_and_update_config_spmd(self, mock_update, mock_sharding,
+                                          mock_disable_thread_cap,
+                                          vllm_config):
+        vllm_config.cache_config = None
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        # Bare jax.distributed: the per-process UniProcExecutor, no Ray
+        # workers, and (unlike the unknown-backend fallback, which also picks
+        # `uni`) no vLLM UniProc startup thread cap.
+        assert vllm_config.parallel_config.distributed_executor_backend == "uni"
+        mock_disable_thread_cap.assert_called_once_with()
+
+    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
            "unknown_backend")
+    @patch(
+        "tpu_inference.platforms.tpu_platform._disable_uniproc_startup_thread_cap"
+    )
     @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
     @patch(
         "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
     )
     def test_check_and_update_config_unknown(self, mock_update, mock_sharding,
+                                             mock_disable_thread_cap,
                                              vllm_config):
         vllm_config.cache_config = None
         TpuPlatform.check_and_update_config(vllm_config)
 
         # Fallback behaviour defaults to `uni`
         assert vllm_config.parallel_config.distributed_executor_backend == "uni"
+        mock_disable_thread_cap.assert_not_called()
 
     @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
            "")
