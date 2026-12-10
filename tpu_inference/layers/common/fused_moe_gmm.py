@@ -1519,9 +1519,7 @@ def fused_moe_func(
             use_gmm_fused_rs_kernel)
 
     if envs.MOE_RAGGED_A2A and not use_ep:
-        logger.warning_once(
-            "MOE_RAGGED_A2A is set but ignored: it only applies when "
-            "use_ep=True (use_ep=%s).", use_ep)
+        raise ValueError("MOE_RAGGED_A2A requires use_ep=True.")
     if use_ep and envs.MOE_RAGGED_A2A and use_gmm_fused_rs_kernel:
         raise ValueError(
             "MOE_RAGGED_A2A is incompatible with use_gmm_fused_rs_kernel.")

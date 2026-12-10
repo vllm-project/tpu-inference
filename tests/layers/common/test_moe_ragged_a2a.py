@@ -356,8 +356,14 @@ def test_fused_moe_func_dispatch(enabled):
     [
         ("MOE_HIERARCHICAL_DISPATCH", {}, "MOE_HIERARCHICAL_DISPATCH"),
         (None, dict(all_gather_fp8=True), "all_gather_fp8"),
+        (None, dict(enable_rs_kernel=True), "enable_rs_kernel"),
         (None, dict(moe_chunk_size=128), "moe_chunk_size"),
+        (None, dict(onehot_moe_permute_threshold=64),
+         "onehot_moe_permute_threshold"),
+        (None, dict(ragged_gather_reduce_version="v2"),
+         "ragged_gather_reduce_version"),
         (None, dict(use_gmm_fused_rs_kernel=True), "use_gmm_fused_rs_kernel"),
+        (None, dict(use_ep=False), "use_ep=True"),
     ],
 )
 def test_fused_moe_func_rejects_incompatible_options(env_name, extra_kwargs,
@@ -367,6 +373,7 @@ def test_fused_moe_func_rejects_incompatible_options(env_name, extra_kwargs,
     gating = jnp.zeros((4, 8), jnp.float32)
     w1 = jnp.zeros((8, 8, 16), jnp.bfloat16)
     w2 = jnp.zeros((8, 8, 8), jnp.bfloat16)
+    call_kwargs = {"use_ep": True, **extra_kwargs}
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch("tpu_inference.envs.MOE_RAGGED_A2A",
@@ -387,10 +394,9 @@ def test_fused_moe_func_rejects_incompatible_options(env_name, extra_kwargs,
                 topk=2,
                 renormalize=True,
                 mesh=mesh,
-                use_ep=True,
                 activation="silu",
                 scoring_fn="softmax",
-                **extra_kwargs,
+                **call_kwargs,
             )
 
 

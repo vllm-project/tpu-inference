@@ -318,7 +318,7 @@ def fused_moe_ragged_a2a(
         inner_axes,
         rank_axes,
         ep_axes,
-        capacity_factor or "dropless",
+        capacity_factor if capacity_factor > 0 else "dropless",
     )
 
     def _local_moe(x, gating, w1_l, w1_s, w1_b, w2_l, w2_s, w2_b, hash_idx,
