@@ -1588,6 +1588,72 @@ class TestDPScheduler:
             num_write_bytes_per_gpu=30,
         )
 
+    def test_combine_scheduler_stats_perf_stats_pure_dp_attn_dp_and_idle(
+            self, mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager):
+        """Test _combine_scheduler_stats perf_stats for pure DP, Attention DP, and idle ranks."""
+        # Pure DP (data_parallelism=2, attn_dp=1): averages across 2 replicas.
+        mock_vllm_config.sharding_config.total_dp_size = 2
+        mock_vllm_config.sharding_config.model_dp_size = 2
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager,
+                                           collect_stats=True)
+
+        stats_0 = SchedulerStats(
+            num_running_reqs=2,
+            kv_cache_usage=0.4,
+            perf_stats=PerfStats(num_flops_per_gpu=600,
+                                 num_read_bytes_per_gpu=80,
+                                 num_write_bytes_per_gpu=40),
+        )
+        stats_1 = SchedulerStats(
+            num_running_reqs=1,
+            kv_cache_usage=0.2,
+            perf_stats=PerfStats(num_flops_per_gpu=400,
+                                 num_read_bytes_per_gpu=40,
+                                 num_write_bytes_per_gpu=20),
+        )
+        combined = scheduler._combine_scheduler_stats([stats_0, stats_1])
+        assert combined.perf_stats == PerfStats(
+            num_flops_per_gpu=500,
+            num_read_bytes_per_gpu=60,
+            num_write_bytes_per_gpu=30,
+        )
+
+        # Idle rank (perf_stats=None) contributes 0 to replica average.
+        idle = SchedulerStats(num_running_reqs=0,
+                              kv_cache_usage=0.0,
+                              perf_stats=None)
+        combined_idle = scheduler._combine_scheduler_stats([stats_0, idle])
+        assert combined_idle.perf_stats == PerfStats(
+            num_flops_per_gpu=300,
+            num_read_bytes_per_gpu=40,
+            num_write_bytes_per_gpu=20,
+        )
+
+        # All-None perf_stats stays None.
+        combined_none = scheduler._combine_scheduler_stats([idle, idle])
+        assert combined_none.perf_stats is None
+
+        # Attention DP (data_parallelism=1, attn_dp=2, total_dp_size=2):
+        # each rank already divides by full chip count, so sum without
+        # double-dividing by attn_dp.
+        mock_vllm_config.sharding_config.total_dp_size = 2
+        mock_vllm_config.sharding_config.model_dp_size = 1
+        attn_dp_scheduler = self._create_scheduler(
+            mock_vllm_config,
+            mock_kv_cache_config,
+            mock_structured_output_manager,
+            collect_stats=True)
+        combined_attn_dp = attn_dp_scheduler._combine_scheduler_stats(
+            [stats_0, stats_1])
+        assert combined_attn_dp.perf_stats == PerfStats(
+            num_flops_per_gpu=1000,
+            num_read_bytes_per_gpu=120,
+            num_write_bytes_per_gpu=60,
+        )
+
     def test_combine_scheduler_stats_preemptions_and_iteration_records(
             self, mock_vllm_config, mock_kv_cache_config,
             mock_structured_output_manager):
