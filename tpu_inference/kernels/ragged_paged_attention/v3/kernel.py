@@ -1537,7 +1537,7 @@ def get_default_block_sizes(
                 bkv_sz = min(1024, max_kv)
                 bq_csz = min(512 // num_q_heads_per_kv_head, max_q)
                 bkv_csz = min(512, align_to(max_kv // 2, page_size))
-        # TODO(amandaliang): Update the default tiling for v8i.
+        # TODO: Update the default tiling for v8i.
         case 7 | 8:
             if case == RpaCase.DECODE:
                 bq_sz = 1
@@ -1875,7 +1875,7 @@ def ragged_paged_attention(
                     pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
                 )
         else:
-            # TODO(b/494285697): v6 has issues with pinning aliased memory.
+            # TODO: v6 has issues with pinning aliased memory.
             def run(scalar_prefetches, q, kv, kv_cache):
                 return kernel(*scalar_prefetches, q, kv, kv_cache)
 

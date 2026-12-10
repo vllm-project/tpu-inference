@@ -14,7 +14,6 @@
 --xla_tpu_vmem_scavenging_mode=SAFE_IFF_KERNEL_REQUIRED
 --xla_tpu_vmem_scavenging_mode=SAFE
 --xla_tpu_vmem_scavenging_mode=AGGRESSIVE
---xla_tpu_enable_explicit_prefetch_scheduler=true
 --xla_tpu_experimental_enable_dynamic_int8_quantization=true
 --xla_tpu_enable_int4_rewrite=true
 --xla_tpu_use_separate_matmuls_in_collective_matmul_body=true
@@ -146,8 +145,6 @@
 --xla_tpu_enable_collective_permute_combiner=false
 --xla_tpu_enable_conditional_sparse_core_collective_offload=true
 --xla_tpu_enable_conditional_sparse_core_collective_offload=false
---xla_tpu_enable_dragonfly_collective_decomposer=true
---xla_tpu_enable_dragonfly_collective_decomposer=false
 --xla_tpu_enable_reduce_scatter_legalizer=true
 --xla_tpu_enable_reduce_scatter_legalizer=false
 --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true
@@ -212,9 +209,7 @@
 --xla_tpu_enable_dozer_latency_hiding_scheduler=true
 --xla_tpu_enable_latency_hiding_layer_scheduler=true
 --xla_tpu_enable_latency_hiding_scheduler=false
---xla_tpu_enable_lem_scheduler=true
 --xla_tpu_enable_multi_compute_overlap_in_layer_scheduler=false
---xla_tpu_order_conditionals_lhs=true
 --xla_tpu_use_lp_llo_scheduler_for_dot_dot_fusions=true
 --xla_memory_scheduler=DEFAULT
 --xla_memory_scheduler=LIST
@@ -346,9 +341,6 @@
 --xla_sc_async_wrapper_fusion_type=SINGLE_SPARSE_DENSE_CALL
 --xla_sc_async_wrapper_fusion_type=SINGLE_MINIBATCHING_STEP
 --xla_sc_async_wrapper_fusion_type=SINGLE_TPU_CUSTOM_CALL
---xla_tpu_explicit_prefetch_scheduling_algorithm=DEFAULT
---xla_tpu_explicit_prefetch_scheduling_algorithm=CAPACITY_BASED
---xla_tpu_explicit_prefetch_scheduling_algorithm=FIFO_BASED
 --internal_embedding_emitter_fraction_vmem_available=0.0
 --internal_embedding_emitter_fraction_vmem_available=1.0
 --jf_xla_partial_reduce_hbm_bw_ratio=0.0
@@ -563,7 +555,6 @@
 --xla_tpu_enable_depth_memory_pressure_reduction=false
 --xla_tpu_enable_domain_passes=true
 --xla_tpu_enable_dot_strength_reduction=false
---xla_tpu_enable_embedding_data_formatting_offload=false
 --xla_tpu_enable_expression_constant_splitter=false
 --xla_tpu_enable_glp_ring_reordering=false
 --xla_tpu_enable_host_aware_passes=true
@@ -581,7 +572,6 @@
 --xla_tpu_enable_replica_group_custom_barrier=false
 --xla_tpu_enable_send_fully_pipelined_scheduling=true
 --xla_tpu_enable_send_recv_aggregation=false
---xla_tpu_enable_send_recv_post_process_scheduling=true
 --xla_tpu_enable_split_a2a_start_kernel=true
 --xla_tpu_enable_untiled_layout=true
 --xla_tpu_expand_rng_bit_generator=false
@@ -750,8 +740,6 @@
 --xla_tpu_experimental_max_concat_padding_ratio=1.0
 --xla_tpu_experimental_max_padding_gib=0.0
 --xla_tpu_experimental_max_padding_gib=1.0
---xla_tpu_explicit_evict_memory_limit_kib=0
---xla_tpu_explicit_evict_memory_limit_kib=65536
 --xla_tpu_extra_hoisting_range_for_register_producers=0
 --xla_tpu_extra_hoisting_range_for_register_producers=65536
 --xla_tpu_force_1d_allreduce_at_chunk_count=0
@@ -760,8 +748,6 @@
 --xla_tpu_force_delay_over_memory_pressure=false
 --xla_tpu_force_early_inlining_and_flattening=true
 --xla_tpu_force_early_inlining_and_flattening=false
---xla_tpu_force_llo_software_pipelining=AUTO
---xla_tpu_force_llo_software_pipelining=ENABLED
 --xla_tpu_force_send_recv_host_on_same_resource=DISABLED
 --xla_tpu_force_send_recv_host_on_same_resource=ENABLED
 --xla_tpu_gather_expander_concat_element_gather_threshold=0
