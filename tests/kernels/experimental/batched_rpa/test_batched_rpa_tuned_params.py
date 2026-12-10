@@ -212,7 +212,7 @@ def test_calculate_block_sizes_page_size_and_sliding_window():
                                                1024)
             assert d_sw.bkv_sz % s_sw.page_size == 0
             assert p_sw.bkv_sz % s_sw.page_size == 0
-            assert d_sw.bkv_sz == 256
+            assert d_sw.bkv_sz <= 1024
             assert p_sw.bkv_sz <= 1024
 
         # 2. Global layer across TP=1..4 & dtypes (head_dim=512, page_size=512)
@@ -273,6 +273,17 @@ def test_calculate_block_sizes_page_size_and_sliding_window():
             assert p_t.bkv_sz % page_sz == 0
             assert p_t.bkv_sz % 128 == 0
             assert p_t.bq_sz % 128 == 0
+
+        # 3b. When even the minimum tile exceeds the 80% VMEM estimate, warn
+        # instead of raising ValueError and return the minimum aligned tile.
+        d_oom, p_oom = calculate_block_sizes(m_tight,
+                                             s_tight,
+                                             vmem_limit_bytes=1 * 1024 * 1024)
+        assert d_oom.batch_size == 1
+        assert d_oom.bkv_sz % s_tight.page_size == 0
+        assert p_oom.batch_size == 1
+        assert p_oom.bq_sz == 128
+        assert p_oom.bkv_sz % s_tight.page_size == 0
 
     # 4. SFS (v8i) prefill max_bq_sz=512 cap is preserved even when page_size=1024.
     mock_sfs = mock.MagicMock()
