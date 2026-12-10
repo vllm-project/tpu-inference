@@ -351,6 +351,49 @@ def test_fused_moe_func_dispatch(enabled):
             ra2a.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "env_name, extra_kwargs, match",
+    [
+        ("MOE_HIERARCHICAL_DISPATCH", {}, "MOE_HIERARCHICAL_DISPATCH"),
+        (None, dict(all_gather_fp8=True), "all_gather_fp8"),
+        (None, dict(moe_chunk_size=128), "moe_chunk_size"),
+        (None, dict(use_gmm_fused_rs_kernel=True), "use_gmm_fused_rs_kernel"),
+    ],
+)
+def test_fused_moe_func_rejects_incompatible_options(env_name, extra_kwargs,
+                                                      match):
+    mesh = mock.Mock(shape=dict(data=1, attn_dp=2, model=4))
+    x = jnp.zeros((4, 8), jnp.bfloat16)
+    gating = jnp.zeros((4, 8), jnp.float32)
+    w1 = jnp.zeros((8, 8, 16), jnp.bfloat16)
+    w2 = jnp.zeros((8, 8, 8), jnp.bfloat16)
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch("tpu_inference.envs.MOE_RAGGED_A2A",
+                                       True))
+        if env_name is not None:
+            stack.enter_context(
+                mock.patch(f"tpu_inference.envs.{env_name}", True))
+        with pytest.raises(ValueError, match=match):
+            fused_moe_gmm.fused_moe_func.__wrapped__(
+                x,
+                w1,
+                w2,
+                None,
+                None,
+                None,
+                None,
+                gating,
+                topk=2,
+                renormalize=True,
+                mesh=mesh,
+                use_ep=True,
+                activation="silu",
+                scoring_fn="softmax",
+                **extra_kwargs,
+            )
+
+
 @requires_8_devices
 @pytest.mark.usefixtures("cpu_emulation")
 @pytest.mark.parametrize(

@@ -1518,12 +1518,13 @@ def fused_moe_func(
             "(use_ep=%s, use_gmm_fused_rs_kernel=%s).", use_ep,
             use_gmm_fused_rs_kernel)
 
-    if envs.MOE_RAGGED_A2A and (not use_ep or use_gmm_fused_rs_kernel):
+    if envs.MOE_RAGGED_A2A and not use_ep:
         logger.warning_once(
-            "MOE_RAGGED_A2A is set but ignored: it only applies to the "
-            "expert-parallel GMM path without the fused reduce-scatter kernel "
-            "(use_ep=%s, use_gmm_fused_rs_kernel=%s).", use_ep,
-            use_gmm_fused_rs_kernel)
+            "MOE_RAGGED_A2A is set but ignored: it only applies when "
+            "use_ep=True (use_ep=%s).", use_ep)
+    if use_ep and envs.MOE_RAGGED_A2A and use_gmm_fused_rs_kernel:
+        raise ValueError(
+            "MOE_RAGGED_A2A is incompatible with use_gmm_fused_rs_kernel.")
 
     if use_ep and use_gmm_fused_rs_kernel and not quantize_lhs:
         raise ValueError(
@@ -1556,7 +1557,7 @@ def fused_moe_func(
     assert gating_output.shape == (num_tokens, global_num_experts)
 
     if use_ep and envs.MOE_RAGGED_A2A:
-        ignored = [
+        incompatible = [
             name for name, active in (
                 ("FORCE_MOE_RANDOM_ROUTING", envs.FORCE_MOE_RANDOM_ROUTING),
                 ("MOE_HIERARCHICAL_DISPATCH", envs.MOE_HIERARCHICAL_DISPATCH),
@@ -1567,16 +1568,17 @@ def fused_moe_func(
                 ("TPU_MOE_LOWTOK", envs.TPU_MOE_LOWTOK),
                 ("TPU_MOE_SINGLE_SORT", envs.TPU_MOE_SINGLE_SORT),
                 ("enable_rs_kernel", enable_rs_kernel),
-                ("moe_chunk_size", moe_chunk_size),
-                ("onehot_moe_permute_threshold", onehot_moe_permute_threshold),
+                ("moe_chunk_size", moe_chunk_size > 0),
+                ("onehot_moe_permute_threshold",
+                 onehot_moe_permute_threshold > 0),
                 ("ragged_gather_reduce_version",
                  ragged_gather_reduce_version is not None),
-                ("fp8 all-gather", all_gather_fp8),
+                ("all_gather_fp8", all_gather_fp8),
             ) if active
         ]
-        if ignored:
-            logger.warning_once("MOE_RAGGED_A2A ignores: %s.",
-                                ", ".join(ignored))
+        if incompatible:
+            raise ValueError("MOE_RAGGED_A2A is incompatible with: "
+                             f"{', '.join(incompatible)}.")
         return fused_moe_ragged_a2a(
             hidden_states,
             w1,
