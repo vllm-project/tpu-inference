@@ -197,6 +197,9 @@ def _local_memory_stats(device: Any) -> Optional[Tuple[int, int]]:
         return None
 
 
+_DEFAULT_HBM_LIMIT_BYTES = 32 * GBYTES
+
+
 def hbm_usage_bytes(devices: Any) -> List[Tuple[int, int]]:
     """Returns (bytes_in_use, bytes_limit) for each device in `devices`.
 
@@ -223,7 +226,10 @@ def hbm_usage_bytes(devices: Any) -> List[Tuple[int, int]]:
         is_local = [True] * len(devices)
     else:
         process_index = jax.process_index()
-        is_local = [d.process_index == process_index for d in devices]
+        is_local = [
+            getattr(d, "process_index", process_index) == process_index
+            for d in devices
+        ]
     usage = [
         _local_memory_stats(device) if local else None
         for device, local in zip(devices, is_local)
@@ -232,11 +238,27 @@ def hbm_usage_bytes(devices: Any) -> List[Tuple[int, int]]:
         logger.warning(
             "No memory stats available for devices %s; estimating HBM "
             "usage from live arrays and the device-kind HBM limit.", devices)
-        estimate = pathways_hbm_usage_gb(devices)
+        try:
+            estimate = pathways_hbm_usage_gb(devices)
+        except (RuntimeError, ValueError) as e:
+            logger.warning(
+                "Failed to estimate HBM limit from device kind: %s; "
+                "counting live arrays with default %dGB limit.", e,
+                _DEFAULT_HBM_LIMIT_BYTES // GBYTES)
+            try:
+                hbm_used = _live_arrays_bytes_by_device(devices)
+            except Exception as live_err:
+                logger.warning(
+                    "Failed to count live arrays (%s); defaulting used=0.",
+                    live_err)
+                hbm_used = {}
+            estimate = [(hbm_used.get(device, 0), _DEFAULT_HBM_LIMIT_BYTES)
+                        for device in devices]
         if not any(is_local):
             return estimate
         usage = [e if local else None for e, local in zip(estimate, is_local)]
-    sample = next(u for u in usage if u is not None)
+    sample = next((u for u in usage if u is not None),
+                  (0, _DEFAULT_HBM_LIMIT_BYTES))
     # TODO(ranlihao): find a proper way to get the memory usage of each device.
     if any(u is None for u in usage):
         logger.info(
@@ -296,10 +318,20 @@ def get_device_hbm_limit() -> int:
         raise ValueError(f"Unknown device kind: {device_kind}")
 
 
-def pathways_hbm_usage_gb(devices: Any) -> List[Tuple[float, float]]:
+def _resolve_buffer_device(buffer_data: Any, device_set: set[Any]) -> Any:
+    """Resolve `buffer.data.device` whether exposed as a property or method."""
+    dev_attr = getattr(buffer_data, "device", None)
+    # Check membership before callable(): MagicMock devices in tests are callable.
+    if dev_attr in device_set or not callable(dev_attr):
+        return dev_attr
+    return dev_attr()
+
+
+def _live_arrays_bytes_by_device(devices: Any) -> dict[Any, int]:
+    """Sum unique live JAX array buffer sizes per device."""
     live_arrays = jax.live_arrays()
-    hbm_used = defaultdict(int)
-    hbm_limit = get_device_hbm_limit()
+    hbm_used: dict[Any, int] = defaultdict(int)
+    device_set = set(devices)
 
     # Track unique buffers to avoid double-counting when multiple Python
     # variables reference the same underlying JAX array (e.g., a = jnp.ones(10); b = a)
@@ -310,8 +342,15 @@ def pathways_hbm_usage_gb(devices: Any) -> List[Tuple[float, float]]:
             buffer_id = id(buffer.data)
             if buffer_id not in seen_buffers:
                 seen_buffers.add(buffer_id)
-                hbm_used[buffer.data.device] += buffer.data.nbytes
+                dev = _resolve_buffer_device(buffer.data, device_set)
+                hbm_used[dev] += buffer.data.nbytes
 
+    return hbm_used
+
+
+def pathways_hbm_usage_gb(devices: Any) -> List[Tuple[float, float]]:
+    hbm_used = _live_arrays_bytes_by_device(devices)
+    hbm_limit = get_device_hbm_limit()
     return [(hbm_used[device], hbm_limit) for device in devices]
 
 
