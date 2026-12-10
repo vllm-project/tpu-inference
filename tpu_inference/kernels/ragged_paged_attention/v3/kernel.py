@@ -1546,7 +1546,7 @@ def get_default_block_sizes(
     kv_packing = get_dtype_packing(kv_dtype)
     num_kv_heads_x2 = next_power_of_2(
         align_to(actual_num_kv_heads * 2, kv_packing))
-    head_dim = align_to(head_dim, _MIN_KV_TILE_SIZE)
+    head_dim = align_to(head_dim, 128)
     num_q_heads_per_kv_head = next_power_of_2(actual_num_q_heads //
                                               actual_num_kv_heads)
 

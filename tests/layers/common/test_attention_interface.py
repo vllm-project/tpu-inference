@@ -690,3 +690,72 @@ def test_rpa_block_sizes_not_forwarded_to_batched_kernel(monkeypatch, mesh):
     kwargs = _capture_rpa_kwargs(monkeypatch, mesh)
     assert "d_block_sizes" not in kwargs
     assert "decode_query_size" in kwargs
+
+
+@pytest.mark.parametrize("layout", ["head_along_sublane", "seq_along_lane"])
+def test_sharded_ragged_paged_attention_hybrid_kv_reshape(
+        monkeypatch, mesh, layout):
+    """Verify 5D hybrid KV cache tensors are reshaped via get_kv_cache_shape
+    for both HEAD_ALONG_SUBLANE and SEQ_ALONG_LANE and restored on return."""
+    num_blocks = 2
+    num_q_heads = 8
+    num_kv_heads = 4
+    head_dim = 512
+
+    if layout == "head_along_sublane":
+        orig_kv_shape = (num_blocks, 256, 8, 4, 256)
+        expected_kv_shape = (num_blocks, 512, 2, 4, 512)
+
+        def fake_get_kv_cache_shape(total_num_pages, page_size, nkv, hdim,
+                                    dtype):
+            del dtype
+            return (total_num_pages, page_size, nkv * 2 // 4, 4, hdim)
+    else:
+        orig_kv_shape = (num_blocks, 32, 1, 256, 256)
+        expected_kv_shape = (num_blocks, 8, 1, 512, 512)
+
+        def fake_get_kv_cache_shape(total_num_pages, page_size, nkv, hdim,
+                                    dtype):
+            del dtype
+            return (total_num_pages, nkv * 2, 1, hdim, page_size)
+
+    seen_shapes = []
+
+    def fake_rpa(q, k, v, kv_cache, *args, **kwargs):
+        del k, v, args, kwargs
+        seen_shapes.append(kv_cache.shape)
+        return jnp.ones_like(q), kv_cache
+
+    monkeypatch.setattr(
+        "tpu_inference.layers.common.attention_interface.get_kv_cache_shape",
+        fake_get_kv_cache_shape)
+    monkeypatch.setattr(
+        "tpu_inference.layers.common.attention_interface.ragged_paged_attention",
+        fake_rpa)
+
+    q = jnp.ones((4, num_q_heads, head_dim), dtype=jnp.bfloat16)
+    k = jnp.ones((4, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+    v = jnp.ones((4, num_kv_heads, head_dim), dtype=jnp.bfloat16)
+    kv_cache = jnp.zeros(orig_kv_shape, dtype=jnp.float8_e4m3fn)
+    kv_lens = jnp.zeros((2, ), dtype=jnp.int32)
+    page_indices = jnp.zeros((2, 2), dtype=jnp.int32)
+    cu_q_lens = jnp.zeros((3, ), dtype=jnp.int32)
+    distribution = jnp.zeros((3, ), dtype=jnp.int32)
+
+    out_q, out_kv = sharded_ragged_paged_attention(
+        mesh=mesh,
+        q=q,
+        k=k,
+        v=v,
+        kv_cache=kv_cache,
+        kv_lens=kv_lens,
+        page_indices=page_indices,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution,
+        attention_sink=None,
+        sm_scale=1.0,
+    )
+
+    assert seen_shapes == [expected_kv_shape]
+    assert out_q.shape == q.shape
+    assert out_kv.shape == orig_kv_shape

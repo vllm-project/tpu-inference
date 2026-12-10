@@ -452,6 +452,21 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             sliding_window=sliding_window,
         )
 
+    def test_ragged_paged_attention_sliding_window_multiblock_writeback(self):
+        # Exercises multi-block prefill (next_bq_start_bkv_idx >= 1) where
+        # earlier KV blocks slide out of the active query window and must still
+        # be written back to the KV cache.
+        self._test_ragged_paged_attention(
+            seq_lens=[(600, 600)],
+            num_heads=(4, 4),
+            head_dim=128,
+            page_size=16,
+            q_dtype=jnp.float32,
+            kv_dtype=jnp.float32,
+            num_pages=200,
+            sliding_window=128,
+        )
+
     @parameterized.product(soft_cap=[None, 50.0], )
     def test_ragged_paged_attention_logit_soft_capping(
         self,
@@ -800,6 +815,37 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
             # page_size=16 -> kv blocks must be 16-aligned.
             self.assertEqual(bs["bkv_sz"] % 16, 0)
             self.assertEqual(bs["bkv_csz"] % 16, 0)
+
+    def test_sliding_window_clamps_bkv_sz(self):
+        bs_decode = self._k.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            actual_num_q_heads=32,
+            actual_num_kv_heads=16,
+            head_dim=256,
+            page_size=256,
+            max_num_tokens=64,
+            max_num_seqs=64,
+            pages_per_seq=64,
+            case=self._k.RpaCase.DECODE,
+            sliding_window=1024,
+        )
+        self.assertEqual(bs_decode["bkv_sz"], 256)
+        bs_prefill = self._k.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            actual_num_q_heads=32,
+            actual_num_kv_heads=16,
+            head_dim=256,
+            page_size=256,
+            max_num_tokens=2048,
+            max_num_seqs=4,
+            pages_per_seq=64,
+            case=self._k.RpaCase.PREFILL,
+            sliding_window=1024,
+        )
+        self.assertLessEqual(bs_prefill["bkv_sz"], 1024)
+        self.assertEqual(bs_prefill["bkv_sz"] % 256, 0)
 
 
 if __name__ == "__main__":
