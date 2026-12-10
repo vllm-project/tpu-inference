@@ -279,7 +279,7 @@ def _make_runner(reqs,
         seq_lens=jnp.asarray(seq_lens),
         query_start_loc=jnp.arange(batch_size + dp_size, dtype=jnp.int32),
         request_distribution=jnp.zeros((3 * dp_size, ), jnp.int32),
-        mamba_state_indices=None,
+        mamba=None,
     )
     runner._prepare_inputs.return_value = (
         jnp.asarray(input_ids),
@@ -644,7 +644,7 @@ def _loop_inputs(batch_size, width, reqs):
             seq_lens=jnp.asarray(seq_lens),
             query_start_loc=jnp.arange(batch_size + 1, dtype=jnp.int32),
             request_distribution=jnp.zeros((3, ), jnp.int32),
-            mamba_state_indices=None,
+            mamba=None,
         ),
         step_counter=jnp.array(0, jnp.int32),
     )
@@ -762,7 +762,7 @@ def _loop_inputs_dp(dp_size, rows_per_dp, seq_cols, width, reqs):
             seq_lens=jnp.asarray(seq_lens.ravel()),
             query_start_loc=jnp.arange(batch_size + dp_size, dtype=jnp.int32),
             request_distribution=jnp.zeros((3 * dp_size, ), jnp.int32),
-            mamba_state_indices=None,
+            mamba=None,
         ),
         step_counter=jnp.array(0, jnp.int32),
     )
