@@ -509,6 +509,39 @@ class DPSchedulerOutput(SchedulerOutput):
         self.req_ids_per_rank = req_ids_per_rank or {}
 
 
+def _merge_packed_logprobs(
+        engine_outputs: List[EngineCoreOutputs]) -> Optional[LogprobsLists]:
+    """Concatenate the ranks' `packed_logprobs` for their concatenated
+    `outputs`.
+
+    Each rank's batch indexes its own outputs: `cu_num_generated_tokens[i]` is
+    the first row of output `i`. In the merged batch every rank's starts are
+    offset by the rows already merged, and a rank without logprobs gives its
+    outputs no rows.
+    """
+    batches = [eo.packed_logprobs for eo in engine_outputs]
+    if all(batch is None for batch in batches):
+        return None
+    starts: List[int] = []
+    token_ids, logprobs, ranks = [], [], []
+    num_rows = 0
+    for engine_output, batch in zip(engine_outputs, batches):
+        num_outputs = len(engine_output.outputs)
+        if batch is None:
+            starts.extend([num_rows] * num_outputs)
+            continue
+        assert batch.cu_num_generated_tokens is not None
+        assert len(batch.cu_num_generated_tokens) == num_outputs
+        starts.extend(num_rows + start
+                      for start in batch.cu_num_generated_tokens)
+        token_ids.append(batch.logprob_token_ids)
+        logprobs.append(batch.logprobs)
+        ranks.append(batch.sampled_token_ranks)
+        num_rows += len(batch.logprobs)
+    return LogprobsLists(np.concatenate(token_ids), np.concatenate(logprobs),
+                         np.concatenate(ranks), starts)
+
+
 class DPScheduler(SchedulerInterface):
     """
     DPScheduler is used when DP size is >=2. Otherwise the default vLLM scheduler is used.
@@ -1620,6 +1653,10 @@ class DPScheduler(SchedulerInterface):
             combined_output.engine_index = engine_outputs[0].engine_index
             combined_output.outputs = outputs
             combined_output.finished_requests = finished_requests
+            # Sample logprobs ride on the batch, not on each output, since
+            # vllm-project/vllm#67506; merge them in the same output order.
+            combined_output.packed_logprobs = _merge_packed_logprobs(
+                engine_outputs)
             # Attach combined stats to only the first client output
             # (matching the base scheduler behavior)
             if not stats_attached and combined_stats is not None:
