@@ -18,7 +18,7 @@ from tpu_inference.logger import init_logger
 logger = init_logger(__name__)
 
 
-# TODO(jevinjiang): create sharable util
+# TODO: create sharable util
 def cdiv(a, b):
     assert b != 0
     return (a + b - 1) // b
@@ -369,7 +369,7 @@ def get_default_block_sizes(
         hidden_size = align_to(hidden_size, 256)
     if intermediate_size % 256:
         intermediate_size = align_to(intermediate_size, 256)
-    # TODO(jevinjiang): the formula is only applied to tpu-v7 and we need to add
+    # TODO: the formula is only applied to tpu-v7 and we need to add
     # other formulas for other generations.
     local_num_tokens = num_tokens // ep_size
 
