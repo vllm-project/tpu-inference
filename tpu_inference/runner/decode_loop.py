@@ -553,7 +553,9 @@ def continue_decode(
         (rng, mesh, logits, sampling_metadata, allow_distributed_sampling=...)
         -> (next_tokens, _). Must be a stable object (not a per-call closure)
         so the jit cache persists; per-call sampling data is threaded via
-        `sampling_metadata`.
+        `sampling_metadata`. `sample` itself is swapped for
+        `_sample_in_loop`, which samples with `shard_tokens=True` because
+        the loop consumes the tokens inside its own jit.
       init_state: Initial TpuSamplingState.
       kv_caches: KV caches. Donated into the fused loop and returned updated.
       max_decode_steps: Max steps to run (static loop bound).

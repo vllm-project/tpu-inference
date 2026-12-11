@@ -2350,6 +2350,9 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                 bonus_logits.astype(jnp.float32),
                 tpu_sampling_metadata,
                 allow_distributed_sampling=allow_distributed_sampling,
+                # Passed explicitly, as warmup does: jit may key an omitted
+                # static kwarg differently from its default value.
+                shard_tokens=self.shard_sampled_tokens,
             )
             target_logits = self._select_from_array_fn(
                 logits, spec_decode_metadata.target_logits_indices, self.mesh,
