@@ -104,6 +104,31 @@ assert out["usage"]["completion_tokens"] > 0
 print("SERVE_OK")
 EOF
 
+# Same command as .buildkite/scripts/run_benchmark_demo.sh.
+NUM_PROMPTS="${SMOKE_NUM_PROMPTS:-20}"
+echo "--- vllm bench serve (${NUM_PROMPTS} random prompts, 256 in / 128 out)"
+set +e
+vllm bench serve \
+  --model "${MODEL}" \
+  --host localhost \
+  --port "${PORT}" \
+  --dataset-name random \
+  --random-input-len 256 \
+  --random-output-len 128 \
+  --num-prompts "${NUM_PROMPTS}" \
+  --num-warmups 2 \
+  --ignore-eos 2>&1 | tee /tmp/bench.log
+BENCH_RC=${PIPESTATUS[0]}
+set -e
+echo "vllm bench serve exit code: ${BENCH_RC}"
+[[ "${BENCH_RC}" == "0" ]] || { echo "ERROR: vllm bench serve failed"; tail -n 60 /tmp/serve.log; exit 1; }
+OK_REQ="$(grep -E "^Successful requests:" /tmp/bench.log | awk '{print $NF}')"
+FAILED_REQ="$(grep -E "^Failed requests:" /tmp/bench.log | awk '{print $NF}')"
+echo "bench successful=${OK_REQ:-?} failed=${FAILED_REQ:-?} (want ${NUM_PROMPTS} / 0)"
+[[ "${OK_REQ:-}" == "${NUM_PROMPTS}" ]] || { echo "ERROR: bench successful requests is '${OK_REQ:-}', want ${NUM_PROMPTS}"; exit 1; }
+[[ "${FAILED_REQ:-0}" == "0" ]] || { echo "ERROR: bench had ${FAILED_REQ} failed requests"; exit 1; }
+echo "BENCH_OK"
+
 echo "--- server log (tail)"
 tail -n 40 /tmp/serve.log
 echo "PYPI_SMOKE_OK vllm-tpu==${V} model=${MODEL} tp=${TP}"
