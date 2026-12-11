@@ -560,6 +560,18 @@ def _get_decode_core():
     )(_decode_core_impl)
 
 
+def _sample_in_loop(*args, **kwargs):
+    """`sample` as the fused loop calls it.
+
+    The loop consumes the sampled tokens itself (the next step's inputs and
+    the token buffer, all inside the same jit), so they can stay sharded over
+    the data axes. A module-level function, so that the `sample_fn` static
+    argument stays the same object across calls.
+    """
+    from tpu_inference.layers.jax.sample.sampling import sample
+    return sample.__wrapped__(*args, shard_tokens=True, **kwargs)
+
+
 def continue_decode(
     state: dict,
     model_fn: Callable,
@@ -599,7 +611,9 @@ def continue_decode(
         (rng, mesh, logits, sampling_metadata, allow_distributed_sampling=...)
         -> (next_tokens, _). Must be a stable object (not a per-call closure)
         so the jit cache persists; per-call sampling data is threaded via
-        `sampling_metadata`.
+        `sampling_metadata`. `sample` itself is swapped for
+        `_sample_in_loop`, which samples with `shard_tokens=True` because
+        the loop consumes the tokens inside its own jit.
       init_state: Initial TpuSamplingState.
       kv_caches: KV caches. Donated into the fused loop and returned updated.
       max_decode_steps: Max steps to run (static loop bound).
@@ -640,7 +654,7 @@ def continue_decode(
     """
     from tpu_inference.layers.jax.sample.sampling import sample
     if sample_fn is sample:
-        sample_fn = sample.__wrapped__
+        sample_fn = _sample_in_loop
 
     first_attn, block_tables, layer_names_per_group = _unpack_attn_metadata(
         init_state.attn_metadata)
