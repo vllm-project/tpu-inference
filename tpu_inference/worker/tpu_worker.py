@@ -566,11 +566,11 @@ class TPUWorker(WorkerBase):
                 # If kv offloading is enabled, we need to account for the memory used by the KV transfer buffer.
                 staging_buffer_pages = envs.TPU_OFFLOAD_NUM_STAGING_BLOCKS
 
-                # TODO(jcgu): verify page_size_bytes
+                # TODO: verify page_size_bytes
                 layer_configs = self.get_kv_cache_layer_configs()
                 num_layers = len(layer_configs)
                 assert len(layer_configs) >= 1
-                # TODO(jcgu): hybrid-kv is not supported yet.
+                # TODO: hybrid-kv is not supported yet.
                 _layer_name, _layer_cfg = next(iter(layer_configs.items()))
                 vllm_page_size_bytes = _layer_cfg.spec.page_size_bytes
                 # rpa_page_size_bytes = get_rpa_page_size_bytes(self.model_runner.mesh,
@@ -635,7 +635,7 @@ class TPUWorker(WorkerBase):
         else:
             self.step_counter += 1
             # With a connector, the scheduler expects output from all workers
-            # TODO(mrjunwan): Figure out if this is ok after https://github.com/vllm-project/vllm/pull/26866
+            # TODO: Figure out if this is ok after https://github.com/vllm-project/vllm/pull/26866
             if has_kv_transfer_group():
                 return output
             return output if self.is_driver_worker else None

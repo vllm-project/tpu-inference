@@ -192,7 +192,7 @@ class TPUReqMeta:
     # from the cache. For a save operation, this contains the new tokens
     # that have just been computed.
     token_ids: list[int]
-    # TODO(jcgu): rm full hbm block id list, it's not needed by the worker.
+    # TODO: rm full hbm block id list, it's not needed by the worker.
     # The full list of physical blocks corresponding to the `token_ids`.
     local_block_ids: list[int]
     # An optional `SaveSpec` object. If present, it instructs the worker to
@@ -473,7 +473,7 @@ class TPUOffloadConnector(KVConnectorBase_V1):
                                 "Fallback to default kv cache layout.")
             return None
 
-        # TODO(jcgu): mla is not supported yet.
+        # TODO: mla is not supported yet.
         use_mla = vllm_config.model_config.use_mla
         if use_mla:
             # which fallback to the default behavior.
@@ -813,7 +813,7 @@ class TPUOffloadConnectorScheduler():
                 n for n in ray.nodes() if device_str in n.get("Resources", {})
             ])
 
-        # TODO(dannawang): Pipeline Parallelism (PP) is not supported/tested for KV cache offloading yet.
+        # TODO: Pipeline Parallelism (PP) is not supported/tested for KV cache offloading yet.
         # Move or remove this note once PP mode is fully supported and verified.
         pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
         num_tp_workers = num_nodes // pp_size
@@ -824,7 +824,7 @@ class TPUOffloadConnectorScheduler():
 
     def _get_request_block_hashes(self, req: "Request") -> list[BlockHash]:
         # request's original block_hashes do not include the last partial block
-        # TODO(jcgu): add an option to use local token_processor
+        # TODO: add an option to use local token_processor
         return req.block_hashes
 
     def get_num_new_matched_tokens(
@@ -1130,7 +1130,7 @@ class TPUOffloadConnectorScheduler():
                         tracker.save_watermark = adjusted_num_total_tokens
 
         if is_finished and save_spec is None:
-            # TODO(jcgu): rm the no-op save, since save status has been updated
+            # TODO: rm the no-op save, since save status has been updated
             # through kv_connector_output.kv_connector_stats
             # For finished requests, there must be a no-op save to update the state in the worker side.
             # This is a "completion-only" signal because should_save is False.
@@ -1174,7 +1174,7 @@ class TPUOffloadConnectorScheduler():
             scheduler_output: SchedulerOutput) -> TPUOffloadConnectorMetadata:
         metadata = TPUOffloadConnectorMetadata()
 
-        # TODO(jcgu): should we delete phase_1 for finished_requests
+        # TODO: should we delete phase_1 for finished_requests
         # Phase 1: Handle and clean up finished requests
         logger.debug(
             f"Phase 1: Processing {len(scheduler_output.finished_req_ids)} finished requests."
@@ -1257,7 +1257,7 @@ class TPUOffloadConnectorScheduler():
             if req_id in self._request_trackers:
                 logger.debug(f"  - Resetting tracker of resumed req: {req_id}")
                 self._request_trackers.pop(req_id)
-            # TODO(jcgu): reduce duplicated info in request tracker
+            # TODO: reduce duplicated info in request tracker
             tracker = RequestTracker(
                 req_id=req_id,
                 prompt_len=len(request.prompt_token_ids),

@@ -175,7 +175,7 @@ class LlamaAttention(nnx.Module):
         # o: (T, N, H)
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
-            # TODO(kyuyeunk/jacobplatin): Enable w8a8 when VREG spill issue is resolved.
+            # TODO: Enable w8a8 when VREG spill issue is resolved.
             # q_scale = self._q_scale
             k_scale = self._k_scale
             v_scale = self._v_scale
@@ -285,7 +285,7 @@ class LlamaModel(nnx.Module):
                 dtype=dtype,
                 rng=rng,
                 mesh=mesh,
-                # TODO (jacobplatin): we should refactor this to pass a dtype (or config) directly
+                # TODO: we should refactor this to pass a dtype (or config) directly
                 kv_cache_dtype=vllm_config.cache_config.cache_dtype))
         if self.is_last_rank:
             self.norm = nnx.RMSNorm(

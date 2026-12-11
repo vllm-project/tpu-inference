@@ -530,7 +530,7 @@ class TestFp8FusedMoE:
         vllm_config = VllmConfig(model_config=ModelConfig(
             model="Qwen/Qwen3-0.6B-FP8", quantization="fp8"))
 
-        # TODO (jacobplatin): don't mock this out once support for
+        # TODO: don't mock this out once support for
         # FP8 lands officialy
         # quant_config = get_tpu_quantization_config(vllm_config)
         quant_config = Fp8Config(

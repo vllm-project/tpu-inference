@@ -491,7 +491,7 @@ def _mla_ragged_paged_attention_kernel(
     kv_lens_ref,  # [max_num_seqs]
     page_indices_ref,  # [max_num_seqs * pages_per_seq]
     cu_q_lens_ref,  # [max_num_seqs + 1]
-    # TODO(jevinjiang): merge these into one so we can save SMEM.
+    # TODO: merge these into one so we can save SMEM.
     distribution_ref,  # [3] (decode_end, prefill_end, mixed_end)
     sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
     bo_ids_ref,  # [4] (bo_sem_0_seq_idx, bo_sem_1_seq_idx, bo_sem_0_bo_idx, bo_sem_1_bo_idx)
@@ -634,7 +634,7 @@ def _mla_ragged_paged_attention_kernel(
                   lax.broadcasted_iota(jnp.int32, s.shape, 0) // num_q_heads)
         k_span = bkv_idx * bkv_sz + lax.broadcasted_iota(jnp.int32, s.shape, 1)
         mask = q_span < k_span
-        # TODO(jevinjiang, xiowei): reduce pages_per_seq based on sliding_window.
+        # TODO: reduce pages_per_seq based on sliding_window.
         if sliding_window is not None:
             mask = jnp.logical_or(mask, q_span - sliding_window >= k_span)
 
@@ -1094,7 +1094,7 @@ def mla_ragged_paged_attention(
     q_pe: jax.Array,  # [max_num_tokens, actual_num_q_heads, actual_r_dim]
     new_kv_c: jax.Array,  # [max_num_tokens, actual_lkv_dim]
     new_k_pe: jax.Array,  # [max_num_tokens, actual_r_dim]
-    # TODO(gpolovets): Explore separating out into lkv & pe KV caches.
+    # TODO: Explore separating out into lkv & pe KV caches.
     cache_kv: jax.
     Array,  # [total_num_pages, page_size_per_kv_packing, kv_packing, align_to(lkv_dim, 128)]
     kv_lens: jax.Array,  # i32[max_num_seqs]
@@ -1155,7 +1155,7 @@ def mla_ragged_paged_attention(
   Returns:
     The output of the attention.
   """
-    # TODO(chengjiyao): Support both autotuning table and heuristic logic to set
+    # TODO: Support both autotuning table and heuristic logic to set
     # these kernel block sizes
     if num_kv_pages_per_block is None or num_queries_per_block is None:
         raise ValueError(
@@ -1185,7 +1185,7 @@ def mla_ragged_paged_attention(
         debug_mode=debug_mode,
     )
 
-    # TODO(chengjiyao): fuse kv cache update into the kernel.
+    # TODO: fuse kv cache update into the kernel.
     cache_kv = update_kv_cache(
         new_kv_c,
         new_k_pe,
@@ -1285,7 +1285,7 @@ def mla_ragged_paged_attention(
 
     scalar_prefetches = (
         kv_lens,
-        # TODO(jevinjiang): can we use ragged page_indices to save some smem?
+        # TODO: can we use ragged page_indices to save some smem?
         page_indices,
         cu_q_lens,
         distribution,
@@ -1322,7 +1322,7 @@ def mla_ragged_paged_attention(
                 scratch_shapes=scratch_shapes,
             ),
             compiler_params=pltpu.CompilerParams(
-                # TODO(jevinjiang): since each sequence depends on the previous
+                # TODO: since each sequence depends on the previous
                 # one, we need some extra work to support Megacore mode.
                 dimension_semantics=("arbitrary", ),
                 vmem_limit_bytes=vmem_limit_bytes,
