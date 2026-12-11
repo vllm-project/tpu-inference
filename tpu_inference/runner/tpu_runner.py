@@ -48,8 +48,7 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 import tpu_inference.envs as envs
 from tpu_inference import utils as common_utils
 from tpu_inference.core.hybrid_coordinator import (
-    gdn_spec_scratch_slots_per_rank, passes_mamba_state_indices,
-    uses_gdn_spec_scratch)
+    gdn_spec_scratch_slots_per_rank, passes_mamba_state_indices)
 from tpu_inference.core.mamba_prefix_caching import \
     mamba_prefix_caching_enabled
 from tpu_inference.core.sched.utils import DEFAULT_MAX_DECODE_STEPS
@@ -1486,14 +1485,19 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
     def _wire_input_batch_mamba_state(self,
                                       kv_cache_config: KVCacheConfig) -> None:
         self.input_batch.has_mamba_layers = kv_cache_config.has_mamba_layers
-        if (kv_cache_config.has_mamba_layers
-                and uses_gdn_spec_scratch(self.vllm_config)):
-            num_spec_tokens = self.speculative_config.num_speculative_tokens
-            if self.input_batch.max_decode_tokens < num_spec_tokens + 1:
-                raise ValueError(
-                    "Speculative decoding with linear-attention (GDN/mamba) "
-                    "prefix caching requires USE_BATCHED_RPA_KERNEL=1 so "
-                    "verify windows run in the decode segment.")
+        num_spec_tokens = (self.speculative_config.num_speculative_tokens
+                           if self.speculative_config is not None else 0)
+        # GDN/mamba layers checkpoint one state per verify-window token only
+        # in the decode segment. Without USE_BATCHED_RPA_KERNEL=1 a window is
+        # a prefill segment: the layer stores the state after the whole
+        # window, rejected drafts included, and the next step resumes from it.
+        # That holds with and without mamba prefix caching.
+        if (kv_cache_config.has_mamba_layers and num_spec_tokens > 0
+                and self.input_batch.max_decode_tokens < num_spec_tokens + 1):
+            raise ValueError(
+                "Speculative decoding with linear-attention (GDN/mamba) "
+                "layers requires USE_BATCHED_RPA_KERNEL=1 so verify windows "
+                "run in the decode segment.")
         if self.kv_cache_manager.actual_mamba_num_blocks is not None:
             self.input_batch.init_mamba_pools(
                 self.kv_cache_manager.actual_mamba_num_blocks,
