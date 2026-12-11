@@ -32,6 +32,7 @@ trap 'docker kill "${NAME}" 2>/dev/null || true' EXIT INT TERM
 docker run \
   --name "${NAME}" \
   --privileged \
+  --net host \
   --shm-size=16G \
   --rm \
   -v "${HF_CACHE}":/tmp/hf_home \
