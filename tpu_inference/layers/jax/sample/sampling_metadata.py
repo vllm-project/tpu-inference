@@ -140,7 +140,8 @@ class TPUSupportedSamplingMetadata:
                                   DEFAULT_SAMPLING_PARAMS["top_p"])
 
         # Slice persistent device tensors to a fixed pre-compiled padded shape,
-        # and put the three with one batched transfer.
+        # and put the three with one device_array call (each array is still
+        # its own host-to-device transfer).
         temperature, top_p, top_k = device_array(
             mesh,
             (temp_tensor[:padded_num_reqs], top_p_tensor[:padded_num_reqs],

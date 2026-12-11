@@ -64,8 +64,8 @@ class UtilsTest(jtu.JaxTestCase):
         self.assertAllClose(result['a'], t1)
 
     def test_general_device_put_pytree_is_one_device_put(self):
-        """A host pytree goes to the devices with one jax.device_put (one
-        batched transfer), with the values and sharding of per-leaf puts."""
+        """A host pytree goes to the devices with one jax.device_put call,
+        with the values and sharding of per-leaf puts."""
         tree = (np.arange(64, dtype=np.float32).reshape(8, 8),
                 np.full((8, 4), 3,
                         dtype=np.int32), [np.ones((8, 2), dtype=np.float32)])
