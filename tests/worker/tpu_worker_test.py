@@ -547,6 +547,78 @@ class TestTPUWorker:
 
         assert available_mem == 1500 * 1024**3
 
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    def test_determine_available_memory_single_host_skips_gather(
+            self, mock_utils, mock_vllm_config):
+        """Single host: no cross-host gather."""
+        mock_utils.hbm_usage_bytes.return_value = [
+            (100 * 1024**3, 1000 * 1024**3), (200 * 1024**3, 1000 * 1024**3)
+        ]
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=['tpu:0', 'tpu:1'])
+
+        with patch("jax.process_count", return_value=1), patch(
+                "jax.experimental.multihost_utils.process_allgather"
+        ) as mock_allgather:
+            available_mem = worker.determine_available_memory()
+
+        mock_allgather.assert_not_called()
+        assert available_mem == 1500 * 1024**3
+
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    def test_determine_available_memory_multihost_other_host_exhausted(
+            self, mock_utils, mock_vllm_config):
+        """Multi-host: every host raises when another host has no budget."""
+        mock_utils.hbm_usage_bytes.return_value = [
+            (100 * 1024**3, 1000 * 1024**3), (200 * 1024**3, 1000 * 1024**3)
+        ]
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=['tpu:0', 'tpu:1'])
+        local_mib = 1500 * 1024
+
+        with patch("jax.process_count", return_value=2), patch(
+                "jax.experimental.multihost_utils.process_allgather",
+                return_value=np.array([local_mib, -5], dtype=np.int32)):
+            with pytest.raises(ValueError, match="Another host has no HBM"):
+                worker.determine_available_memory()
+
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    def test_determine_available_memory_multihost_local_exhausted_gathers(
+            self, mock_utils, mock_vllm_config):
+        """Multi-host: a host with no budget still joins the gather."""
+        # Used 1900 GiB against a 1800 GiB cap: -100 GiB free on this host.
+        mock_utils.hbm_usage_bytes.return_value = [
+            (950 * 1024**3, 1000 * 1024**3), (950 * 1024**3, 1000 * 1024**3)
+        ]
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=['tpu:0', 'tpu:1'])
+        local_mib = -100 * 1024
+        gathered = []
+
+        def fake_allgather(x):
+            gathered.append(x)
+            return np.array([local_mib, 1500 * 1024], dtype=np.int32)
+
+        with patch("jax.process_count", return_value=2), patch(
+                "jax.experimental.multihost_utils.process_allgather",
+                side_effect=fake_allgather):
+            with pytest.raises(ValueError, match="exceeds"):
+                worker.determine_available_memory()
+
+        # Joined the collective before raising, so the other hosts are not
+        # left blocked in process_allgather.
+        assert len(gathered) == 1
+        assert int(gathered[0]) == local_mib
+
     #
     # --- Core Logic Tests ---
     #
