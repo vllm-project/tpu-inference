@@ -231,7 +231,7 @@ class VllmCompressedTensorsW8A8Fp8(CompressedTensorsW8A8Fp8):
         weight_scale_jax = jax_view(layer.weight_scale)
 
         if self.is_static_input_scheme:
-            # TODO(kyuyeunk): Add kernel support for static quant
+            # TODO: Add kernel support for static quant
             input_scale = jax_view(layer.input_scale)
             dtype_info = jnp.finfo(weight_jax.dtype)
             maxval = float(dtype_info.max)
@@ -274,7 +274,7 @@ class VllmCompressedTensorsW8A8Fp8(CompressedTensorsW8A8Fp8):
             weight_scale_jax = jax_view(weight_scale)
 
             if self.is_static_input_scheme:
-                # TODO(kyuyeunk): Add kernel support for static quant
+                # TODO: Add kernel support for static quant
                 input_scale = jax_view(layer.input_scale)
                 dtype_info = jnp.finfo(weight_jax.dtype)
                 maxval = float(dtype_info.max)
@@ -288,7 +288,7 @@ class VllmCompressedTensorsW8A8Fp8(CompressedTensorsW8A8Fp8):
                     (((1, ), (0, )), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
-                # TODO(kyuyeunk): Investigate performance gain from merging scales.
+                # TODO: Investigate performance gain from merging scales.
                 # out *= weight_scale_jax
                 out *= weight_scale_jax * input_scale
                 out = out.astype(x_jax.dtype)

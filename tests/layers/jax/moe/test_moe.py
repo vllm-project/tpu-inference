@@ -103,7 +103,7 @@ class TestMoE(unittest.TestCase):
                 num_experts_per_tok=self.K,
                 expert_axis_name='model',
                 num_expert_parallelism=num_expert_parallelism,
-                # TODO (jacobplatin): we shouldn't hardcode this
+                # TODO: we shouldn't hardcode this
                 quant_config=UnquantizedConfig({}))
         return moe
 
