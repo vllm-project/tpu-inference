@@ -76,7 +76,9 @@ from tpu_inference.models.jax.jax_intermediate_tensor import \
     JaxIntermediateTensors
 from tpu_inference.runner import utils as runner_utils
 from tpu_inference.runner.compilation_manager import CompilationManager
-from tpu_inference.runner.decode_loop import TpuSamplingState, continue_decode
+from tpu_inference.runner.decode_loop import (TpuSamplingState,
+                                              continue_decode,
+                                              finished_rows_can_skip_kv)
 from tpu_inference.runner.input_batch import CachedRequestState, InputBatch
 from tpu_inference.runner.kv_cache_manager import KVCacheManager
 from tpu_inference.runner.kv_connector_model_runner_mixin import \
@@ -2141,6 +2143,8 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                  logprobs_mode=self.model_config.logprobs_mode,
                  continue_decode_eos_check_interval=self.
                  continue_decode_eos_check_interval,
+                 skip_finished_rows_kv=finished_rows_can_skip_kv(
+                     self.vllm_config, self.mesh),
              )
 
         if self.scheduler_config.async_scheduling:
