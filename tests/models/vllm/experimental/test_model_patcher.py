@@ -167,3 +167,49 @@ def test_patch_mm_model_fallback_ignores_stale_init_torchax_tensor():
         x_direct = torch_view(jnp.ones((2, hidden_size), dtype=jnp.float32))
         out_direct = jax_view(runner.vllm_model.vision_tower.encoder(x_direct))
     np.testing.assert_allclose(np.asarray(out_direct), 25.5, rtol=1e-5)
+
+
+def test_patch_mm_model_drops_unregistered_plain_tensor_attributes():
+    hidden_size = 4
+    vllm_model = _DummyVllmModel(hidden_size)
+    # Mirror RMSNorm(has_weight=False), which stores a plain CPU torch.Tensor
+    # attribute not in named_parameters() or named_buffers().
+    vllm_model.vision_tower.encoder.unregistered_weight = torch.ones(
+        hidden_size)
+    runner = _DummyRunner(vllm_model)
+    params_and_buffers = {
+        "vllm_model.vision_tower.encoder.proj.weight":
+        torch_view(jnp.full((hidden_size, hidden_size), 2.0,
+                            dtype=jnp.float32)),
+        "vllm_model.vision_tower.encoder.proj.bias":
+        torch_view(jnp.full((hidden_size, ), 0.5, dtype=jnp.float32)),
+        "vllm_model.vision_tower.encoder.scale":
+        torch_view(jnp.full((hidden_size, ), 3.0, dtype=jnp.float32)),
+    }
+    runner, params_and_buffers = patch_mm_model(
+        runner,
+        params_and_buffers,
+        jitted_mm_module_keys=["model.vision_tower.encoder"],
+        register_mm_module_custom_pytree_classes=[],
+    )
+    jitted_encoder = runner.vllm_model.vision_tower.encoder
+    assert "unregistered_weight" not in jitted_encoder.buffers
+    assert "unregistered_weight" not in jitted_encoder._buffer_targets
+
+    params_jax = jax_view(params_and_buffers)
+    adapter = _TorchaxEncoderModelAdapter(runner.vllm_model, runner,
+                                          params_jax)
+    x_torch = {
+        "pixel_values": torch.ones((2, hidden_size), dtype=torch.float32)
+    }
+    np.testing.assert_allclose(np.asarray(adapter.run_budget_forward(x_torch)),
+                               25.5,
+                               rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(
+        adapter.encoder_eager_forward(x_torch)),
+                               25.5,
+                               rtol=1e-5)
+    with torchax.default_env():
+        x_direct = torch_view(jnp.ones((2, hidden_size), dtype=jnp.float32))
+        out_direct = jax_view(jitted_encoder(x_direct))
+    np.testing.assert_allclose(np.asarray(out_direct), 25.5, rtol=1e-5)
