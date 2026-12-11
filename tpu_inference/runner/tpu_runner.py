@@ -510,7 +510,7 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
                     runner=self._runner,
                     scheduler_output=self._scheduler_output,
                     expert_indices_cpu=np.asarray(
-                        jax.device_get(self._expert_indices)),
+                        common_utils.safe_device_get(self._expert_indices)),
                     req_ids=self._model_runner_output.req_ids,
                     sampled_token_ids=valid_sampled_token_ids,
                     req_ids_dp=self._req_ids_dp,
@@ -779,9 +779,16 @@ def _routed_experts_step_entries(
     # from scheduler_output rather than req_state.num_computed_tokens, which
     # is already advanced on the async path but not on the sync path.
     chunk_start = {}
+    cached_reqs = scheduler_output.scheduled_cached_reqs
+    # Preempted requests are re-sent via scheduled_new_reqs (since vllm#63373;
+    # older versions listed them in scheduled_cached_reqs.resumed_req_ids).
+    # Marking truly new requests is a no-op because they have no in_decode
+    # state yet, while resumed requests clear their stale in_decode flag so
+    # recomputed rows are stored from chunk_start instead of emit_cursor.
+    resumed_reqs = set(getattr(cached_reqs, "resumed_req_ids", None) or ())
     for new_req in scheduler_output.scheduled_new_reqs:
         chunk_start[new_req.req_id] = new_req.num_computed_tokens
-    cached_reqs = scheduler_output.scheduled_cached_reqs
+        resumed_reqs.add(new_req.req_id)
     for i, rid in enumerate(cached_reqs.req_ids):
         chunk_start[rid] = cached_reqs.num_computed_tokens[i]
 
@@ -814,6 +821,7 @@ def _routed_experts_step_entries(
                     num_accepted=num_accepted,
                     block_ids=block_ids_by_req.get(req_id, []),
                     dp_rank=dp_rank,
+                    is_resumed=(req_id in resumed_reqs),
                 ))
     return entries
 
@@ -834,7 +842,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         self.attention_backend = create_attention_backend(
             attention_backend_name(vllm_config))
         self.model_config = vllm_config.model_config
-        # TODO(jevinjiang): override block size based on RPA v3.
+        # TODO: override block size based on RPA v3.
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
         self.load_config = vllm_config.load_config
@@ -1862,7 +1870,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                                                     self.vllm_config)
 
             # Return empty ModelRunnerOutput if there's no work to do.
-            # TODO(fhzhang): We rely on empty cycles to remove requests in input batch. Fix it to reduce overhead.
+            # TODO: We rely on empty cycles to remove requests in input batch. Fix it to reduce overhead.
             logger.debug(f"Nothing scheduled: {scheduler_output}!")
             # NOTE(pooyam): There is no guarantee that scheduler is not sending empty output: https://github.com/vllm-project/vllm/blob/7cfea0df390c154c1026f77d3682e2733ca4aca8/vllm/v1/engine/core.py#L275
             # Why they are not preventing that is not clear to me.
@@ -1876,7 +1884,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         if TPUModelRunner._can_use_continue_decode(self, scheduler_output):
             return self._execute_continue_decode(scheduler_output)
 
-        # TODO(pooyam): I guess we can remove returning sampling_metadata in `_prepare_inputs` after https://github.com/njhill/vllm/commit/b7433ca1a47732394b1bdea4099d98389515954b
+        # TODO: I guess we can remove returning sampling_metadata in `_prepare_inputs` after https://github.com/njhill/vllm/commit/b7433ca1a47732394b1bdea4099d98389515954b
         (
             input_ids,
             input_positions,
@@ -2587,7 +2595,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     runner=self,
                     scheduler_output=scheduler_output,
                     expert_indices_cpu=np.asarray(
-                        jax.device_get(expert_indices)),
+                        common_utils.safe_device_get(expert_indices)),
                     req_ids=req_ids,
                     sampled_token_ids=valid_sampled_token_ids,
                     req_ids_dp=req_ids_dp,
@@ -2609,7 +2617,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             if pcp_size > 1:
                 # Under PCP each shard holds a slice of the sequence, so the
                 # rows named by `local_indices` may live on another shard.
-                # TODO(wenxindong): Remove the all-gather.
+                # TODO: Remove the all-gather.
                 local_array = jax.lax.all_gather(
                     local_array,
                     ShardingAxisName.PREFILL_CONTEXT,

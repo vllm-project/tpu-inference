@@ -45,7 +45,7 @@ from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -258,7 +258,7 @@ def _scheduler_worker_process(
     hash_block_size: int,
     mm_registry: Any,
     include_finished_set: bool,
-    log_stats: bool,
+    collect_stats: bool,
     original_scheduler_cls: type,
 ):
     """Worker process that manages a single scheduler instance."""
@@ -288,7 +288,7 @@ def _scheduler_worker_process(
         "block_size": block_size,
         "mm_registry": mm_registry,
         "include_finished_set": include_finished_set,
-        "log_stats": log_stats,
+        "collect_stats": collect_stats,
     }
     if "hash_block_size" in sig.parameters:
         scheduler_kwargs["hash_block_size"] = hash_block_size
@@ -509,6 +509,39 @@ class DPSchedulerOutput(SchedulerOutput):
         self.req_ids_per_rank = req_ids_per_rank or {}
 
 
+def _merge_packed_logprobs(
+        engine_outputs: List[EngineCoreOutputs]) -> Optional[LogprobsLists]:
+    """Concatenate the ranks' `packed_logprobs` for their concatenated
+    `outputs`.
+
+    Each rank's batch indexes its own outputs: `cu_num_generated_tokens[i]` is
+    the first row of output `i`. In the merged batch every rank's starts are
+    offset by the rows already merged, and a rank without logprobs gives its
+    outputs no rows.
+    """
+    batches = [eo.packed_logprobs for eo in engine_outputs]
+    if all(batch is None for batch in batches):
+        return None
+    starts: List[int] = []
+    token_ids, logprobs, ranks = [], [], []
+    num_rows = 0
+    for engine_output, batch in zip(engine_outputs, batches):
+        num_outputs = len(engine_output.outputs)
+        if batch is None:
+            starts.extend([num_rows] * num_outputs)
+            continue
+        assert batch.cu_num_generated_tokens is not None
+        assert len(batch.cu_num_generated_tokens) == num_outputs
+        starts.extend(num_rows + start
+                      for start in batch.cu_num_generated_tokens)
+        token_ids.append(batch.logprob_token_ids)
+        logprobs.append(batch.logprobs)
+        ranks.append(batch.sampled_token_ranks)
+        num_rows += len(batch.logprobs)
+    return LogprobsLists(np.concatenate(token_ids), np.concatenate(logprobs),
+                         np.concatenate(ranks), starts)
+
+
 class DPScheduler(SchedulerInterface):
     """
     DPScheduler is used when DP size is >=2. Otherwise the default vLLM scheduler is used.
@@ -524,6 +557,9 @@ class DPScheduler(SchedulerInterface):
     For new requests:
     - If there is prefix cache hit, assigns request to the rank with the best hit
     - Otherwise, assigns request to the rank with the least total tokens
+    - A flush of several held requests queries the ranks once and routes
+      every request from that answer whenever this picks the same ranks as
+      routing them one at a time (see _can_route_flush_locally)
 
     Once a DP rank is assigned to a request, it remains fixed for the request's lifetime.
     A request will be freed from its assigned rank when it is completed or preempted.
@@ -531,7 +567,8 @@ class DPScheduler(SchedulerInterface):
 
     class RoutingPolicy(str, Enum):
         """How new requests are assigned to DP ranks (envs.DP_SCHED_ROUTING)."""
-        # Query every rank's load per request and pick the least loaded.
+        # Query every rank's load and pick the least loaded rank, per request
+        # (once per flush of held requests where that is exact).
         LEAST_LOADED = "least_loaded"
         # Cycle through the ranks with no per-request rank queries.
         ROUND_ROBIN = "round_robin"
@@ -545,12 +582,12 @@ class DPScheduler(SchedulerInterface):
         hash_block_size: int = None,
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         include_finished_set: bool = False,
-        log_stats: bool = False,
+        collect_stats: bool = False,
     ) -> None:
         self.vllm_config = vllm_config
         self.block_size = block_size
         self.hash_block_size = hash_block_size if hash_block_size is not None else block_size
-        self.log_stats = log_stats
+        self.collect_stats = collect_stats
         self.connector = None
         self.ec_connector = None
         self.structured_output_manager = structured_output_manager
@@ -579,10 +616,12 @@ class DPScheduler(SchedulerInterface):
         self._routing_policy = self.RoutingPolicy(
             envs.DP_SCHED_ROUTING.lower())
         self._round_robin_next_rank: int = 0
-        # Round-robin requests that are routed (in assigned_dp_rank) but
-        # not sent yet. _send_command() sends them first, one ADD_REQUESTS
-        # per rank, so each rank gets the same commands in the same order
-        # as with one ADD_REQUEST round trip per request.
+        # Requests that are routed (in assigned_dp_rank) but not sent yet:
+        # round-robin requests until the next command (_send_command() sends
+        # them first), and a flush routed by _route_flush_locally() until it
+        # ends. They go out as one ADD_REQUESTS per rank, so each rank gets
+        # the same requests in the same order as with one ADD_REQUEST round
+        # trip per request.
         self._unsent_requests: Dict[int, List[Request]] = defaultdict(list)
         self._last_dp_balance_log_time: float = 0.0
 
@@ -651,7 +690,7 @@ class DPScheduler(SchedulerInterface):
                     hash_block_size=self.hash_block_size,
                     mm_registry=mm_registry,
                     include_finished_set=include_finished_set,
-                    log_stats=log_stats,
+                    collect_stats=collect_stats,
                     original_scheduler_cls=original_scheduler_cls,
                 )
                 if self._start_method == "spawn":
@@ -889,46 +928,69 @@ class DPScheduler(SchedulerInterface):
                 rank, SchedulerCommand.GET_MIN_REMAINING_OUTPUT)
         return result
 
-    def _find_best_rank_for_request(self, request: Request) -> int:
+    def _query_rank_loads(
+        self,
+        probe_request: Optional[Request] = None,
+    ) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int], Dict[int, int]]:
+        """Query every rank for what the least-loaded picker reads.
+
+        Returns per-rank (cached, pending, inflight, min_remaining): the
+        tokens of `probe_request` cached on the rank (0 without a probe
+        request), the rank's pending prefill tokens, its in-flight (running +
+        waiting) requests and the min remaining output of its running ones.
+        """
+        # Send every query first, then collect, so ranks answer in parallel.
+        for rank in range(self.dp_size):
+            if probe_request is not None:
+                self._send_command(rank,
+                                   SchedulerCommand.PROBE_COMPUTED_BLOCKS,
+                                   probe_request)
+            self._send_command(rank,
+                               SchedulerCommand.GET_PENDING_PREFILL_TOKENS)
+            self._send_command(rank, SchedulerCommand.GET_REQUEST_COUNTS)
+            self._send_command(rank, SchedulerCommand.GET_MIN_REMAINING_OUTPUT)
+
+        cached: Dict[int, int] = {}
+        pending: Dict[int, int] = {}
+        inflight: Dict[int, int] = {}
+        min_remaining: Dict[int, int] = {}
+        for rank in range(self.dp_size):
+            cached[rank] = 0
+            if probe_request is not None:
+                cached[rank] = self._get_result(
+                    rank, SchedulerCommand.PROBE_COMPUTED_BLOCKS)
+            pending[rank] = self._get_result(
+                rank, SchedulerCommand.GET_PENDING_PREFILL_TOKENS)
+            running, waiting = self._get_result(
+                rank, SchedulerCommand.GET_REQUEST_COUNTS)
+            inflight[rank] = running + waiting
+            min_remaining[rank] = self._get_result(
+                rank, SchedulerCommand.GET_MIN_REMAINING_OUTPUT)
+        return cached, pending, inflight, min_remaining
+
+    def _least_loaded_rank(self, num_tokens: int, cached: Dict[int, int],
+                           pending: Dict[int, int], inflight: Dict[int, int],
+                           min_remaining: Dict[int, int]) -> int:
         """Pick the rank minimising the resulting maximum load.
 
         Ties on load with fewest in-flight requests, then the rank whose
         running request is closest to its max_tokens (so most likely to free
         a slot soonest).
         """
-        enable_cache = self.vllm_config.cache_config.enable_prefix_caching
-
-        # Send every query first, then collect, so ranks answer in parallel.
-        for rank in range(self.dp_size):
-            if enable_cache:
-                self._send_command(rank,
-                                   SchedulerCommand.PROBE_COMPUTED_BLOCKS,
-                                   request)
-            self._send_command(rank,
-                               SchedulerCommand.GET_PENDING_PREFILL_TOKENS)
-            self._send_command(rank, SchedulerCommand.GET_REQUEST_COUNTS)
-            self._send_command(rank, SchedulerCommand.GET_MIN_REMAINING_OUTPUT)
-
-        num_tokens = request.num_tokens
-        loads: Dict[int, int] = {}
-        inflight: Dict[int, int] = {}
-        min_remaining: Dict[int, int] = {}
-        for rank in range(self.dp_size):
-            cached = 0
-            if enable_cache:
-                cached = self._get_result(
-                    rank, SchedulerCommand.PROBE_COMPUTED_BLOCKS)
-            pending = self._get_result(
-                rank, SchedulerCommand.GET_PENDING_PREFILL_TOKENS)
-            running, waiting = self._get_result(
-                rank, SchedulerCommand.GET_REQUEST_COUNTS)
-            loads[rank] = pending + max(0, num_tokens - cached)
-            inflight[rank] = running + waiting
-            min_remaining[rank] = self._get_result(
-                rank, SchedulerCommand.GET_MIN_REMAINING_OUTPUT)
-
+        loads = {
+            rank: pending[rank] + max(0, num_tokens - cached[rank])
+            for rank in range(self.dp_size)
+        }
         return min(range(self.dp_size),
                    key=lambda r: (loads[r], inflight[r], min_remaining[r]))
+
+    def _find_best_rank_for_request(self, request: Request) -> int:
+        """Query every rank and pick the least loaded one for `request`."""
+        enable_cache = self.vllm_config.cache_config.enable_prefix_caching
+        cached, pending, inflight, min_remaining = self._query_rank_loads(
+            request if enable_cache else None)
+        return self._least_loaded_rank(request.num_tokens, cached, pending,
+                                       inflight, min_remaining)
 
     def add_request(self, request: Request) -> None:
         """
@@ -975,7 +1037,7 @@ class DPScheduler(SchedulerInterface):
         self._get_result(rank, SchedulerCommand.ADD_REQUEST)
 
     def _send_unsent_requests(self) -> None:
-        """Send held round-robin requests as one ADD_REQUESTS message per rank.
+        """Send held requests as one ADD_REQUESTS message per rank.
 
         Sends to all ranks before reading acks so workers unpickle in parallel.
         """
@@ -1004,8 +1066,90 @@ class DPScheduler(SchedulerInterface):
         pending = self._pending_new_requests
         self._pending_new_requests = []
         self._batch_prefill_last_flush = time()
+        if len(pending) > 1 and self._can_route_flush_locally(pending):
+            self._route_flush_locally(pending)
+            return
         for req in pending:
             self._route_and_forward_request(req)
+
+    def _can_route_flush_locally(self, requests: List[Request]) -> bool:
+        """Whether _route_flush_locally() picks the same rank for each of
+        `requests` as routing them one at a time would.
+
+        Routed one at a time, the only command that changes a rank's state
+        between two picks is the ADD_REQUEST of the first request, and of
+        what the picker reads it can only change the rank's pending prefill
+        tokens and in-flight count (min remaining output reads `running`,
+        which add_request does not touch). _route_flush_locally() applies
+        that change to its copy of the loads, which is exact when the rank's
+        vLLM Scheduler.add_request queues the request in `waiting` (see
+        _queued_in_waiting). Otherwise the flush keeps the per-request
+        picker, which reads each rank's actual state.
+        """
+        if self._routing_policy != self.RoutingPolicy.LEAST_LOADED:
+            # Round robin reads no rank state, so there is nothing to save.
+            return False
+        if self.vllm_config.cache_config.enable_prefix_caching:
+            # The load subtracts the request's prefix cached on each rank,
+            # which only a per-request probe of the rank's KV cache tells.
+            return False
+        if self.vllm_config.kv_transfer_config is not None:
+            # The rank's KV connector sees each new request before it is
+            # queued and may have it queued outside `waiting`
+            # (async_kv_waiting), which the queries do not read.
+            return False
+        return all(self._queued_in_waiting(request) for request in requests)
+
+    @staticmethod
+    def _queued_in_waiting(request: Request) -> bool:
+        """Whether vLLM's Scheduler.add_request, without a KV connector,
+        queues `request` as a new request in `waiting`.
+
+        That is every request as Request() creates it: no computed tokens,
+        and WAITING, or WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR (only also
+        marked deferred). A request holding KV blocks (computed tokens or
+        WAITING_FOR_REMOTE_KVS) goes to kv_holding_waiting instead, which the
+        queries do not read.
+
+        A resumable (streaming input) request is queued the same way, but a
+        later input chunk reuses its request id, and a rank holding that
+        session adds the chunk to the session instead of queueing it. Such a
+        chunk can be held in the same flush as the session's first chunk, so
+        resumable requests keep the per-request picker.
+        """
+        return (not request.resumable and request.num_computed_tokens == 0
+                and request.status
+                in (RequestStatus.WAITING,
+                    RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR))
+
+    def _route_flush_locally(self, requests: List[Request]) -> None:
+        """Route a flush with one query of every rank instead of one per
+        request, and add its requests with one ADD_REQUESTS per rank.
+
+        Each request gets the rank the per-request picker would choose: the
+        loads read once are updated after each request exactly as its rank's
+        Scheduler.add_request changes them (see _can_route_flush_locally),
+        and the decision is the picker's own (_least_loaded_rank).
+
+        No rank state is read after the query, so the adds need not wait for
+        each other: every rank gets its requests in flush order as one
+        ADD_REQUESTS, which the worker adds one by one as it would separate
+        ADD_REQUESTs, and every ack is read before returning. If a rank
+        fails to add a request, its later requests are not added and the
+        error is raised once every rank's ack is read; one at a time, the
+        flush would instead stop at that request. Either way the error
+        propagates to the caller.
+        """
+        cached, pending, inflight, min_remaining = self._query_rank_loads()
+        for request in requests:
+            rank = self._least_loaded_rank(request.num_tokens, cached, pending,
+                                           inflight, min_remaining)
+            self.assigned_dp_rank[request.request_id] = rank
+            self._unsent_requests[rank].append(request)
+            # The rank will queue the request in `waiting`.
+            pending[rank] += request.num_prompt_tokens
+            inflight[rank] += 1
+        self._send_unsent_requests()
 
     def _count_idle_ranks(self) -> int:
         """Number of idle ranks reported in most recent schedule"""
@@ -1273,7 +1417,7 @@ class DPScheduler(SchedulerInterface):
         total_waiting_reqs: int,
     ) -> None:
         """Log per-rank request distribution and KV cache usage to detect DP imbalance."""
-        if self.dp_size <= 1 or not self.log_stats:
+        if self.dp_size <= 1 or not self.collect_stats:
             return
 
         now = time()
@@ -1509,6 +1653,10 @@ class DPScheduler(SchedulerInterface):
             combined_output.engine_index = engine_outputs[0].engine_index
             combined_output.outputs = outputs
             combined_output.finished_requests = finished_requests
+            # Sample logprobs ride on the batch, not on each output, since
+            # vllm-project/vllm#67506; merge them in the same output order.
+            combined_output.packed_logprobs = _merge_packed_logprobs(
+                engine_outputs)
             # Attach combined stats to only the first client output
             # (matching the base scheduler behavior)
             if not stats_attached and combined_stats is not None:
@@ -1758,7 +1906,7 @@ class DPScheduler(SchedulerInterface):
                    spec_decoding_stats=None,
                    kv_connector_stats=None) -> Optional[SchedulerStats]:
         """Combine stats from all DP rank schedulers."""
-        if not self.log_stats:
+        if not self.collect_stats:
             return None
 
         # Aggregate stats from all schedulers

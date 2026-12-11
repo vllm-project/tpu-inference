@@ -31,7 +31,7 @@ def dense_moe_fwd(weights: UnfusedMoEWeights, x_TD: Float,
                   mesh: Mesh) -> jax.Array:
     """Forward pass of the dense Moe layer where we don't pre-apply the weights.
 
-    TODO (jacobplatin): we probably want to support quantization at some point.
+    TODO: we probably want to support quantization at some point.
 
     Args:
         weights: The weights of the dense Moe layer.
@@ -71,7 +71,7 @@ def dense_moe_fwd_preapply_router_weights(weights: UnfusedMoEWeights,
     """
     Forward pass of the dense Moe layer where we pre-apply the weights.
 
-    TODO (jacobplatin): we probably want to support quantization at some point.
+    TODO: we probably want to support quantization at some point.
 
     Args:
         weights: The weights of the dense Moe layer.
@@ -115,7 +115,7 @@ def dense_moe_func(weights: UnfusedMoEWeights, x_TD: jax.Array,
     Forward pass of the dense MoE layer.  This is a naive implementation
     and thus should not be used in production.
 
-    TODO (jacobplatin): we probably want to support quantization at some point.
+    TODO: we probably want to support quantization at some point.
 
     Args:
         weights: The weights of the dense Moe layer.

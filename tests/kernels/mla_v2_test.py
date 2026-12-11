@@ -362,7 +362,7 @@ class MlaRaggedPagedAttentionTestBase(jtu.JaxTestCase):
         self.assertEqual(expected_out.dtype, q_dtype)
         self.assertEqual(expected_updated_kv.dtype, kv_dtype)
 
-        # TODO(miliu): Need a more sophiscated checker here to only check valid
+        # TODO: Need a more sophiscated checker here to only check valid
         # entries.
         mask = np.zeros_like(expected_updated_kv, dtype=np.bool_)
         pages_per_seq = cdiv(max_kv_len, page_size)
@@ -397,7 +397,7 @@ class MlaRaggedPagedAttentionTestBase(jtu.JaxTestCase):
             err_msg="Updated KV cache mismatch",
         )
 
-        # TODO(miliu): Lower tolerance here or find a better metric for comparison.
+        # TODO: Lower tolerance here or find a better metric for comparison.
         self.assertAllClose(expected_out, kernel_out, atol=0.1, rtol=0.2)
 
 
