@@ -403,7 +403,7 @@ def get_tuned_block_sizes(
     assert 0 < top_k <= num_experts
     assert 0 < t_packing <= 8
     assert 0 < w_packing <= 8
-    # TODO(b/467431118): currently we just use manual tuned block sizes for some
+    # TODO: currently we just use manual tuned block sizes for some
     # specific models.
     hidden_size = align_to(hidden_size, 256)
     intermediate_size = align_to(intermediate_size, 256)

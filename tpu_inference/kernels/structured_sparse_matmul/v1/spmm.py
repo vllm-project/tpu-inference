@@ -599,7 +599,7 @@ def _structured_spmm(
             lhs_tile, rhs_tile = mat_tile, decompressed_tile
         else:
             lhs_tile, rhs_tile = decompressed_tile, mat_tile
-        # TODO(b/332970531): support arbitrary shape matmul for packed type.
+        # TODO: support arbitrary shape matmul for packed type.
         packing = 4 // lhs_tile.dtype.itemsize
         if packing > 1 and lhs_tile.shape[0] % (8 * packing) != 0:
             lhs_tile = lhs_tile.astype(acc_dtype)

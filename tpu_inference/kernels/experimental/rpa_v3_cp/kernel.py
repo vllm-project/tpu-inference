@@ -2616,7 +2616,7 @@ def ragged_paged_attention(
                         if b is not None else None for b in hbms
                     ])
         else:
-            # TODO(b/494285697): v6 has issues with pinning aliased memory.
+            # TODO: v6 has issues with pinning aliased memory.
             def run(scalar_prefetches, hbms):
                 return kernel(*scalar_prefetches, *hbms)
 

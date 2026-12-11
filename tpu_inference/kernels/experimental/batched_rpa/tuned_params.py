@@ -304,7 +304,7 @@ def calculate_block_sizes(
         # assumes the loop exited on the VMEM budget, so a cap in the loop
         # condition would roll back a step that was never taken. Caps must be
         # multiples of bkv_stride to keep KV tiles page-aligned. bq and bkv are
-        # capped independently (see configs.SFS_PREFILL_MAX_*).
+        # capped independently (see configs.TPU_8I_PREFILL_MAX_*).
         if max_bkv_sz is not None and bkv_sz > max_bkv_sz:
             bkv_sz = max_bkv_sz
             if fixed_bq_sz is None:
@@ -320,9 +320,9 @@ def calculate_block_sizes(
         # Step 2b: Step 2 grows bq and bkv together, so when bq hits the VMEM limit
         # bkv stops too. With many q heads per chip (e.g. Qwen3-32B at TP=2, 32 q
         # heads) that happens at 256, while a larger bkv still fits. Keep growing
-        # bkv alone, up to a cap, while it fits. The cap is the measured GFC
+        # bkv alone, up to a cap, while it fits. The cap is the measured TPU v7x
         # optimum (512), further bounded by the chip's precision-aware cap when
-        # one is set (see configs.SFS_PREFILL_MAX_*).
+        # one is set (see configs.TPU_8I_PREFILL_MAX_*).
         if fixed_bq_sz is None:
             step2b_max_bkv_sz = 512
             if max_bkv_sz is not None:
@@ -350,7 +350,7 @@ def calculate_block_sizes(
             is_8bit = serve_cfgs.matmuls_are_8bit
 
             match tpu_info.generation:
-                case 8 if configs.is_sfs(tpu_info):
+                case 8 if configs.is_tpu_8i(tpu_info):
                     threshold = 800
                 case 7:
                     threshold = 1500
