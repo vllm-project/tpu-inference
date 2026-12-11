@@ -16,6 +16,7 @@ import jax
 import pytest
 import torch
 import torchax
+from vllm.lora.layers import LoRAMapping
 
 from tpu_inference.lora.torch_punica_tpu import PunicaWrapperTPU
 
@@ -123,3 +124,30 @@ def test_add_lora_logits():
             expected[i] += torch.matmul(lora_b, buffer)
 
         torch.testing.assert_close(actual, expected, atol=5e-1, rtol=1e-2)
+
+
+@torch.inference_mode()
+def test_update_metadata():
+    max_loras = 4
+    with torchax.default_env(), jax.default_device(jax.devices("tpu")[0]):
+        wrapper = PunicaWrapperTPU(max_num_batched_tokens=32,
+                                   max_batches=16,
+                                   device="jax")
+        mapping = LoRAMapping(index_mapping=[1, 0, 2, 1],
+                              prompt_mapping=[1, 0, 2],
+                              is_prefill=True)
+        lora_index_to_id = [None, 2, 1, None]
+
+        wrapper.update_metadata(mapping,
+                                lora_index_to_id,
+                                max_loras,
+                                vocab_size=512)
+
+        assert wrapper.indices_len == [4, 8, 8, 4]
+        assert wrapper._token_lora_indices[:4].to("cpu").tolist() == [
+            2, -1, 1, 2
+        ]
+        assert wrapper._embeddings_indices[:4].to("cpu").tolist() == [
+            2, 0, 1, 2
+        ]
+        assert wrapper._sampler_indices[:3].to("cpu").tolist() == [2, -1, 1]
