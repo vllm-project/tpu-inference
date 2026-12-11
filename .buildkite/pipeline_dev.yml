@@ -13,31 +13,19 @@
 # limitations under the License.
 
 # DEV ONLY - DO NOT MERGE.
-# Smoke test of the published PyPI wheel vllm-tpu==0.35.0rc1 on a TPU:
-# a clean python:3.12 container (no repo source, no CI image), `pip install`
-# from pypi.org, the quickstart "Verify Installation" check, then
-# `vllm serve` with a small model and one completion request.
+# Experiment: the PyPI wheel smoke test (vllm-tpu==0.35.0rc1, install from
+# pypi.org, verify, vllm serve, one completion, vllm bench serve) on tpu7x
+# with --tensor-parallel-size 1, which pipeline_dev.yml's demo steps call
+# unsupported on tpu7x.
 
 steps:
 
-  - label: "tpu6e [dev] PyPI wheel smoke test vllm-tpu==0.35.0rc1"
-    key: tpu6e_dev_pypi_smoke
+  - label: "tpu7x [dev] PyPI wheel smoke test vllm-tpu==0.35.0rc1 tp=1"
+    key: tpu7x_dev_pypi_smoke_tp1
     timeout_in_minutes: 60
     env:
       PYPI_VERSION: "0.35.0rc1"
       SMOKE_TP: "1"
-    agents:
-      queue: tpu_v6e_queue
-    commands:
-      - bash .buildkite/scripts/dev_pypi_smoke_host.sh
-
-  - label: "tpu7x [dev] PyPI wheel smoke test vllm-tpu==0.35.0rc1"
-    key: tpu7x_dev_pypi_smoke
-    timeout_in_minutes: 60
-    env:
-      PYPI_VERSION: "0.35.0rc1"
-      # tp=1 is not supported on tpu7x (see the demo steps of pipeline_dev.yml).
-      SMOKE_TP: "2"
     agents:
       queue: tpu_v7x_2_queue
     commands:
