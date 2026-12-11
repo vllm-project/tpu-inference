@@ -1154,7 +1154,7 @@ def _mla_ragged_paged_attention_kernel(
 
                 loop_sz = unsigned_floor_div(aligned_new_kv_len_size, 128)
 
-                # TODO(kimjaehong) : Do we have to consider copy_sz?
+                # TODO: Do we have to consider copy_sz?
                 def copy_partial(new_kv_idx, new_kv_start, bkv_idx, bkv_start):
                     new_kvc_idx = new_kv_start_idx + new_kv_idx * 128
                     debug_print(

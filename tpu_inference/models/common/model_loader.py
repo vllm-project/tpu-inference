@@ -326,7 +326,7 @@ def _not_support(*args, **kwargs):
     raise NotImplementedError("The action on this path is not supported yet.")
 
 
-# TODO(pooyam): We need to refactor this. This is returning a bunch of functions that do not work with all models and this is not very easy to see from the code.
+# TODO: We need to refactor this. This is returning a bunch of functions that do not work with all models and this is not very easy to see from the code.
 def get_flax_model(
     vllm_config: VllmConfig,
     rng: jax.Array,
@@ -559,7 +559,7 @@ def get_flax_model(
                                         modality=modality,
                                         **kwargs)
     else:
-        # TODO(kwang3939): implement SupportsEncoderCudaGraph for Qwen2.5-VL and enforce
+        # TODO: implement SupportsEncoderCudaGraph for Qwen2.5-VL and enforce
         # all JAX multimodal models to go through MMEncoderJITManager.
         embed_multimodal_fn = run_embed_multimodal
 

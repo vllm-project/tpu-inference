@@ -254,7 +254,7 @@ def calculate_block_sizes(
         bkv_default = mxu_column_size
         if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
             # SEQ-ALONG-LANE does not support intra-page DMA offset.
-            # TODO(kyuyeunk): Reduce granularity to lane size.
+            # TODO: Reduce granularity to lane size.
             bkv_default = utils.align_to(bkv_default, serve_cfgs.page_size)
         bkv_sz = bkv_stride = bkv_default
         if fixed_bq_sz is None:

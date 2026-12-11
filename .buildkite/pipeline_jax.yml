@@ -540,8 +540,8 @@ steps:
           TPU_VERSION: "${TPU_VERSION:-tpu6e}"
         agents:
           queue: ${TPU_QUEUE_MULTI:-tpu_v6e_8_queue}
-        # TODO (jacobplatin): we should remove the limit when perf improvements are made
-        # TODO (jacobplatin): the flex threshold is low, but the strict threshold should be
+        # TODO: we should remove the limit when perf improvements are made
+        # TODO: the flex threshold is low, but the strict threshold should be
         # high enough to still make this test useful and representative
         if: '"${TPU_VERSION:-tpu6e}" == "tpu7x"'
         commands:
@@ -556,8 +556,8 @@ steps:
         agents:
           queue: ${TPU_QUEUE_MULTI:-tpu_v6e_8_queue}
         if: build.env("NIGHTLY") == "1" && "${TPU_VERSION:-tpu6e}" == "tpu7x"
-        # TODO (jacobplatin): we should remove the prompt limit when perf improvements are made
-        # TODO (jacobplatin): the limits here are quite low and they should also be increased
+        # TODO: we should remove the prompt limit when perf improvements are made
+        # TODO: the limits here are quite low and they should also be increased
         # once perf improvements are made
         commands:
           - |
@@ -571,8 +571,8 @@ steps:
           TPU_VERSION: "${TPU_VERSION:-tpu6e}"
         agents:
           queue: ${TPU_QUEUE_MULTI:-tpu_v6e_8_queue}
-        # TODO (jacobplatin): we should remove the prompt limit when perf improvements are made
-        # TODO (jacobplatin): the limits here are quite low and they should also be increased
+        # TODO: we should remove the prompt limit when perf improvements are made
+        # TODO: the limits here are quite low and they should also be increased
         # once perf improvements are made
         if: '"${TPU_VERSION:-tpu6e}" == "tpu7x"'
         commands:

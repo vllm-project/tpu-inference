@@ -123,7 +123,7 @@ class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
             attention_metadata,
         )
 
-        # TODO(ranlihao): Check if this residual connection is correct.
+        # TODO: Check if this residual connection is correct.
         hidden_states = attn_output + residual
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
@@ -153,7 +153,7 @@ class Eagle3LlamaModel(nnx.Module):
                 dtype=dtype,
                 rng=rng,
                 mesh=mesh,
-                # TODO (jacobplatin): we should refactor this to pass a dtype (or config) directly
+                # TODO: we should refactor this to pass a dtype (or config) directly
                 kv_cache_dtype=vllm_config.cache_config.cache_dtype)
         ])
 
