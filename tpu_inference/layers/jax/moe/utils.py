@@ -223,7 +223,7 @@ def gmm_fn(inputs, kernel, group_sizes, tile_size, moe_backend, dtype,
         tk = round_up_to_multiple_of_128_within_limit(k, 2048)
         tn = round_up_to_multiple_of_128_within_limit(n, 2048)
 
-        # TODO (jacobplatin/bzgoogle): replace this with the DS-specific megablox
+        # TODO: replace this with the DS-specific megablox
         output = megablox_gmm(lhs=inputs,
                               rhs=kernel_qvalue,
                               rhs_scale=kernel_scale,

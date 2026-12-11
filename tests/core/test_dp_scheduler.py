@@ -37,6 +37,7 @@ from vllm.v1.core.sched.output import (CachedRequestData, GrammarOutput,
 from vllm.v1.core.sched.request_queue import (SchedulingPolicy,
                                               create_request_queue)
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.stats import (PrefixCacheStats, SchedulerIterationDetails,
                                    SchedulerStats)
@@ -2163,6 +2164,68 @@ class TestDPScheduler:
         # num_scheduled_tokens should remain 100 for prefill, not overwritten with len(sampled_token_ids) == 1
         assert scheduler_output.num_scheduled_tokens["req1"] == 100
 
+    def test_update_from_output_merges_ranks_packed_logprobs(
+        self,
+        mock_vllm_config,
+        mock_kv_cache_config,
+        mock_structured_output_manager,
+    ):
+        """The combined output for a client carries every rank's sample
+        logprobs, aligned with the combined outputs."""
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager)
+        scheduler_output = MagicMock(spec=DPSchedulerOutput)
+        scheduler_output.num_scheduled_tokens = {"a": 1, "b": 1, "c": 1}
+        scheduler_output.req_ids_per_rank = {0: ["a"], 1: ["b", "c"]}
+        scheduler_output.finished_req_ids = []
+        scheduler_output.scheduled_cached_reqs = MagicMock(
+            req_ids=[], num_output_tokens=[])
+        scheduler.cached_schedulers_output.append(scheduler_output)
+
+        model_runner_output = ModelRunnerOutput(
+            req_ids=["a", "b", "c"],
+            sampled_token_ids=[[1], [2], [3]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=None,
+            num_nans_in_logits=None,
+            kv_connector_output=None,
+        )
+
+        def batch(token_ids, starts):
+            ids = np.array(token_ids).reshape(-1, 1)
+            return LogprobsLists(ids, ids.astype(np.float32),
+                                 np.zeros(len(token_ids), np.int64), starts)
+
+        # Both ranks answer client 0. Rank 0's output "a" has one row; rank
+        # 1's "b" has two (spec decode) and "c" one.
+        rank_results = {
+            0: {
+                0:
+                EngineCoreOutputs(outputs=["a"],
+                                  packed_logprobs=batch([10], [0]))
+            },
+            1: {
+                0:
+                EngineCoreOutputs(outputs=["b", "c"],
+                                  packed_logprobs=batch([20, 21, 30], [0, 2]))
+            },
+        }
+        with patch.object(scheduler, '_send_command'):
+            with patch.object(scheduler,
+                              '_collect_results_unordered',
+                              return_value=rank_results):
+                result = scheduler.update_from_output(scheduler_output,
+                                                      model_runner_output)
+
+        combined = result[0]
+        assert combined.outputs == ["a", "b", "c"]
+        assert combined.packed_logprobs is not None
+        for output_idx, rows in enumerate([[10], [20, 21], [30]]):
+            sliced = combined.packed_logprobs.slice_request(output_idx)
+            np.testing.assert_array_equal(sliced.logprob_token_ids[:, 0], rows)
+
     def test_init_detaches_unpicklable_compiled_state_during_worker_spawn(
         self,
         mock_kv_cache_config,
@@ -2608,7 +2671,7 @@ def _rank_scheduler_cls(base, running=(), connector=None):
             self.scheduler_config = SimpleNamespace(
                 max_num_inflight_kv_loads=1, max_async_kv_loads_per_step=None)
             self.spec_decode_metrics_level = "none"
-            self.log_stats = False
+            self.collect_stats = False
 
     return _RankScheduler
 
@@ -2721,6 +2784,55 @@ class TestLocalLoadUpdateMatchesVllm:
         # Adding `request` leaves every answer unchanged, while the local
         # update would add its prompt and one waiting request.
         assert loads[-1] == loads[-2]
+
+
+class TestMergePackedLogprobs:
+    """DPScheduler.update_from_output merges the ranks' packed_logprobs."""
+
+    @staticmethod
+    def _batch(num_rows, starts, base):
+        # Row r holds token id base + r so rows can be traced after merging.
+        ids = np.arange(base, base + num_rows).reshape(-1, 1)
+        return LogprobsLists(ids,
+                             ids.astype(np.float32) / 10,
+                             np.arange(base, base + num_rows), starts)
+
+    @staticmethod
+    def _engine_output(num_outputs, packed_logprobs):
+        return SimpleNamespace(outputs=[object()] * num_outputs,
+                               packed_logprobs=packed_logprobs)
+
+    def test_no_rank_has_logprobs(self):
+        merge = dp_scheduler_module._merge_packed_logprobs
+        assert merge(
+            [self._engine_output(2, None),
+             self._engine_output(1, None)]) is None
+
+    def test_offsets_each_rank_by_rows_already_merged(self):
+        merge = dp_scheduler_module._merge_packed_logprobs
+        # Rank 0: two outputs, one row each. Rank 1 has no logprobs. Rank 2:
+        # three outputs; the first has two rows (spec decode), the second
+        # none.
+        rank0 = self._batch(2, [0, 1], base=100)
+        rank2 = self._batch(3, [0, 2, 2], base=200)
+        merged = merge([
+            self._engine_output(2, rank0),
+            self._engine_output(1, None),
+            self._engine_output(3, rank2),
+        ])
+
+        assert merged.cu_num_generated_tokens == [0, 1, 2, 2, 4, 4]
+        np.testing.assert_array_equal(merged.logprob_token_ids[:, 0],
+                                      [100, 101, 200, 201, 202])
+        np.testing.assert_array_equal(merged.sampled_token_ranks,
+                                      [100, 101, 200, 201, 202])
+        # Each merged output reads back exactly its rank's rows.
+        expected_rows = [[100], [101], [], [200, 201], [], [202]]
+        for output_idx, rows in enumerate(expected_rows):
+            sliced = merged.slice_request(output_idx)
+            np.testing.assert_array_equal(sliced.logprob_token_ids[:, 0], rows)
+            np.testing.assert_allclose(sliced.logprobs[:, 0],
+                                       np.array(rows, np.float32) / 10)
 
 
 if __name__ == "__main__":

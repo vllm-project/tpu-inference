@@ -53,7 +53,7 @@ def get_kv_connector_cache_layout():
     return None
 
 
-# TODO(jcgu): cleanup
+# TODO: cleanup
 @functools.partial(
     jax.jit,
     static_argnames=("block_size"),

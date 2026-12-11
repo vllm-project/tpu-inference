@@ -243,7 +243,7 @@ def make_group_metadata(
     # such that they're ignored by the subsequent histogram. Also filter out any
     # group which is empty.
     #
-    # TODO(tgale): Invert the 'partial_tile_mask' predicates to be more clear.
+    # TODO: Invert the 'partial_tile_mask' predicates to be more clear.
     partial_tile_mask = jnp.logical_or((group_offsets[:-1] % tm) == 0,
                                        group_sizes == 0)
 
@@ -271,7 +271,7 @@ def make_group_metadata(
     # Find the start of the groups owned by our shard and shift the group_ids and
     # m_tile_ids s.t. the metadata for our tiles are at the front of the arrays.
     #
-    # TODO(tgale): Move this offset into the kernel to avoid these rolls.
+    # TODO: Move this offset into the kernel to avoid these rolls.
     first_tile_in_shard = (group_ids < start_group).sum()
     group_ids = jnp.roll(group_ids, shift=-first_tile_in_shard, axis=0)
     m_tile_ids = jnp.roll(m_tile_ids, shift=-first_tile_in_shard, axis=0)
