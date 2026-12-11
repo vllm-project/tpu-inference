@@ -331,8 +331,12 @@ def _decode_core_impl(
 
     def _run_one_step(step_idx, ct, am, pos, sl, kvc):
         step_rng = step_rngs[step_idx]
+        # The finished-row clamp keys on the step's active mask. With
+        # fixed_trip_count that mask also turns off rows that are only past
+        # their window; such a row re-runs its last in-window step and must
+        # read and rewrite its full KV, so the clamp is off in that mode.
         attn_sl = (_finished_rows_attention_seq_lens(am, sl, dp_size, pad_len)
-                   if skip_finished_rows_kv else sl)
+                   if skip_finished_rows_kv and not fixed_trip_count else sl)
         attn_metadata = _build_attn_metadata(
             input_positions=pos,
             block_tables=block_tables,
@@ -734,6 +738,8 @@ def continue_decode(
         any-row-hit-EOS early exit (<= 0: never).
       skip_finished_rows_kv: Rows that already finished read no KV in
         attention; only valid where finished_rows_can_skip_kv() holds.
+        Ignored with fixed_trip_count, whose rows past their window are
+        re-run inactive and must read their full KV.
 
     Returns:
       Tuple of (generated_tokens, final_kv_caches, final_state, final_rng,
