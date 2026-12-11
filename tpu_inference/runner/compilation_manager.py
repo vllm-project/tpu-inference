@@ -1205,7 +1205,9 @@ class CompilationManager:
                             meta,
                             call_kwargs={
                                 "allow_distributed_sampling":
-                                allow_distributed_sampling
+                                allow_distributed_sampling,
+                                "shard_tokens":
+                                self.runner.shard_sampled_tokens,
                             },
                             compile_only=False,
                             num_reqs=num_reqs,

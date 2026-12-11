@@ -2227,6 +2227,19 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         return np.clip(remaining, 1,
                        self.static_max_decode_steps).astype(np.int32)
 
+    @property
+    def shard_sampled_tokens(self) -> bool:
+        """Whether `sample` may keep its tokens sharded over the data axes.
+
+        Not with speculative decoding, whose rejection sampler is warmed up
+        with replicated tokens, nor with async scheduling, which reshards the
+        tokens to replicated for the next step's inputs, so the collective
+        would only move there. Warmup and serving both pass this to `sample`,
+        so they compile the same program.
+        """
+        return (not self.speculative_config
+                and not self.scheduler_config.async_scheduling)
+
     def _can_use_continue_decode(
             self, scheduler_output: "VllmSchedulerOutput") -> bool:
         if self.enable_continue_decode is not True:
@@ -2559,6 +2572,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     logits,
                     tpu_sampling_metadata,
                     allow_distributed_sampling=allow_distributed_sampling,
+                    shard_tokens=self.shard_sampled_tokens,
                 )
         else:
             if tpu_sampling_metadata.do_sampling:
@@ -2575,6 +2589,9 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                 bonus_logits.astype(jnp.float32),
                 tpu_sampling_metadata,
                 allow_distributed_sampling=allow_distributed_sampling,
+                # Passed explicitly, as warmup does: jit may key an omitted
+                # static kwarg differently from its default value.
+                shard_tokens=self.shard_sampled_tokens,
             )
             target_logits = self._select_from_array_fn(
                 logits, spec_decode_metadata.target_logits_indices, self.mesh,

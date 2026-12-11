@@ -1528,6 +1528,74 @@ class TestSamplingMetadataPassthrough:
 
         mock_sampling_metadata.from_input_batch.assert_not_called()
 
+    @pytest.mark.parametrize("shard_sampled_tokens", [True, False])
+    @patch('tpu_inference.runner.tpu_runner.sample')
+    @patch('tpu_inference.runner.tpu_runner.runner_utils')
+    @patch('jax.device_get', return_value=np.zeros(8, dtype=np.int32))
+    def test_sample_from_logits_passes_shard_sampled_tokens(
+            self, mock_jax_device_get, mock_runner_utils, mock_sample,
+            shard_sampled_tokens):
+        """Serving passes sample() the token layout warmup compiled."""
+        runner = MagicMock()
+        runner.input_batch.max_decode_tokens = 1
+        runner.input_batch.num_reqs = 0
+        runner.shard_sampled_tokens = shard_sampled_tokens
+        mock_runner_utils.get_padded_num_reqs_with_upper_limit.return_value = 8
+        mock_sample.return_value = (np.zeros(8, dtype=np.int32), None)
+        tpu_sampling_metadata = MagicMock(do_sampling=False, logprobs=False)
+
+        try:
+            TPUModelRunner._sample_from_logits(
+                runner,
+                MagicMock(),  # scheduler_output
+                MagicMock(),  # attn_metadata
+                tpu_sampling_metadata,
+                None,  # input_ids
+                MagicMock(),  # hidden_states
+                MagicMock(),  # logits
+                None,  # aux_hidden_states
+                None,  # spec_decode_metadata
+                None,  # kv_connector_output
+                padded_num_reqs=8,
+            )
+        except Exception:
+            pass  # only the sample() call matters here
+
+        mock_sample.assert_called_once()
+        assert (mock_sample.call_args.kwargs["shard_tokens"]
+                is shard_sampled_tokens)
+
+    @patch('tpu_inference.runner.tpu_runner.sample')
+    @patch('tpu_inference.runner.tpu_runner.runner_utils')
+    def test_sample_from_logits_spec_decode_bonus_passes_shard_sampled_tokens(
+            self, mock_runner_utils, mock_sample):
+        """The spec-decode bonus sample() passes the layout explicitly too, so
+        it reuses the executable warmup compiled with the same kwargs."""
+        runner = MagicMock()
+        runner.shard_sampled_tokens = False
+        mock_sample.return_value = (MagicMock(), None)
+        tpu_sampling_metadata = MagicMock(do_sampling=False, logprobs=False)
+
+        try:
+            TPUModelRunner._sample_from_logits(
+                runner,
+                MagicMock(),  # scheduler_output
+                MagicMock(),  # attn_metadata
+                tpu_sampling_metadata,
+                MagicMock(),  # input_ids
+                MagicMock(),  # hidden_states
+                MagicMock(),  # logits
+                None,  # aux_hidden_states
+                MagicMock(),  # spec_decode_metadata
+                None,  # kv_connector_output
+                padded_num_reqs=8,
+            )
+        except Exception:
+            pass  # only the bonus sample() call matters here
+
+        assert mock_sample.call_args_list, "bonus sample() was not called"
+        assert mock_sample.call_args_list[0].kwargs["shard_tokens"] is False
+
 
 if __name__ == "__main__":
     pytest.main([__file__])
