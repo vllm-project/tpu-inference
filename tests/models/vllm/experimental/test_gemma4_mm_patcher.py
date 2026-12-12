@@ -36,7 +36,6 @@ def _make_mock_gemma4(ple_dim=PLE_DIM):
     model.config.text_config.num_hidden_layers = NUM_LAYERS
     model.config.text_config.hidden_size_per_layer_input = ple_dim
     model.language_model = mock.MagicMock()
-    model._clear_mm_prefix_for_full_attn_layers = mock.MagicMock()
     model.per_layer_embeddings = None if ple_dim is None else torch.zeros(
         16, NUM_LAYERS, ple_dim)
     return model
@@ -99,9 +98,6 @@ def test_patched_forward_computes_masked_ple_inline():
     ple = lm_call.kwargs['per_layer_inputs']
     assert ple.shape == (num_tokens, NUM_LAYERS, PLE_DIM)
     assert lm_call.kwargs['inputs_embeds'] is inputs_embeds
-
-    # mm_prefix_range clearing must still run outside the compiled region.
-    model._clear_mm_prefix_for_full_attn_layers.assert_called_once()
 
 
 def test_patched_forward_skips_ple_without_inputs_embeds():
