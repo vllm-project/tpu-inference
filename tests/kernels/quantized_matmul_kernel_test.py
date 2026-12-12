@@ -245,6 +245,108 @@ class QuantizedMatmulKernelTest(jtu.JaxTestCase):
         )
 
     @parameterized.parameters(
+        (jnp.bfloat16, 128, 384, 512, 128, 256),
+        (jnp.float32, 128, 768, 512, 256, 512),
+        (jnp.bfloat16, 128, 256, 512, 128, 512),
+        (jnp.float32, 128, 128, 512, 64, 512),
+        (jnp.bfloat16, 128, 256, 512, 256, 512),
+    )
+    def test_quantized_matmul_blockwise_unaligned_in_features(
+        self,
+        dtype: jnp.dtype,
+        bs: int,
+        n_input_features: int,
+        n_output_features: int,
+        block_size: int,
+        in_block_size: int,
+    ):
+        self._test_quantized_matmul(
+            dtype,
+            jnp.float8_e4m3fn,
+            bs,
+            n_input_features,
+            n_output_features,
+            quantize_activation=True,
+            tuned_value=TunedValue(128, 512, in_block_size, 2),
+            block_size=block_size,
+            x_q_dtype=jnp.float8_e4m3fn,
+        )
+
+    @parameterized.named_parameters(
+        dict(
+            testcase_name="short_w_scale",
+            n_in=384,
+            block_size=128,
+            in_block_size=256,
+            w_scale_shape=(2, 1, 512),
+            err_regex="Expected w_scale.shape == \\(3, 1, 512\\)",
+        ),
+        dict(
+            testcase_name="overlong_w_scale",
+            n_in=384,
+            block_size=128,
+            in_block_size=256,
+            w_scale_shape=(4, 1, 512),
+            err_regex="Expected w_scale.shape == \\(3, 1, 512\\)",
+        ),
+        dict(
+            testcase_name="transposed_w_scale",
+            n_in=384,
+            block_size=128,
+            in_block_size=256,
+            w_scale_shape=(3, 512, 1),
+            err_regex="Expected w_scale.shape == \\(3, 1, 512\\)",
+        ),
+        dict(
+            testcase_name="channelwise_larger_than_in_block_size",
+            n_in=1024,
+            block_size=1024,
+            in_block_size=512,
+            w_scale_shape=(1, 1, 512),
+            err_regex=(
+                "in_block_size=512 must be a positive multiple of "
+                "block_size=1024"
+            ),
+        ),
+        dict(
+            testcase_name="in_block_size_not_divisible",
+            n_in=512,
+            block_size=256,
+            in_block_size=384,
+            w_scale_shape=(2, 1, 512),
+            err_regex="must be a positive multiple of",
+        ),
+        dict(
+            testcase_name="non_positive_in_block_size",
+            n_in=256,
+            block_size=128,
+            in_block_size=0,
+            w_scale_shape=(2, 1, 512),
+            err_regex="must be positive",
+        ),
+    )
+    def test_quantized_matmul_blockwise_invalid_w_scale_and_block_size(
+        self,
+        n_in: int,
+        block_size: int,
+        in_block_size: int,
+        w_scale_shape: tuple[int, ...],
+        err_regex: str,
+    ):
+        x = jnp.zeros((128, n_in), dtype=jnp.bfloat16)
+        w_q = jnp.zeros((512, n_in), dtype=jnp.float8_e4m3fn)
+        w_scale = jnp.ones(w_scale_shape, dtype=jnp.float32)
+        with self.assertRaisesRegex(ValueError, err_regex):
+            blockwise_kernel(
+                x,
+                w_q,
+                w_scale,
+                block_size=block_size,
+                x_q_dtype=jnp.float8_e4m3fn,
+                tuned_value=TunedValue(128, 512, in_block_size, 2),
+            )
+
+    @parameterized.parameters(
         (jnp.bfloat16, 512, 512, 1024),
         (jnp.bfloat16, 512, 512, 512),
         (jnp.bfloat16, 512, 1024, 512),
