@@ -15,8 +15,6 @@
 """Minimal round-robin HTTP reverse proxy across a fixed set of backend ports.
 Stands in for an external LB (nginx/haproxy) in front of vLLM's
 --data-parallel-external-lb child servers, which don't include one.
-
-See b/525257493 for more context.
 """
 
 import itertools

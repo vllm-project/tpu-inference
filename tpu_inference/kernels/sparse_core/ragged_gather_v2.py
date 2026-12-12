@@ -120,7 +120,7 @@ def main_kernel_v2(
     # to decode the row-packed indices. This prevents scalar-core instruction starvation
     # during the execution of the indirect `in_specs` block lambdas.
 
-    # TODO(guoweij): The nested `emit_pipeline` design creates a pipeline bubble (DMA wait)
+    # TODO: The nested `emit_pipeline` design creates a pipeline bubble (DMA wait)
     # when the inner pipeline empties and restarts with new indices. This is a known
     # high-level API limitation, currently amortized by setting a large num_row_subchunks
     # and shouldn't be an issue for most use cases. We should still monitor

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Dict, List, Optional
 
@@ -63,18 +64,23 @@ def _distributed_sampling_candidates_per_shard() -> int:
     return 2 * _distributed_sampling_max_top_k()
 
 
+def _mesh_axes(
+    mesh: Mesh,
+    axes: str | tuple[str | None, ...] | list[str | None] | None,
+) -> tuple[str, ...]:
+    """Axes from `axes` that are present in `mesh`."""
+    axes = axes if isinstance(axes, (tuple, list)) else (axes, )
+    return tuple(axis for axis in axes if axis in mesh.axis_names)
+
+
 def _distributed_sampling_fits(mesh: Mesh, vocab_size: int) -> bool:
     """Whether each vocab shard can provide the static candidate capacity."""
-    tensor_axes = ShardingAxisName.MLP_TENSOR
-    tensor_axes = tensor_axes if isinstance(tensor_axes,
-                                            (tuple, list)) else (tensor_axes, )
-    tensor_axes = tuple(axis for axis in tensor_axes
-                        if axis is not None and axis in mesh.axis_names)
+    tensor_axes = _mesh_axes(mesh, ShardingAxisName.MLP_TENSOR)
     if not tensor_axes:
         return False
-    num_vocab_shards = 1
-    for axis in tensor_axes:
-        num_vocab_shards *= mesh.shape[axis]
+    num_vocab_shards = math.prod(mesh.shape[axis] for axis in tensor_axes)
+    if vocab_size % num_vocab_shards != 0:
+        return False
     local_vocab_size = vocab_size // num_vocab_shards
     return local_vocab_size >= _distributed_sampling_candidates_per_shard()
 
@@ -91,6 +97,8 @@ def distributed_sampling_allowed(logprobs: bool, logprobs_mode) -> bool:
 def _can_sample_distributed(
         tpu_sampling_metadata: TPUSupportedSamplingMetadata) -> jax.Array:
     """Whether every row is supported by distributed candidate sampling."""
+    if tpu_sampling_metadata.distributed_sampling_supported is not None:
+        return tpu_sampling_metadata.distributed_sampling_supported
     is_greedy = tpu_sampling_metadata.temperature < _SAMPLING_EPS
     supported = (
         (tpu_sampling_metadata.top_k > 0) &
@@ -182,6 +190,22 @@ def _shard_topk_candidates(values: jax.Array,
     return lax.top_k(values, k)
 
 
+def with_distributed_sampling_support(
+    tpu_sampling_metadata: TPUSupportedSamplingMetadata
+) -> TPUSupportedSamplingMetadata:
+    """Precomputes the every-row check for a batch that is sampled many times.
+
+    The check reduces over all rows. When the rows are sharded over data
+    parallel ranks, that is a cross-device all-reduce, so a loop that samples
+    the same batch on every step should compute it once, outside the loop.
+    """
+    if not tpu_sampling_metadata.do_sampling:
+        return tpu_sampling_metadata
+    return replace(tpu_sampling_metadata,
+                   distributed_sampling_supported=_can_sample_distributed(
+                       tpu_sampling_metadata))
+
+
 @dataclass
 class PromptLogprobsReqSnap:
     """Per-request state snapshotted at step N for use in get_output()."""
@@ -238,17 +262,19 @@ def _apply_sampling_transforms(
     temperatures = jnp.expand_dims(temperatures, axis=-1)
     logits = logits / temperatures
 
-    # Only apply top-k masking if k > 0 for each token
-    top_k = tpu_sampling_metadata.top_k
-    should_apply_topk = jnp.expand_dims(top_k > 0, axis=-1)
-    topk_masked = topk_mask(logits, top_k, replace_val=-1e12)
-    logits = jnp.where(should_apply_topk, topk_masked, logits)
+    if tpu_sampling_metadata.needs_top_k:
+        # Only apply top-k masking if k > 0 for each token
+        top_k = tpu_sampling_metadata.top_k
+        should_apply_topk = jnp.expand_dims(top_k > 0, axis=-1)
+        topk_masked = topk_mask(logits, top_k, replace_val=-1e12)
+        logits = jnp.where(should_apply_topk, topk_masked, logits)
 
-    # Only apply top-p masking if p < 1.0 for each token
-    top_p = tpu_sampling_metadata.top_p
-    should_apply_topp = jnp.expand_dims(top_p < 1.0, axis=-1)
-    topp_masked = topp_mask(logits, top_p, replace_val=-1e12)
-    logits = jnp.where(should_apply_topp, topp_masked, logits)
+    if tpu_sampling_metadata.needs_top_p:
+        # Only apply top-p masking if p < 1.0 for each token
+        top_p = tpu_sampling_metadata.top_p
+        should_apply_topp = jnp.expand_dims(top_p < 1.0, axis=-1)
+        topp_masked = topp_mask(logits, top_p, replace_val=-1e12)
+        logits = jnp.where(should_apply_topp, topp_masked, logits)
 
     return logits
 
@@ -355,8 +381,15 @@ def _distributed_topk_sample(
     Returns sampled global token IDs and a replicated scalar indicating that
     the gathered candidates may not contain the complete top-k tie group.
     """
-    logits_spec = P(None, ShardingAxisName.MLP_TENSOR)
-    replicated = P()
+    vocab_axes = tuple(
+        axis for axis in _mesh_axes(mesh, ShardingAxisName.MLP_TENSOR)
+        if mesh.shape[axis] > 1)
+    batch_axes = tuple(axis
+                       for axis in _mesh_axes(mesh, ShardingAxisName.ATTN_DATA)
+                       if mesh.shape[axis] > 1 and axis not in vocab_axes)
+    batch_shards = math.prod(mesh.shape[axis] for axis in batch_axes)
+    if logits.shape[0] % batch_shards != 0:
+        batch_axes = ()
 
     def local_sample(local_logits, local_temperature):
         candidates_per_shard = _distributed_sampling_candidates_per_shard()
@@ -366,7 +399,7 @@ def _distributed_topk_sample(
                 "Distributed top-k sampling requires at least "
                 f"{candidates_per_shard} logits per vocabulary shard")
 
-        shard_index = lax.axis_index(ShardingAxisName.MLP_TENSOR)
+        shard_index = lax.axis_index(vocab_axes)
 
         # Greedy rows do not consume the categorical result. A safe positive
         # temperature avoids reversing their candidate ordering.
@@ -379,21 +412,25 @@ def _distributed_topk_sample(
         # and the batch dimension is minor across TPU vector lanes for top_k.
         local_logits = with_layout_constraint(local_logits,
                                               Layout(major_to_minor=(1, 0)))
-        scaled_logits = local_logits / safe_temperature[:, None]
-        local_values, local_ids = _shard_topk_candidates(
-            scaled_logits, candidates_per_shard)
+        # Division by a positive float32 is monotone non-decreasing, so scaling
+        # only the selected per-shard candidates preserves the top-k value
+        # multiset (ties introduced by rounding are handled on scaled values in
+        # `_merge_topk_candidates`).
+        raw_values, local_ids = _shard_topk_candidates(local_logits,
+                                                       candidates_per_shard)
+        local_values = raw_values / safe_temperature[:, None]
         local_ids = (local_ids + shard_index * local_vocab_size).astype(
             jnp.int32)
 
         candidate_values = lax.all_gather(
             local_values,
-            ShardingAxisName.MLP_TENSOR,
+            vocab_axes,
             axis=-1,
             tiled=True,
         )
         candidate_ids = lax.all_gather(
             local_ids,
-            ShardingAxisName.MLP_TENSOR,
+            vocab_axes,
             axis=-1,
             tiled=True,
         )
@@ -402,17 +439,10 @@ def _distributed_topk_sample(
     candidate_values, candidate_ids = jax.shard_map(
         local_sample,
         mesh=mesh,
-        in_specs=(logits_spec, replicated),
-        out_specs=(replicated, replicated),
+        in_specs=(P(batch_axes, vocab_axes), P(batch_axes)),
+        out_specs=(P(batch_axes, None), P(batch_axes, None)),
         check_vma=False,
     )(logits, temperature)
-
-    candidate_values = jax.lax.with_sharding_constraint(
-        candidate_values,
-        NamedSharding(mesh, P(ShardingAxisName.ATTN_DATA, None)))
-    candidate_ids = jax.lax.with_sharding_constraint(
-        candidate_ids, NamedSharding(mesh, P(ShardingAxisName.ATTN_DATA,
-                                             None)))
 
     safe_top_k = jnp.clip(top_k, 1, _distributed_sampling_max_top_k())
     filtered_values, candidate_ids, incomplete = _merge_topk_candidates(
@@ -426,7 +456,7 @@ def _distributed_topk_sample(
 
 
 @jax.jit(
-    static_argnames=["mesh", "allow_distributed_sampling"],
+    static_argnames=["mesh", "allow_distributed_sampling", "shard_tokens"],
     compiler_options=get_sampling_compiler_options(),
 )
 def sample(
@@ -435,6 +465,7 @@ def sample(
     logits: jax.Array,
     tpu_sampling_metadata: TPUSupportedSamplingMetadata,
     allow_distributed_sampling: bool = True,
+    shard_tokens: bool = False,
 ) -> jax.Array:
     # (B, vocab_size)
     if tpu_sampling_metadata._cache_collision_dummy is not None:
@@ -445,10 +476,11 @@ def sample(
     use_distributed_candidates = (allow_distributed_sampling
                                   and _distributed_sampling_fits(
                                       mesh, logits.shape[-1]))
+    batch_data_axes = _mesh_axes(mesh, ShardingAxisName.ATTN_DATA)
     if not use_distributed_candidates and tpu_sampling_metadata.do_sampling:
         # Unshard the logits explicitly to avoid latency increase.
         logits = jax.lax.with_sharding_constraint(
-            logits, NamedSharding(mesh, P(ShardingAxisName.ATTN_DATA, None)))
+            logits, NamedSharding(mesh, P(batch_data_axes, None)))
 
     greedy_tokens = jnp.argmax(logits, axis=-1)
     logits = logits.astype(jnp.float32)
@@ -460,8 +492,7 @@ def sample(
 
         def sample_full_vocab(_):
             full_logits = jax.lax.with_sharding_constraint(
-                logits, NamedSharding(mesh, P(ShardingAxisName.ATTN_DATA,
-                                              None)))
+                logits, NamedSharding(mesh, P(batch_data_axes, None)))
             processed_logits = _apply_sampling_transforms_microbatched(
                 full_logits, tpu_sampling_metadata)
             sampled_tokens = jax.random.categorical(rng, processed_logits)
@@ -507,13 +538,48 @@ def sample(
             )
         else:
             ret_tokens, ret_logits = sample_full_vocab(None)
-    # Replicate the result so that in multi-controller jax setup
-    # (i.e. Ray based multi-host setup), we won't hit error like
-    # RuntimeError: Fetching value for `jax.Array` that spans non-addressable
-    # (non process local) devices is not possible.
-    next_tokens = jax.lax.with_sharding_constraint(ret_tokens,
-                                                   NamedSharding(mesh, P()))
+    out_spec = _sampled_tokens_spec(
+        mesh,
+        batch_data_axes,
+        ret_tokens.shape[0],
+        do_sampling=tpu_sampling_metadata.do_sampling,
+        logprobs=tpu_sampling_metadata.logprobs,
+        shard_tokens=shard_tokens)
+    next_tokens = jax.lax.with_sharding_constraint(
+        ret_tokens, NamedSharding(mesh, out_spec))
     return next_tokens, ret_logits
+
+
+def _sampled_tokens_spec(mesh: Mesh, batch_data_axes: tuple[str, ...],
+                         batch_size: int, *, do_sampling: bool, logprobs: bool,
+                         shard_tokens: bool) -> P:
+    """Partition spec of the tokens returned by `sample`.
+
+    Replicated by default, so that in a multi-controller jax setup (i.e. Ray
+    based multi-host setup) we don't hit errors like
+    RuntimeError: Fetching value for `jax.Array` that spans non-addressable
+    (non process local) devices is not possible.
+
+    Outside `sample`, the logprobs gather and the rejection sampler are
+    warmed up with replicated tokens, and the async-scheduling token
+    substitution reshards them to replicated. So only a caller whose
+    consumers take any layout passes `shard_tokens`: the fused decode loop,
+    and the runner without speculative decoding or async scheduling.
+
+    Then, on a mesh whose devices all belong to this process (fetching a
+    fully addressable sharded array is legal), the tokens keep the batch
+    sharding instead of being replicated every step, when the step samples
+    (that branch shards the logits' batch dim over the data axes), no
+    logprobs are gathered from them, and the batch splits evenly over more
+    than one data shard.
+    """
+    if (not shard_tokens or not do_sampling or logprobs
+            or mesh.is_multi_process or not batch_data_axes):
+        return P()
+    data_size = math.prod(mesh.shape[axis] for axis in batch_data_axes)
+    if data_size == 1 or batch_size % data_size:
+        return P()
+    return P(batch_data_axes)
 
 
 def compute_logprobs(logits: jax.Array) -> jax.Array:

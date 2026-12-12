@@ -192,7 +192,7 @@ class TPUReqMeta:
     # from the cache. For a save operation, this contains the new tokens
     # that have just been computed.
     token_ids: list[int]
-    # TODO(jcgu): rm full hbm block id list, it's not needed by the worker.
+    # TODO: rm full hbm block id list, it's not needed by the worker.
     # The full list of physical blocks corresponding to the `token_ids`.
     local_block_ids: list[int]
     # An optional `SaveSpec` object. If present, it instructs the worker to
@@ -297,15 +297,6 @@ class RequestTracker:
         # is 1 (excluding chunked prefill), the request is in decode phase.
         if len(new_token_ids) == 1:
             self.is_decode_phase = True
-
-    def reset_after_preempt(self):
-        """ reset when a preempted request gets scheduled / resumed
-            1. block_id
-            2. execution phase (prefill, decode)
-        """
-        self.block_ids = []
-        self.token_ids = []
-        self.is_decode_phase = False
 
     def __repr__(self) -> str:
         output_str = "    - RequestTracker: " + \
@@ -482,7 +473,7 @@ class TPUOffloadConnector(KVConnectorBase_V1):
                                 "Fallback to default kv cache layout.")
             return None
 
-        # TODO(jcgu): mla is not supported yet.
+        # TODO: mla is not supported yet.
         use_mla = vllm_config.model_config.use_mla
         if use_mla:
             # which fallback to the default behavior.
@@ -822,7 +813,7 @@ class TPUOffloadConnectorScheduler():
                 n for n in ray.nodes() if device_str in n.get("Resources", {})
             ])
 
-        # TODO(dannawang): Pipeline Parallelism (PP) is not supported/tested for KV cache offloading yet.
+        # TODO: Pipeline Parallelism (PP) is not supported/tested for KV cache offloading yet.
         # Move or remove this note once PP mode is fully supported and verified.
         pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
         num_tp_workers = num_nodes // pp_size
@@ -833,7 +824,7 @@ class TPUOffloadConnectorScheduler():
 
     def _get_request_block_hashes(self, req: "Request") -> list[BlockHash]:
         # request's original block_hashes do not include the last partial block
-        # TODO(jcgu): add an option to use local token_processor
+        # TODO: add an option to use local token_processor
         return req.block_hashes
 
     def get_num_new_matched_tokens(
@@ -1139,7 +1130,7 @@ class TPUOffloadConnectorScheduler():
                         tracker.save_watermark = adjusted_num_total_tokens
 
         if is_finished and save_spec is None:
-            # TODO(jcgu): rm the no-op save, since save status has been updated
+            # TODO: rm the no-op save, since save status has been updated
             # through kv_connector_output.kv_connector_stats
             # For finished requests, there must be a no-op save to update the state in the worker side.
             # This is a "completion-only" signal because should_save is False.
@@ -1183,7 +1174,7 @@ class TPUOffloadConnectorScheduler():
             scheduler_output: SchedulerOutput) -> TPUOffloadConnectorMetadata:
         metadata = TPUOffloadConnectorMetadata()
 
-        # TODO(jcgu): should we delete phase_1 for finished_requests
+        # TODO: should we delete phase_1 for finished_requests
         # Phase 1: Handle and clean up finished requests
         logger.debug(
             f"Phase 1: Processing {len(scheduler_output.finished_req_ids)} finished requests."
@@ -1242,8 +1233,10 @@ class TPUOffloadConnectorScheduler():
             # tokens' kv may not be generated in the current step
             num_total_tokens_for_tracker = min(num_total_tokens_for_tracker,
                                                _request.num_tokens)
-            tokens_for_tracker = request.prompt_token_ids[:
-                                                          num_total_tokens_for_tracker]
+            # prefill_token_ids also holds the tokens a resumed request had
+            # generated before it was preempted.
+            tokens_for_tracker = request.prefill_token_ids[:
+                                                           num_total_tokens_for_tracker]
             logger.debug(
                 f"    - num_new_scheduled_tokens: {num_new_scheduled_tokens}, num_vllm_computed: {request.num_computed_tokens}, num_external_hits: {num_external_hits}"
             )
@@ -1258,8 +1251,13 @@ class TPUOffloadConnectorScheduler():
 
             # Create and store the tracker, which will maintain the request's
             # state for its entire lifetime.
-            assert req_id not in self._request_trackers, f"Request {req_id} already has a tracker."
-            # TODO(jcgu): reduce duplicated info in request tracker
+            # A request resumed after preemption is re-sent as a new request
+            # (vllm-project/vllm#63373) and gets all of its blocks reallocated,
+            # so its old tracker is stale.
+            if req_id in self._request_trackers:
+                logger.debug(f"  - Resetting tracker of resumed req: {req_id}")
+                self._request_trackers.pop(req_id)
+            # TODO: reduce duplicated info in request tracker
             tracker = RequestTracker(
                 req_id=req_id,
                 prompt_len=len(request.prompt_token_ids),
@@ -1298,10 +1296,6 @@ class TPUOffloadConnectorScheduler():
                 continue
 
             tracker = self._request_trackers[req_id]
-            # resumed request gets all blocks reallocated,
-            # therefore, blocks in the tracker should be reset.
-            if req_id in cached_reqs.resumed_req_ids:
-                tracker.reset_after_preempt()
 
             # Update request tracker
             # collect new tokens and new blocks
@@ -1319,12 +1313,6 @@ class TPUOffloadConnectorScheduler():
             new_blocks = cached_reqs.new_block_ids[i]
             if new_blocks is None:
                 new_blocks = []
-
-            # debug
-            if req_id in cached_reqs.resumed_req_ids:
-                logger.debug(
-                    f"- cached requests({req_id}): cur_iter new_tokens: {num_new_tokens}, new_token_ids:{len(new_token_ids)}, new_blocks: {new_blocks}"
-                )
 
             # 2. update
             tracker.update(new_blocks, new_token_ids)

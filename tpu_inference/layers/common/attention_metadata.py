@@ -58,6 +58,44 @@ class PCPMetadata:
     num_reqs: int = 1
 
 
+# Sentinel value in `MambaMetadata.read_offsets` indicating that the request has
+# no prior verify-window checkpoint (e.g. before the first verify window, after
+# a prefill chunk, or after a prefix-cache hit): resumes from `block_tables` in
+# align mode, and clamps to `0` (base slot `state_indices + 0`) in none mode.
+MAMBA_READ_OFFSET_FROM_BLOCK_TABLE = -1
+
+
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=[
+        "state_indices",
+        "read_offsets",
+    ],
+    meta_fields=[],
+)
+@dataclass
+class MambaMetadata:
+    """Mamba / GDN linear-attention metadata, passed via AttentionMetadata.mamba."""
+    # (max_num_seqs,) int32 — physical slot id (∈ [0, _mamba_num_blocks))
+    # in the mamba kv-cache for the request currently in each persistent-
+    # batch position (or the base of its verify-window scratch slot group
+    # when mamba prefix caching is combined with speculative decoding).
+    # Used by mamba/GDN ops to read/write recurrent state without going
+    # through `block_tables`, since the mamba pool is smaller than the
+    # attention pool under compact-mamba sizing.
+    # None for models without mamba layers, or in align mode without
+    # speculative decoding.
+    state_indices: jax.Array | None = None
+    # (max_num_seqs,) int32 — per-request offset ∈ [0, num_spec_tokens] into
+    # the strided mamba/GDN state slot group indicating which accepted
+    # checkpoint from the previous speculative verification step to read from,
+    # or `MAMBA_READ_OFFSET_FROM_BLOCK_TABLE` (-1) when no prior verify-window
+    # checkpoint is active (resumes from `block_tables` in align mode; clamped
+    # to `0` in none mode).
+    # None when speculative decoding or mamba/GDN state is disabled.
+    read_offsets: jax.Array | None = None
+
+
 @functools.partial(
     jax.tree_util.register_dataclass,
     data_fields=[
@@ -66,7 +104,7 @@ class PCPMetadata:
         "seq_lens",
         "query_start_loc",
         "request_distribution",
-        "mamba_state_indices",
+        "mamba",
         "pcp",
         "backend_metadata",
     ],
@@ -90,14 +128,9 @@ class AttentionMetadata(object):
     query_start_loc: jax.Array = None
     # (3,)
     request_distribution: jax.Array = None
-    # (max_num_seqs,) int32 — physical slot id (∈ [0, _mamba_num_blocks))
-    # in the mamba kv-cache for the request currently in each persistent-
-    # batch position. Used by mamba/GDN ops to read/write recurrent state
-    # without going through `block_tables`, since the mamba pool is
-    # smaller than the attention pool under compact-mamba sizing.
-    # None for models without mamba layers; pure-mamba models would also
-    # use this field, only hybrid models exercise it today.
-    mamba_state_indices: jax.Array | None = None
+    # Mamba / GDN linear-attention metadata. None for models without mamba
+    # layers or in mamba align mode without speculative decoding.
+    mamba: MambaMetadata | None = None
 
     # PCP-specific metadata. None when not running prefill context parallelism.
     pcp: PCPMetadata | None = None
@@ -128,9 +161,11 @@ class AttentionMetadata(object):
         "seq_lens",
         "query_start_loc",
         "request_distribution",
-        "mamba_state_indices",
     ],
-    meta_fields=["padded_num_reqs", "is_decode"],
+    meta_fields=[
+        "padded_num_reqs",
+        "is_decode",
+    ],
 )
 @dataclass
 class SharedAttentionMetadata(object):
@@ -142,14 +177,6 @@ class SharedAttentionMetadata(object):
     query_start_loc: jax.Array = None
     # (3,)
     request_distribution: jax.Array = None
-    # (max_num_seqs,) int32 — physical slot id (∈ [0, _mamba_num_blocks))
-    # in the mamba kv-cache for the request currently in each persistent-
-    # batch position. Used by mamba/GDN ops to read/write recurrent state
-    # without going through `block_tables`, since the mamba pool is
-    # smaller than the attention pool under compact-mamba sizing.
-    # None for models without mamba layers; pure-mamba models would also
-    # use this field, only hybrid models exercise it today.
-    mamba_state_indices: jax.Array | None = None
 
     # The actual number of requests padded to the compiled buckets. The bucket
     # contains only max_reqs by default to reduce model precompilation time.

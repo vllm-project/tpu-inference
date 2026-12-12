@@ -26,7 +26,7 @@ class VllmVocabParallelEmbedding(VocabParallelEmbedding):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if isinstance(self.quant_method, UnquantizedEmbeddingMethod):
-            # TODO(kyuyeunk): Cleanup process of passing mesh variable.
+            # TODO: Cleanup process of passing mesh variable.
             vllm_config = get_current_vllm_config()
             mesh = vllm_config.quant_config.mesh
             # If a tries to invoke vLLM's embedding layer quantization method,
@@ -44,7 +44,7 @@ class VllmParallelLMHead(ParallelLMHead):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if isinstance(self.quant_method, UnquantizedEmbeddingMethod):
-            # TODO(kyuyeunk): Cleanup process of passing mesh variable.
+            # TODO: Cleanup process of passing mesh variable.
             vllm_config = get_current_vllm_config()
             mesh = vllm_config.quant_config.mesh
             # If a tries to invoke vLLM's embedding layer quantization method,

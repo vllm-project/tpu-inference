@@ -47,7 +47,7 @@ from tpu_inference.models.jax.utils.weight_utils import (
 
 logger = init_logger(__name__)
 
-# TODO (jacobplatin): remove once we support all backends
+# TODO: remove once we support all backends
 FP8_QUANT_METHOD_SUPPORTED_MOE_BACKENDS = [
     MoEBackend.GMM_EP, MoEBackend.GMM_TP
 ]
@@ -463,7 +463,7 @@ class Fp8FusedMoEMethod(QuantizeMethodBase):
     """
     Fp8 method for JAXMoE layer.
 
-    TODO (jacobplatin): support weight loading -- currently, model-dependent.
+    TODO: support weight loading -- currently, model-dependent.
     """
 
     def __init__(self, weight_block_size: Optional[Sequence[int]], *args,
@@ -663,7 +663,7 @@ class Fp8FusedMoEMethod(QuantizeMethodBase):
             if self.weight_block_size is not None:
                 weight_block_size = tuple(self.weight_block_size)
 
-            # TODO (jacobplatin): we should support bias
+            # TODO: we should support bias
             input_weights = FusedMoEWeights(w13_weight=w13_weight,
                                             w13_weight_scale=w13_weight_scale,
                                             w13_bias=None,
@@ -740,7 +740,7 @@ class Fp8FusedMoEMethod(QuantizeMethodBase):
             w2_weight_scale = getattr(
                 layer, f"kernel_down_proj_EFD_{self.weight_scale_name}")[...]
 
-            # TODO (jacobplatin/bzgoogle): we should support bias
+            # TODO: we should support bias
             weights = FusedMoEWeights(
                 w13_weight=w13_weight,
                 w13_weight_scale=w13_weight_scale,

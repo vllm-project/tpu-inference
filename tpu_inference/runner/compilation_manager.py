@@ -28,9 +28,13 @@ from vllm.utils.math_utils import round_down
 
 import tpu_inference.envs as envs
 from tpu_inference.core.disagg_utils import is_disagg_enabled
+from tpu_inference.core.hybrid_coordinator import passes_mamba_state_indices
+from tpu_inference.core.mamba_prefix_caching import \
+    mamba_prefix_caching_enabled
 from tpu_inference.core.sched.utils import DEFAULT_MAX_DECODE_STEPS
 from tpu_inference.layers.common.attention_metadata import (
-    AttentionMetadata, GroupedAttentionMetadata, SharedAttentionMetadata)
+    AttentionMetadata, GroupedAttentionMetadata, MambaMetadata,
+    SharedAttentionMetadata)
 from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.layers.jax.sample.sampling import (
     compute_and_gather_logprobs, compute_and_gather_prompt_logprobs,
@@ -41,15 +45,16 @@ from tpu_inference.logger import init_logger
 from tpu_inference.models.jax.jax_intermediate_tensor import \
     JaxIntermediateTensors
 from tpu_inference.runner import utils as runner_utils
-from tpu_inference.runner.decode_loop import TpuSamplingState, continue_decode
+from tpu_inference.runner.decode_loop import (TpuSamplingState,
+                                              continue_decode,
+                                              finished_rows_can_skip_kv)
 from tpu_inference.runner.pcp_utils import (pcp_page_order, pcp_seq_arrays,
                                             pcp_token_layout)
 from tpu_inference.runner.utils import SpecDecodeMetadata
 from tpu_inference.spec_decode.jax.utils import (
     concat_last_sampled_tokens_and_draft_tokens, extend_logits_simple,
     extract_last_sampled_tokens, process_and_extend_logits)
-from tpu_inference.utils import (device_array, get_mesh_shape_product,
-                                 time_function, to_jax_dtype)
+from tpu_inference.utils import device_array, time_function, to_jax_dtype
 
 if TYPE_CHECKING:
     from tpu_inference.runner.tpu_runner import TPUModelRunner
@@ -198,9 +203,14 @@ class CompilationManager:
                 # AOT lower not supported here (e.g. a jit whose body contains a
                 # nested jit with compiler_options). Fall back to warmup-only — the
                 # warmup pass will trigger inline compile.
+                # exc_info keeps the traceback: without it a lowering failure
+                # that also breaks warmup only shows up as a bare message
+                # (e.g. through RayDistributedExecutor workers).
                 logger.info(
                     "AOT lower skipped for %s (%r); will compile in warmup.",
-                    name, e)
+                    name,
+                    e,
+                    exc_info=True)
                 return
 
         # Compilation is thread-safe
@@ -477,13 +487,10 @@ class CompilationManager:
                 has_cached_kv=pcp_has_cached_kv,
                 num_reqs=pcp_num_reqs,
             )
-        # Dummy mamba_state_indices for compile-cache pre-tracing. Only
-        # populate for hybrid attn+mamba models without align mode — for pure-attention models
-        # and mamba align mode we pass None at runtime (see `_prepare_inputs`), and the precompile
-        # primer must match that shape so the cached HLO is reused.
-        if (self.runner.kv_cache_config.has_mamba_layers
-                and getattr(self.runner.cache_config, "mamba_cache_mode",
-                            "none") != "align"):
+        # Dummy mamba_state_indices for precompilation; must match
+        # `_prepare_inputs` so the compiled HLO signature is reused.
+        if passes_mamba_state_indices(self.runner.vllm_config,
+                                      self.runner.kv_cache_config):
             mamba_state_indices = device_array(self.runner.mesh,
                                                np.zeros(
                                                    self.runner.max_num_reqs,
@@ -491,6 +498,25 @@ class CompilationManager:
                                                sharding=metadata_attn_sharding)
         else:
             mamba_state_indices = None
+
+        spec_config = getattr(self.runner, "speculative_config", None)
+        num_spec_tokens = (spec_config.num_speculative_tokens if
+                           (spec_config
+                            and self.runner.kv_cache_config.has_mamba_layers)
+                           else 0)
+        if num_spec_tokens > 0:
+            mamba_read_offsets = device_array(self.runner.mesh,
+                                              np.zeros(
+                                                  self.runner.max_num_reqs,
+                                                  dtype=np.int32),
+                                              sharding=metadata_attn_sharding)
+        else:
+            mamba_read_offsets = None
+
+        mamba_metadata = (MambaMetadata(state_indices=mamba_state_indices,
+                                        read_offsets=mamba_read_offsets) if
+                          (mamba_state_indices is not None
+                           or mamba_read_offsets is not None) else None)
 
         def build_block_table(kv_cache_gid: int) -> jax.Array:
             block_table_obj = self.runner.input_batch.block_table[kv_cache_gid]
@@ -511,7 +537,7 @@ class CompilationManager:
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
                 request_distribution=request_distribution,
-                mamba_state_indices=mamba_state_indices,
+                mamba=mamba_metadata,
                 padded_num_reqs=num_reqs,
                 pcp=pcp,
                 backend_metadata=attention_backend.backend_metadata(
@@ -527,7 +553,6 @@ class CompilationManager:
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
                 request_distribution=request_distribution,
-                mamba_state_indices=mamba_state_indices,
                 padded_num_reqs=num_reqs,
                 is_decode=is_decode,
             )
@@ -701,6 +726,22 @@ class CompilationManager:
                 seq_lens_subtract_indices,
                 positions_subtract_indices,
                 num_tokens=num_tokens,
+            )
+
+        if self.runner.kv_cache_config.has_mamba_layers:
+            from tpu_inference.runner.tpu_runner import \
+                _subtract_mamba_read_offsets_fn
+            metadata_sharding = NamedSharding(
+                self.runner.mesh, PartitionSpec(ShardingAxisName.BATCH))
+            self._run_compilation(
+                "_subtract_mamba_read_offsets_fn",
+                _subtract_mamba_read_offsets_fn,
+                self._create_dummy_tensor((self.runner.max_num_reqs, ),
+                                          jnp.int32, metadata_sharding),
+                self._create_dummy_tensor((self.runner.max_num_reqs, ),
+                                          jnp.int32, dp_sharding),
+                self._create_dummy_tensor((self.runner.max_num_reqs, ),
+                                          jnp.int32, replicated_sharding),
             )
 
     def _precompile_concat_last_sampled_tokens_and_draft_tokens(self) -> None:
@@ -920,6 +961,36 @@ class CompilationManager:
                     is_last_rank=is_last_rank,
                     num_reqs=num_reqs)
 
+    def _get_logits_dtype(self) -> jnp.dtype:
+        cached = getattr(self, "_logits_dtype", None)
+        if cached is not None:
+            return cached
+        compute_logits_fn = getattr(self.runner, "compute_logits_fn", None)
+        if compute_logits_fn is None:
+            dtype = self.runner.model_config.dtype
+        else:
+            hsize = self.runner.model_config.get_hidden_size()
+            num_reqs = self.runner.num_reqs_paddings[0]
+            hidden_states = jax.ShapeDtypeStruct(
+                (num_reqs, hsize),
+                jnp.bfloat16,
+                sharding=NamedSharding(
+                    self.runner.mesh,
+                    PartitionSpec(ShardingAxisName.ATTN_DATA, None)),
+            )
+            with self.runner.maybe_select_dummy_loras(
+                    self.runner.lora_config,
+                    np.array([num_reqs], dtype=np.int32)):
+                lora_metadata = self.runner.lora_utils.extract_lora_metadata()
+                dtype = jax.eval_shape(
+                    compute_logits_fn,
+                    self.runner.state_leaves,
+                    hidden_states,
+                    lora_metadata,
+                ).dtype
+        self._logits_dtype = dtype
+        return dtype
+
     def _precompile_select_from_array_helper(
         self,
         name: str,
@@ -930,6 +1001,8 @@ class CompilationManager:
         indices_sharding: Optional[NamedSharding] = None,
         only_equal_paddings: bool = False,
         check_should_skip_padding: bool = True,
+        dtype: Any = jnp.bfloat16,
+        compile_only: bool = True,
     ) -> None:
         """Precompile select_from_array operations with various input shape combinations.
 
@@ -959,11 +1032,22 @@ class CompilationManager:
                         array_size, indices_count, only_equal_paddings):
                     continue
 
-                array = jax.ShapeDtypeStruct((array_size, hidden_dim),
-                                             jnp.bfloat16,
-                                             sharding=input_sharding)
-                indices_to_select = jax.ShapeDtypeStruct(
-                    (indices_count, ), jnp.int32, sharding=indices_sharding)
+                if compile_only:
+                    array = jax.ShapeDtypeStruct((array_size, hidden_dim),
+                                                 dtype,
+                                                 sharding=input_sharding)
+                    indices_to_select = jax.ShapeDtypeStruct(
+                        (indices_count, ),
+                        jnp.int32,
+                        sharding=indices_sharding)
+                else:
+                    array = self._create_dummy_tensor((array_size, hidden_dim),
+                                                      dtype,
+                                                      sharding=input_sharding)
+                    indices_to_select = self._create_dummy_tensor(
+                        (indices_count, ),
+                        jnp.int32,
+                        sharding=indices_sharding)
 
                 self._run_compilation(
                     f"select_from_array [{name}]",
@@ -972,7 +1056,7 @@ class CompilationManager:
                     indices_to_select,
                     self.runner.mesh,
                     self.runner.vllm_config.sharding_config.prefill_cp_size,
-                    compile_only=True,
+                    compile_only=compile_only,
                     array_size=array_size,
                     index_size=indices_count,
                 )
@@ -1004,32 +1088,6 @@ class CompilationManager:
             input_sharding=hidden_states_sharding,
             indices_sharding=dp_sharding,
         )
-
-        if self.runner.speculative_config:
-            vocab_size = self.runner.vocab_size
-            self._precompile_select_from_array_helper(
-                name=
-                f"worker{self.runner.rank} select bonus tokens for spec decoding",
-                source_paddings=self.runner.num_logits_paddings,
-                indices_paddings=self.runner.num_reqs_paddings,
-                hidden_dim=vocab_size,
-                input_sharding=NamedSharding(
-                    self.runner.mesh,
-                    PartitionSpec(ShardingAxisName.MLP_DATA,
-                                  ShardingAxisName.MLP_TENSOR)),
-            )
-            self._precompile_select_from_array_helper(
-                name=
-                f"worker{self.runner.rank} select target tokens for spec decoding",
-                source_paddings=self.runner.num_logits_paddings,
-                indices_paddings=self.runner.num_logits_paddings,
-                hidden_dim=vocab_size,
-                input_sharding=NamedSharding(
-                    self.runner.mesh,
-                    PartitionSpec(ShardingAxisName.MLP_DATA,
-                                  ShardingAxisName.MLP_TENSOR)),
-                only_equal_paddings=True,
-            )
 
     def _precompile_compute_logits(self) -> None:
         logger.info("Compiling compute_logits with different input shapes.")
@@ -1082,12 +1140,18 @@ class CompilationManager:
         replicated_sharding = NamedSharding(self.runner.mesh, PartitionSpec())
         for num_reqs in self.runner.num_reqs_paddings:
             # `logits_sharding` need to be consistent with
-            # compute_logits_fn's output sharding to avoid serving
+            # compute_logits_fn's output sharding (or bonus_logits sharding
+            # when speculative decoding is active) to avoid serving
             # time re-compilation.
-            logits_sharding = NamedSharding(
-                self.runner.mesh,
-                PartitionSpec(ShardingAxisName.MLP_DATA,
-                              ShardingAxisName.MLP_TENSOR))
+            if self.runner.speculative_config:
+                logits_sharding = NamedSharding(
+                    self.runner.mesh,
+                    PartitionSpec(ShardingAxisName.ATTN_DATA, None))
+            else:
+                logits_sharding = NamedSharding(
+                    self.runner.mesh,
+                    PartitionSpec(ShardingAxisName.MLP_DATA,
+                                  ShardingAxisName.MLP_TENSOR))
             # Similarly, `sampling_metadata_sharding` need to consistent
             # with runtime sampling_metadata sharding to the sample
             # function.
@@ -1131,23 +1195,29 @@ class CompilationManager:
                         logprobs=logprobs)
                     allow_distributed_sampling = distributed_sampling_allowed(
                         logprobs, self.runner.model_config.logprobs_mode)
-                    self._run_compilation(
-                        f"worker{self.runner.rank} sample",
-                        sample,
-                        self.runner.rng_params_for_sampling,
-                        self.runner.mesh,
-                        logits,
-                        sampling_metadata,
-                        call_kwargs={
-                            "allow_distributed_sampling":
-                            allow_distributed_sampling
-                        },
-                        compile_only=False,
-                        num_reqs=num_reqs,
-                        do_sampling=do_sampling,
-                        logprobs=logprobs,
-                        allow_distributed_sampling=allow_distributed_sampling,
-                    )
+                    for meta in sampling_metadata.static_variants():
+                        self._run_compilation(
+                            f"worker{self.runner.rank} sample",
+                            sample,
+                            self.runner.rng_params_for_sampling,
+                            self.runner.mesh,
+                            logits,
+                            meta,
+                            call_kwargs={
+                                "allow_distributed_sampling":
+                                allow_distributed_sampling,
+                                "shard_tokens":
+                                self.runner.shard_sampled_tokens,
+                            },
+                            compile_only=False,
+                            num_reqs=num_reqs,
+                            do_sampling=do_sampling,
+                            logprobs=logprobs,
+                            allow_distributed_sampling=
+                            allow_distributed_sampling,
+                            needs_top_k=meta.needs_top_k,
+                            needs_top_p=meta.needs_top_p,
+                        )
 
         self._sampling_precompiled = True
 
@@ -1218,8 +1288,9 @@ class CompilationManager:
                     if num_reqs > num_logits:
                         continue
                     combined_size = num_logits + num_reqs
-                    logits_sharding = NamedSharding(self.runner.mesh,
-                                                    PartitionSpec())
+                    logits_sharding = NamedSharding(
+                        self.runner.mesh,
+                        PartitionSpec(ShardingAxisName.ATTN_DATA, None))
                     token_ids_sharding = NamedSharding(
                         self.runner.mesh,
                         PartitionSpec(ShardingAxisName.ATTN_DATA))
@@ -1284,17 +1355,18 @@ class CompilationManager:
             "Compiling _process_and_extend_logits with different input shapes."
         )
         vocab_size = self.runner.vocab_size
+        logits_dtype = self._get_logits_dtype()
+        logits_sharding = NamedSharding(
+            self.runner.mesh, PartitionSpec(ShardingAxisName.ATTN_DATA, None))
+        dp_sharding = NamedSharding(self.runner.mesh,
+                                    PartitionSpec(ShardingAxisName.ATTN_DATA))
         for num_logits in self.runner.num_logits_paddings:
             for num_reqs in self.runner.num_reqs_paddings:
                 if num_reqs > num_logits:
                     continue
 
-                logits_sharding = NamedSharding(self.runner.mesh,
-                                                PartitionSpec())
-                dp_sharding = NamedSharding(self.runner.mesh, PartitionSpec())
-
                 target_logits = self._create_dummy_tensor(
-                    (num_logits, vocab_size), jnp.float32, logits_sharding)
+                    (num_logits, vocab_size), logits_dtype, logits_sharding)
 
                 processed_bonus_logits = self._create_dummy_tensor(
                     (num_reqs, vocab_size), jnp.float32, logits_sharding)
@@ -1334,41 +1406,37 @@ class CompilationManager:
                         (num_logits, ), jnp.int32, dp_sharding),
                 )
 
-                self._run_compilation(
-                    f"worker{self.runner.rank} _process_and_extend_logits",
-                    process_and_extend_logits,
-                    self.runner.mesh,
-                    target_logits,
-                    processed_bonus_logits,
-                    spec_decode_metadata,
-                    sampling_metadata,
-                    num_logits=num_logits,
-                    num_reqs=num_reqs,
-                )
+                for meta in sampling_metadata.static_variants():
+                    self._run_compilation(
+                        f"worker{self.runner.rank} _process_and_extend_logits",
+                        process_and_extend_logits,
+                        self.runner.mesh,
+                        target_logits,
+                        processed_bonus_logits,
+                        spec_decode_metadata,
+                        meta,
+                        num_logits=num_logits,
+                        num_reqs=num_reqs,
+                        needs_top_k=meta.needs_top_k,
+                        needs_top_p=meta.needs_top_p,
+                    )
 
     def _precompile_extend_logits_simple(self) -> None:
         logger.info(
             "Compiling _extend_logits_simple with different input shapes.")
         vocab_size = self.runner.vocab_size
+        logits_dtype = self._get_logits_dtype()
+        logits_sharding = NamedSharding(
+            self.runner.mesh, PartitionSpec(ShardingAxisName.ATTN_DATA, None))
         for num_logits in self.runner.num_logits_paddings:
             for num_reqs in self.runner.num_reqs_paddings:
                 if num_reqs > num_logits:
                     continue
 
-                attn_data_size = get_mesh_shape_product(
-                    self.runner.mesh, ShardingAxisName.ATTN_DATA)
-                if attn_data_size == 1:
-                    logits_spec = PartitionSpec()
-                else:
-                    logits_spec = PartitionSpec(ShardingAxisName.ATTN_DATA,
-                                                None)
-
-                logits_sharding = NamedSharding(self.runner.mesh, logits_spec)
-
                 target_logits = self._create_dummy_tensor(
-                    (num_logits, vocab_size), jnp.bfloat16, logits_sharding)
+                    (num_logits, vocab_size), logits_dtype, logits_sharding)
                 bonus_logits = self._create_dummy_tensor(
-                    (num_reqs, vocab_size), jnp.bfloat16, logits_sharding)
+                    (num_reqs, vocab_size), logits_dtype, logits_sharding)
 
                 self._run_compilation(
                     f"worker{self.runner.rank} _extend_logits_simple",
@@ -1399,42 +1467,34 @@ class CompilationManager:
     def _precompile_select_from_array_spec_decode(self) -> None:
         logger.info("Compiling select_from_array with different input shapes.")
         vocab_size = self.runner.vocab_size
-        sharding = NamedSharding(
-            self.runner.mesh, PartitionSpec(ShardingAxisName.ATTN_DATA, None))
+        logits_dtype = self._get_logits_dtype()
+        logits_sharding = NamedSharding(
+            self.runner.mesh,
+            PartitionSpec(ShardingAxisName.MLP_DATA,
+                          ShardingAxisName.MLP_TENSOR))
         indices_sharding = NamedSharding(
             self.runner.mesh, PartitionSpec(ShardingAxisName.ATTN_DATA))
-
-        for num_logits in self.runner.num_logits_paddings:
-            for num_reqs in self.runner.num_reqs_paddings:
-                # Case 1: Select bonus logits (indices shape (num_reqs, ))
-                array = self._create_dummy_tensor(
-                    (num_logits, vocab_size), self.runner.model_config.dtype,
-                    sharding)
-                indices_bonus = self._create_dummy_tensor(
-                    (num_reqs, ), jnp.int32, indices_sharding)
-                self._run_compilation(
-                    f"worker{self.runner.rank} select_bonus_logits",
-                    self.runner._select_from_array_fn,
-                    array,
-                    indices_bonus,
-                    self.runner.mesh,
-                    self.runner.vllm_config.sharding_config.prefill_cp_size,
-                    num_logits=num_logits,
-                    num_reqs=num_reqs,
-                )
-
-                # Case 2: Select target logits (indices shape (num_logits, ))
-                indices_target = self._create_dummy_tensor(
-                    (num_logits, ), jnp.int32, indices_sharding)
-                self._run_compilation(
-                    f"worker{self.runner.rank} select_target_logits",
-                    self.runner._select_from_array_fn,
-                    array,
-                    indices_target,
-                    self.runner.mesh,
-                    self.runner.vllm_config.sharding_config.prefill_cp_size,
-                    num_logits=num_logits,
-                )
+        self._precompile_select_from_array_helper(
+            name=f"worker{self.runner.rank} select_bonus_logits",
+            source_paddings=self.runner.num_logits_paddings,
+            indices_paddings=self.runner.num_reqs_paddings,
+            hidden_dim=vocab_size,
+            input_sharding=logits_sharding,
+            indices_sharding=indices_sharding,
+            dtype=logits_dtype,
+            compile_only=False,
+        )
+        self._precompile_select_from_array_helper(
+            name=f"worker{self.runner.rank} select_target_logits",
+            source_paddings=self.runner.num_logits_paddings,
+            indices_paddings=self.runner.num_logits_paddings,
+            hidden_dim=vocab_size,
+            input_sharding=logits_sharding,
+            indices_sharding=indices_sharding,
+            only_equal_paddings=True,
+            dtype=logits_dtype,
+            compile_only=False,
+        )
 
     def _precompile_extract_draft_token_ids(self) -> None:
         logger.info(
@@ -1489,6 +1549,10 @@ class CompilationManager:
         # bonus_tokens (num_reqs)].
         for num_logits in self.runner.num_logits_paddings:
             for num_reqs in self.runner.num_reqs_paddings:
+                if self._should_skip_padding_combination(num_logits,
+                                                         num_reqs,
+                                                         only_equal=False):
+                    continue
                 sampled_token_ids = self._create_dummy_tensor(
                     (num_logits + num_reqs, ),
                     jnp.int32,
@@ -1523,23 +1587,39 @@ class CompilationManager:
                     num_logits=num_logits,
                     num_reqs=num_reqs,
                 )
+                if (self.runner.scheduler_config.async_scheduling
+                        and not getattr(sampled_token_ids,
+                                        "is_fully_addressable", True)):
+                    from tpu_inference.runner.tpu_runner import \
+                        _replicate_tokens_for_host
+                    self._run_compilation(
+                        f"worker{self.runner.rank} _replicate_tokens_for_host",
+                        _replicate_tokens_for_host,
+                        sampled_token_ids,
+                        num_logits=num_logits,
+                        num_reqs=num_reqs,
+                    )
 
     def _precompile_rejection_sampler(self) -> None:
         logger.info("Compiling rejection_sampler with different input shapes.")
         vocab_size = self.runner.vocab_size
+        logits_dtype = self._get_logits_dtype()
+        sharding = NamedSharding(
+            self.runner.mesh, PartitionSpec(ShardingAxisName.ATTN_DATA, None))
+        dp_sharding = NamedSharding(self.runner.mesh,
+                                    PartitionSpec(ShardingAxisName.ATTN_DATA))
         for num_logits in self.runner.num_logits_paddings:
             for num_reqs in self.runner.num_reqs_paddings:
-                sharding = NamedSharding(
-                    self.runner.mesh,
-                    PartitionSpec(ShardingAxisName.MLP_DATA,
-                                  ShardingAxisName.MLP_TENSOR))
+                if self._should_skip_padding_combination(num_logits,
+                                                         num_reqs,
+                                                         only_equal=False):
+                    continue
                 target_probs = self._create_dummy_tensor(
-                    (num_logits, vocab_size), self.runner.model_config.dtype,
-                    sharding)
-                draft_token_ids = self._create_dummy_tensor((num_logits, ),
-                                                            jnp.int32)
-                num_draft_tokens = self._create_dummy_tensor((num_reqs, ),
-                                                             jnp.int32)
+                    (num_logits, vocab_size), logits_dtype, sharding)
+                draft_token_ids = self._create_dummy_tensor(
+                    (num_logits, ), jnp.int32, dp_sharding)
+                num_draft_tokens = self._create_dummy_tensor(
+                    (num_reqs, ), jnp.int32, dp_sharding)
                 bonus_token_ids = self._create_dummy_tensor((num_reqs, ),
                                                             jnp.int32)
 
@@ -1556,12 +1636,12 @@ class CompilationManager:
 
                     if do_sampling:
                         compilation_name = "random_rejection_sampler"
-                        temperature = self._create_dummy_tensor((num_reqs, ),
-                                                                np.float32)
-                        top_k = self._create_dummy_tensor((num_reqs, ),
-                                                          np.int32)
-                        top_p = self._create_dummy_tensor((num_reqs, ),
-                                                          np.float32)
+                        temperature = self._create_dummy_tensor(
+                            (num_reqs, ), np.float32, dp_sharding)
+                        top_k = self._create_dummy_tensor(
+                            (num_reqs, ), np.int32, dp_sharding)
+                        top_p = self._create_dummy_tensor(
+                            (num_reqs, ), np.float32, dp_sharding)
                         sampling_metadata = TPUSupportedSamplingMetadata(
                             temperature=temperature,
                             top_k=top_k,
@@ -1574,20 +1654,23 @@ class CompilationManager:
                             _cache_collision_dummy=_cache_collision_dummy,
                             do_sampling=do_sampling)
 
-                    self._run_compilation(
-                        f"worker{self.runner.rank} {compilation_name}",
-                        self.runner.rejection_sampler,
-                        draft_token_ids,
-                        num_draft_tokens,
-                        draft_probs,
-                        target_probs,
-                        bonus_token_ids,
-                        sampling_metadata,
-                        self.runner.rng_params_for_sampling,
-                        num_logits=num_logits,
-                        num_reqs=num_reqs,
-                        do_sampling=do_sampling,
-                    )
+                    for meta in sampling_metadata.static_variants():
+                        self._run_compilation(
+                            f"worker{self.runner.rank} {compilation_name}",
+                            self.runner.rejection_sampler,
+                            draft_token_ids,
+                            num_draft_tokens,
+                            draft_probs,
+                            target_probs,
+                            bonus_token_ids,
+                            meta,
+                            self.runner.rng_params_for_sampling,
+                            num_logits=num_logits,
+                            num_reqs=num_reqs,
+                            do_sampling=do_sampling,
+                            needs_top_k=meta.needs_top_k,
+                            needs_top_p=meta.needs_top_p,
+                        )
 
     def _precompile_eagle3_helpers(self) -> None:
         logger.info(
@@ -1627,13 +1710,23 @@ class CompilationManager:
         # ForbidCompile guard inside `Eagle3Proposer.propose` raises. None for
         # pure-attention models (the common eagle3 case) so the field stays
         # absent end-to-end.
+        spec_config = getattr(self.runner, "speculative_config", None)
         if self.runner.kv_cache_config.has_mamba_layers:
             eagle3_mamba_state_indices = device_array(
                 self.runner.mesh,
                 np.zeros(self.runner.max_num_reqs, dtype=np.int32),
                 sharding=dp_sharding)
+            eagle3_num_spec_tokens = (spec_config.num_speculative_tokens
+                                      if spec_config else 0)
+            eagle3_mamba_read_offsets = (device_array(
+                self.runner.mesh,
+                np.zeros(self.runner.max_num_reqs, dtype=np.int32),
+                sharding=dp_sharding) if eagle3_num_spec_tokens > 0 else None)
+            eagle3_mamba = MambaMetadata(
+                state_indices=eagle3_mamba_state_indices,
+                read_offsets=eagle3_mamba_read_offsets)
         else:
-            eagle3_mamba_state_indices = None
+            eagle3_mamba = None
 
         num_reqs_dp = self._create_dummy_tensor((dp_size, ),
                                                 jnp.int32,
@@ -1650,7 +1743,7 @@ class CompilationManager:
                     seq_lens=seq_lens,
                     query_start_loc=query_start_loc,
                     request_distribution=request_distribution,
-                    mamba_state_indices=eagle3_mamba_state_indices,
+                    mamba=eagle3_mamba,
                     padded_num_reqs=num_reqs,
                 )
 
@@ -1762,14 +1855,23 @@ class CompilationManager:
         # ForbidCompile guard inside `Eagle3Proposer.propose` raises. None for
         # pure-attention models (the common eagle3 case) so the field stays
         # absent end-to-end.
+        spec_config = getattr(self.runner, "speculative_config", None)
         if self.runner.kv_cache_config.has_mamba_layers:
             mamba_state_indices = device_array(self.runner.mesh,
                                                np.zeros(
                                                    self.runner.max_num_reqs,
                                                    dtype=np.int32),
                                                sharding=dp_sharding)
+            mtp_num_spec_tokens = (spec_config.num_speculative_tokens
+                                   if spec_config else 0)
+            mtp_mamba_read_offsets = (device_array(
+                self.runner.mesh,
+                np.zeros(self.runner.max_num_reqs, dtype=np.int32),
+                sharding=dp_sharding) if mtp_num_spec_tokens > 0 else None)
+            mtp_mamba = MambaMetadata(state_indices=mamba_state_indices,
+                                      read_offsets=mtp_mamba_read_offsets)
         else:
-            mamba_state_indices = None
+            mtp_mamba = None
 
         num_reqs_dp = self._create_dummy_tensor((dp_size, ),
                                                 jnp.int32,
@@ -1794,7 +1896,7 @@ class CompilationManager:
                     seq_lens=seq_lens,
                     query_start_loc=query_start_loc,
                     request_distribution=request_distribution,
-                    mamba_state_indices=mamba_state_indices,
+                    mamba=mtp_mamba,
                     padded_num_reqs=num_reqs,
                 )
 
@@ -1886,13 +1988,23 @@ class CompilationManager:
                                             request_distribution,
                                             sharding=dp_sharding)
 
+        spec_config = getattr(self.runner, "speculative_config", None)
         if self.runner.kv_cache_config.has_mamba_layers:
             dflash_mamba_state_indices = device_array(
                 self.runner.mesh,
                 np.zeros(self.runner.max_num_reqs, dtype=np.int32),
                 sharding=dp_sharding)
+            dflash_num_spec_tokens = (spec_config.num_speculative_tokens
+                                      if spec_config else 0)
+            dflash_mamba_read_offsets = (device_array(
+                self.runner.mesh,
+                np.zeros(self.runner.max_num_reqs, dtype=np.int32),
+                sharding=dp_sharding) if dflash_num_spec_tokens > 0 else None)
+            dflash_mamba = MambaMetadata(
+                state_indices=dflash_mamba_state_indices,
+                read_offsets=dflash_mamba_read_offsets)
         else:
-            dflash_mamba_state_indices = None
+            dflash_mamba = None
 
         num_reqs_dp = self._create_dummy_tensor((dp_size, ),
                                                 jnp.int32,
@@ -1928,7 +2040,7 @@ class CompilationManager:
                     seq_lens=seq_lens,
                     query_start_loc=query_start_loc,
                     request_distribution=request_distribution,
-                    mamba_state_indices=dflash_mamba_state_indices,
+                    mamba=dflash_mamba,
                     padded_num_reqs=num_reqs,
                 )
 
@@ -1987,7 +2099,7 @@ class CompilationManager:
                     seq_lens=seq_lens,
                     query_start_loc=query_start_loc,
                     request_distribution=request_distribution,
-                    mamba_state_indices=dflash_mamba_state_indices,
+                    mamba=dflash_mamba,
                     padded_num_reqs=num_reqs,
                 )
 
@@ -2109,14 +2221,16 @@ class CompilationManager:
                                                 sharding=dp_sharding)
 
             if (self.runner.kv_cache_config.has_mamba_layers
-                    and getattr(self.runner.cache_config, "mamba_cache_mode",
-                                "none") != "align"):
+                    and not mamba_prefix_caching_enabled(
+                        self.runner.cache_config)):
                 mamba_state_indices = device_array(
                     self.runner.mesh,
                     np.zeros(self.runner.max_num_reqs, dtype=np.int32),
                     sharding=dp_sharding)
+                mamba_metadata = MambaMetadata(
+                    state_indices=mamba_state_indices)
             else:
-                mamba_state_indices = None
+                mamba_metadata = None
 
             def build_block_table(kv_cache_gid: int) -> jax.Array:
                 block_table_obj = self.runner.input_batch.block_table[
@@ -2141,7 +2255,7 @@ class CompilationManager:
                     seq_lens=seq_lens,
                     query_start_loc=query_start_loc,
                     request_distribution=request_distribution,
-                    mamba_state_indices=mamba_state_indices,
+                    mamba=mamba_metadata,
                     padded_num_reqs=attn_padded_num_reqs,
                 )
             else:
@@ -2153,7 +2267,7 @@ class CompilationManager:
                             seq_lens=seq_lens,
                             query_start_loc=query_start_loc,
                             request_distribution=request_distribution,
-                            mamba_state_indices=mamba_state_indices,
+                            mamba=mamba_metadata,
                             padded_num_reqs=attn_padded_num_reqs,
                         ) for gid in range(
                             len(self.runner.kv_cache_config.kv_cache_groups))),
@@ -2222,6 +2336,8 @@ class CompilationManager:
                      logprobs_mode=self.runner.model_config.logprobs_mode,
                      continue_decode_eos_check_interval=
                      continue_decode_eos_check_interval,
+                     skip_finished_rows_kv=finished_rows_can_skip_kv(
+                         self.runner.vllm_config, self.runner.mesh),
                  )
                 self.runner.kv_caches = final_kv_caches
                 return generated_tokens

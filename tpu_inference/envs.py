@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     ENABLE_TOPK_PREFILTER: bool = False
     RAIDEN_H2D_SETTLE: bool = True
     SKIP_MAMBA_SCHEDULER_BLOCKS: bool = False
+    USE_FULL_KVCACHE_FOR_SLIDING_WINDOW: bool = True
     TPU_MOE_SINGLE_SORT: bool = False
     TPU_MOE_ROUTER_TOPK: str = "sort"
     TPU_MOE_LOWTOK: bool = False
@@ -591,16 +592,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # EP dispatch permute and combine on the TensorCore instead of the
     # SparseCore kernels: each EP shard gathers only its own rows into a
     # compact buffer, runs the GMMs on it and combines with a one-hot matmul
-    # over those rows. For chips where the SparseCore is the bottleneck (TPU8i:
-    # one per chip, shared by both TensorCores). See fused_moe_gmm.py.
+    # over those rows. Useful on chips where the SparseCore is the bottleneck.
+    # See fused_moe_gmm.py.
     "MOE_TC_PERMUTE":
     env_bool("MOE_TC_PERMUTE", default=False),
     # Size of that compact buffer: this many times a shard's average row count,
     # rounded up to a multiple of 128 and at least 512. A shard with more rows
     # loops over them a buffer-full at a time while the other shards wait.
     # Raise it if routing is uneven and many shards loop; lower it to save
-    # memory. At 2.0, Qwen3.8-2.4T (8k/1k requests, 16,384 tokens per step)
-    # overflows in about 1 in 10 MoE layers on each device.
+    # memory.
     "MOE_TC_PERMUTE_CAPACITY_FACTOR":
     lambda: float(os.getenv("MOE_TC_PERMUTE_CAPACITY_FACTOR") or "2.0"),
     # Run EP MoE layers with tokamax's fused expert-parallel kernel
@@ -616,7 +616,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_EP_MOE_V2_CAPACITY":
     lambda: int(os.getenv("FUSED_EP_MOE_V2_CAPACITY") or "128"),
     # Each device builds only its own slices of the kernel's routing tables,
-    # instead of all of them. Faster at every size measured on Qwen3.8-2.4T.
+    # instead of all of them, avoiding redundant per-device work.
     "FUSED_EP_MOE_V2_SHARDED_PLAN":
     env_bool("FUSED_EP_MOE_V2_SHARDED_PLAN", default=True),
     # Run EP MoE layers with tokamax's routing_moe kernel
@@ -656,7 +656,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # are sharded and transferred to TPU device memory layer-by-layer (or per
     # MoE expert shard), freeing PyTorch CPU storage and trimming glibc malloc
     # arenas after each layer. This prevents host CPU memory exhaustion (OOM)
-    # when initializing large FP8 models on smaller RAM TPUs such as TPU8i.
+    # when initializing large FP8 models on hosts with tighter CPU RAM budgets.
     "VLLM_INCREMENTAL_FP8_LOADING":
     env_bool("VLLM_INCREMENTAL_FP8_LOADING", default=False),
     # RL weight sync: verify tensor checksums after each Raiden H2D transfer.
@@ -690,6 +690,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # See core/runner_slot_mamba.py.
     "SKIP_MAMBA_SCHEDULER_BLOCKS":
     env_bool("SKIP_MAMBA_SCHEDULER_BLOCKS", default=False),
+    # Applies to models whose sliding-window and full-attention layers have
+    # different padded head dims (e.g. Gemma 4); models with a single KV cache
+    # shape always keep their sliding window. On (default): sliding-window
+    # layers use a full KV cache, i.e. all layers are treated as full
+    # attention. Off (0): keep sliding-window KV cache specs, so those layers
+    # only keep their window of KV. Every attention page is then padded to the
+    # sum of the distinct per-shape page sizes so vLLM's block budget covers
+    # what the TPU allocates. Each block reserves a page of every shape while
+    # only one is used, so turning this off pays off only when requests are
+    # well beyond the sliding window: for Gemma 4 31B (window 1024) the
+    # break-even is about 2K-2.4K tokens per request. Long-context workloads
+    # gain (+18% req/s at 4K-16K input tokens); short ones lose (-26% req/s at
+    # 1K input tokens). Read by the model runner;
+    # TpuPlatform.additional_env_vars carries it to Ray workers on other hosts.
+    "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW":
+    env_bool("USE_FULL_KVCACHE_FOR_SLIDING_WINDOW", default=True),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three.
     "TPU_MOE_SINGLE_SORT":
