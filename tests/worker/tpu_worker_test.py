@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 from vllm.config import ModelConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -37,6 +39,10 @@ def mock_vllm_config():
     mock_cache_conf.num_cpu_blocks = 0
 
     mock_parallel_conf = MagicMock()
+    # init_device() initializes vLLM's world group under this config, which
+    # reads the distributed timeouts; MagicMock values are not timedeltas.
+    mock_parallel_conf.distributed_timeout_seconds = None
+    mock_parallel_conf.effective_cpu_distributed_timeout = None
     mock_parallel_conf.tensor_parallel_size = 2
     mock_parallel_conf.data_parallel_size = 1
     mock_parallel_conf.pipeline_parallel_size = 1
@@ -69,6 +75,23 @@ def mock_get_pp_group():
         yield
 
 
+@pytest.fixture
+def mock_vllm_parallel_init():
+    """Keeps init_device() from touching vLLM's process-wide parallel state.
+
+    init_device() calls vLLM's init_distributed_environment and
+    ensure_model_parallel_initialized. When an earlier test in the same process
+    already initialized that state, the second one calls vLLM's get_pp_group,
+    which VllmModelWrapper rebinds to the JAX one for the whole process, and
+    that fails unless a JAX PP group already exists. The result then depends
+    on which tests ran before this file.
+    """
+    target = 'tpu_inference.worker.tpu_worker'
+    with patch(f'{target}.init_distributed_environment') as mock_init_dist, \
+         patch(f'{target}.ensure_model_parallel_initialized') as mock_ensure_mp:
+        yield mock_init_dist, mock_ensure_mp
+
+
 class TestPPConfig:
     """Test suite for the PPConfig class."""
 
@@ -83,8 +106,10 @@ class TestPPConfig:
         assert pp_config.default_tpu_chips_per_process_bounds == "1,1,1"
         assert pp_config.default_tpu_visible_chips == "0"
 
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids', return_value=[])
     @patch('tpu_inference.tpu_info.get_num_cores_per_chip')
-    def test_pp_config_with_pp(self, mock_get_cores, mock_vllm_config):
+    def test_pp_config_with_pp(self, mock_get_cores, mock_ordered_chips,
+                               mock_vllm_config):
         """Tests PPConfig initialization when pipeline parallelism is enabled."""
         mock_get_cores.return_value = 2
         mock_vllm_config.sharding_config.total_devices = 4
@@ -109,8 +134,10 @@ class TestPPConfig:
         assert pp_config_rank1.default_tpu_chips_per_process_bounds == "1,2,1"
         assert pp_config_rank1.default_tpu_visible_chips == "2,3"
 
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids', return_value=[])
     @patch('tpu_inference.tpu_info.get_num_cores_per_chip')
     def test_pp_config_single_core_per_chip(self, mock_get_cores,
+                                            mock_ordered_chips,
                                             mock_vllm_config):
         """Tests PPConfig with 1 core per chip (e.g., v5litepod, v6e)."""
         mock_get_cores.return_value = 1
@@ -127,9 +154,35 @@ class TestPPConfig:
         assert pp_config.default_tpu_chips_per_process_bounds == "1,1,1"
         assert pp_config.default_tpu_visible_chips == "2"
 
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids',
+           return_value=[1, 2, 6, 3, 4, 0, 7, 5])
+    @patch('tpu_inference.tpu_info.get_num_cores_per_chip', return_value=1)
+    def test_pp_config_four_chips_per_stage_tray_ordered(
+            self, mock_get_cores, mock_ordered_chips, mock_vllm_config):
+        """Tests PPConfig selects tray-ordered chips and 2,2,1 bounds for 4 chips."""
+        mock_vllm_config.sharding_config.total_devices = 4
+
+        stage0 = PPConfig(vllm_config=mock_vllm_config,
+                          rank=0,
+                          ip="127.0.0.1",
+                          prev_worker_ip="127.0.0.1",
+                          pp_world_size=2)
+        stage1 = PPConfig(vllm_config=mock_vllm_config,
+                          rank=1,
+                          ip="127.0.0.1",
+                          prev_worker_ip="127.0.0.1",
+                          pp_world_size=2)
+
+        assert stage0.default_tpu_chips_per_process_bounds == "2,2,1"
+        assert stage0.default_tpu_visible_chips == "1,2,6,3"
+        assert stage1.default_tpu_chips_per_process_bounds == "2,2,1"
+        assert stage1.default_tpu_visible_chips == "4,0,7,5"
+
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids', return_value=[])
     @patch('tpu_inference.tpu_info.get_num_cores_per_chip')
     @patch.dict('os.environ', {"TPU_MULTIHOST_BACKEND": "ray"})
-    def test_pp_config_with_ray(self, mock_get_cores, mock_vllm_config):
+    def test_pp_config_with_ray(self, mock_get_cores, mock_ordered_chips,
+                                mock_vllm_config):
         """Tests PPConfig when using Ray multi-host backend."""
         mock_get_cores.return_value = 2
         mock_vllm_config.sharding_config.total_devices = 4
@@ -147,6 +200,69 @@ class TestPPConfig:
 
 class TestTPUWorker:
     """Test suite for the TPUWorker class."""
+
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids',
+           return_value=[1, 2, 6, 3, 4, 0, 7, 5])
+    @patch('tpu_inference.tpu_info.get_num_chips', return_value=8)
+    @patch('tpu_inference.tpu_info.get_num_cores_per_chip', return_value=1)
+    def test_setup_dp_chip_isolation_tray_ordered(self, mock_get_cores,
+                                                  mock_get_chips,
+                                                  mock_ordered_chips,
+                                                  mock_vllm_config):
+        """Tests multi-process DP chip isolation uses tray-ordered chips."""
+        mock_vllm_config.sharding_config.total_devices = 4
+        mock_vllm_config.parallel_config.data_parallel_index = 1
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=['tpu:0'])
+
+        with patch.dict('os.environ', {}, clear=False):
+            os.environ.pop("ALLOW_MULTIPLE_LIBTPU_LOAD", None)
+            worker._setup_dp_chip_isolation()
+            assert os.environ["TPU_VISIBLE_CHIPS"] == "4,0,7,5"
+            assert os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] == "2,2,1"
+            assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "true"
+
+    @patch('tpu_inference.worker.tpu_worker.jax_parallel_state')
+    @patch('tpu_inference.worker.tpu_worker.ensure_model_parallel_initialized')
+    @patch('tpu_inference.worker.tpu_worker.init_distributed_environment')
+    @patch('tpu_inference.worker.tpu_worker.TPUModelRunner')
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('tpu_inference.tpu_info.get_ordered_chip_ids',
+           return_value=[1, 2, 6, 3, 4, 0, 7, 5])
+    @patch('tpu_inference.tpu_info.get_num_cores_per_chip', return_value=1)
+    def test_init_device_pp_sets_allow_multiple_libtpu_load(
+            self, mock_get_cores, mock_ordered_chips, mock_jax, mock_utils,
+            mock_runner_cls, mock_init_dist, mock_ensure_mp,
+            mock_jax_parallel_state, mock_vllm_config):
+        """Tests PP init_device sets ALLOW_MULTIPLE_LIBTPU_LOAD for 2,2,1 trays."""
+        mock_jax_parallel_state.BASE_TPU_PROCESS_PORT = 8476
+        mock_vllm_config.parallel_config.pipeline_parallel_size = 2
+        mock_vllm_config.sharding_config.total_devices = 4
+        mock_devices = ['tpu:0', 'tpu:1', 'tpu:2', 'tpu:3']
+
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=1,
+                           rank=1,
+                           distributed_init_method="test_method",
+                           devices=mock_devices)
+
+        with patch.dict('os.environ', {}, clear=False):
+            os.environ.pop("TPU_VISIBLE_CHIPS", None)
+            os.environ.pop("ALLOW_MULTIPLE_LIBTPU_LOAD", None)
+            worker.init_device()
+            assert os.environ["TPU_VISIBLE_CHIPS"] == "4,0,7,5"
+            assert os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] == "2,2,1"
+            assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "true"
+
+        with patch.dict('os.environ', {"TPU_MULTIHOST_BACKEND": "ray"},
+                        clear=False):
+            os.environ.pop("ALLOW_MULTIPLE_LIBTPU_LOAD", None)
+            worker.init_device()
+            assert "ALLOW_MULTIPLE_LIBTPU_LOAD" not in os.environ
 
     #
     # --- Initialization Tests ---
@@ -280,7 +396,8 @@ class TestTPUWorker:
     @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_init_device_with_provided_devices(
             self, mock_ensure_kv_transfer_initialized, mock_jax, mock_utils,
-            mock_runner_cls, mock_vllm_config, mock_get_pp_group):
+            mock_runner_cls, mock_vllm_config, mock_get_pp_group,
+            mock_vllm_parallel_init):
         """Tests init_device when devices are provided during construction."""
         mock_devices = ['tpu:0', 'tpu:1']
         worker = TPUWorker(vllm_config=mock_vllm_config,
@@ -306,7 +423,7 @@ class TestTPUWorker:
     @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_init_device_autodetects_devices(
             self, mock_ensure_kv_transfer_initialized, mock_jax, mock_utils,
-            mock_runner_cls, mock_vllm_config):
+            mock_runner_cls, mock_vllm_config, mock_vllm_parallel_init):
         """Tests init_device when devices are auto-detected via JAX."""
         worker = TPUWorker(
             vllm_config=mock_vllm_config,
@@ -589,7 +706,7 @@ class TestTPUWorker:
         "worker_method_name, runner_method_name, method_args", [
             ("load_model", "load_model", []),
             ("get_model", "get_model", []),
-            ("get_kv_cache_spec", "get_kv_cache_spec", []),
+            ("get_kv_cache_layer_configs", "get_kv_cache_layer_configs", []),
         ])
     def test_runner_passthrough_methods(self, worker_method_name,
                                         runner_method_name, method_args,
@@ -676,7 +793,8 @@ class TestTPUWorker:
     def test_init_device_with_ray(self, mock_ensure_kv_transfer_initialized,
                                   mock_jax_parallel_state, mock_jax,
                                   mock_utils, mock_runner_cls,
-                                  mock_vllm_config, mock_get_pp_group):
+                                  mock_vllm_config, mock_get_pp_group,
+                                  mock_vllm_parallel_init):
         """Tests init_device behavior with Ray multi-host backend."""
         mock_vllm_config.parallel_config.pipeline_parallel_size = 2
         worker = TPUWorker(vllm_config=mock_vllm_config,
@@ -836,3 +954,328 @@ class TestTPUWorker:
             worker.bind_raiden_sync(worker_index=0)
             mock_sync_cls.assert_called_once()
             assert mock_sync_cls.call_args.kwargs["worker_index"] == 3
+            assert "delta_layers" not in mock_sync_cls.call_args.kwargs
+
+    def test_init_weight_transfer_engine_omits_delta_layers_by_default(
+            self, mock_vllm_config):
+        worker = self._weight_update_worker(mock_vllm_config)
+        worker.bind_raiden_sync = MagicMock()
+        worker.init_weight_transfer_engine({
+            "worker_index": 2,
+            "parallelism": 4,
+            "job_name": "rollout",
+        })
+        worker.bind_raiden_sync.assert_called_once_with(
+            worker_index=2,
+            parallelism=4,
+            job_name="rollout",
+        )
+        worker.bind_raiden_sync.reset_mock()
+        worker.init_weight_transfer_engine({"delta_layers": None})
+        assert "delta_layers" not in worker.bind_raiden_sync.call_args.kwargs
+
+    def test_bind_raiden_sync_forwards_delta_layers_and_checks_rebind(
+            self, mock_vllm_config):
+        from types import SimpleNamespace
+
+        from tpu_inference.rl import raiden_worker_sync
+
+        worker = self._weight_update_worker(mock_vllm_config)
+
+        class _FakeDevice:
+            platform = "tpu"
+
+        fake_dev = _FakeDevice()
+        fake_mesh = SimpleNamespace(axis_names=("x", ), shape={"x": 1})
+        fake_sharding = SimpleNamespace(
+            mesh=fake_mesh,
+            spec=("x", ),
+            shard_shape=lambda shape: shape,
+            devices_indices_map=lambda shape: {
+                fake_dev: (slice(0, 4), slice(0, 8)),
+            },
+        )
+        fake_arr = SimpleNamespace(
+            shape=(4, 8),
+            ndim=2,
+            size=32,
+            nbytes=64,
+            dtype=raiden_worker_sync.jnp.dtype(
+                raiden_worker_sync.jnp.bfloat16),
+            devices=lambda: [fake_dev],
+            sharding=fake_sharding,
+            addressable_shards=[
+                SimpleNamespace(device=fake_dev,
+                                data=SimpleNamespace(nbytes=64))
+            ],
+        )
+        state = {"base": {"decoder": {"layers_0": {"wi": fake_arr}}}}
+        worker.get_weights_state = MagicMock(return_value=state)
+
+        raw_key = "['base']['decoder']['layers_0']['wi']"
+        canonical_key = "decoder.layers.0.wi"
+        delta_layers = {
+            raw_key: {
+                "capacity": 64,
+                "trainer_shards": [2, 4],
+            }
+        }
+
+        class FakeNativeSync:
+
+            def __init__(self, arrays, **kwargs):
+                self.arrays = arrays
+                self.kwargs = kwargs
+                self.local_port = 5555
+                self.listener_port = 6666
+                self.num_shards = 1
+                self.rebound = 0
+
+            def bind_weights(self, arrays):
+                self.arrays = arrays
+                self.rebound += 1
+
+            def delta_patch_layers(self):
+                return [{
+                    "patch_layer_idx": 1,
+                    "weight_layer_idx": 0,
+                    "patch_capacity": 64,
+                    "segment_words": 81,
+                    "segments_per_shard": [8],
+                }]
+
+        with patch.object(
+                raiden_worker_sync,
+                "_ws_lib",
+                SimpleNamespace(WeightSynchronizer=FakeNativeSync),
+        ):
+            # Failed initial bind does not cache a broken RaidenWorkerSync.
+            with pytest.raises(RuntimeError, match="not bound"):
+                worker.bind_raiden_sync(
+                    worker_index=1,
+                    parallelism=8,
+                    job_name="replica_0",
+                    delta_layers={
+                        "nonexistent": {
+                            "capacity": 64,
+                            "trainer_shards": [2, 4],
+                        }
+                    },
+                )
+            assert worker._raiden_rl_weight_sync is None
+
+            worker.init_weight_transfer_engine({
+                "worker_index": 1,
+                "parallelism": 8,
+                "job_name": "replica_0",
+                "delta_layers": delta_layers,
+            })
+            sync = worker._raiden_rl_weight_sync
+            assert sync is not None
+            assert sync._sync.kwargs["delta_layers"] == {
+                0: {
+                    "patch_capacity": 64,
+                    "sender_shards": [2, 4],
+                }
+            }
+
+            # Rebind with equivalent canonical key and tuple trainer_shards succeeds.
+            worker.bind_raiden_sync(
+                worker_index=1,
+                parallelism=8,
+                job_name="replica_1",
+                delta_layers={
+                    canonical_key: {
+                        "capacity": 64,
+                        "trainer_shards": (2, 4),
+                    }
+                },
+            )
+            assert sync.job_name == "replica_1"
+            assert sync._sync.rebound == 1
+
+            # Rebind omitting delta_layers preserves existing config.
+            worker.bind_raiden_sync(worker_index=1,
+                                    parallelism=8,
+                                    job_name="replica_2")
+            assert sync.job_name == "replica_2"
+            assert sync._sync.rebound == 2
+
+            # Rebind with different delta_layers fails loudly without mutating state.
+            with pytest.raises(RuntimeError, match="delta_layers"):
+                worker.bind_raiden_sync(worker_index=9,
+                                        parallelism=8,
+                                        job_name="bad_replica",
+                                        delta_layers={})
+            assert sync.job_name == "replica_2"
+            assert sync.worker_index == 1
+            assert sync._sync.rebound == 2
+
+    def test_get_weight_mesh_shapes_is_readonly_and_canonical(
+            self, mock_vllm_config):
+        worker = self._weight_update_worker(mock_vllm_config)
+
+        class _FakeDevice:
+            platform = "tpu"
+
+        class _FakeSharding:
+
+            def __init__(self, mesh_shape):
+                self._mesh_shape = mesh_shape
+
+            def shard_shape(self, global_shape):
+                return tuple(g // m
+                             for g, m in zip(global_shape, self._mesh_shape))
+
+        created_arrays = []
+
+        class _FakeArray:
+
+            def __init__(self, shape, dtype, sharding):
+                self.shape = shape
+                self.dtype = np.dtype(dtype)
+                self.ndim = len(shape)
+                self.sharding = sharding
+                self.block_calls = 0
+                created_arrays.append(self)
+
+            def devices(self):
+                return {_FakeDevice()}
+
+            def block_until_ready(self):
+                self.block_calls += 1
+                return self
+
+        state = {
+            "base": {
+                "decoder": {
+                    "layers_0": {
+                        "moe": {
+                            "routed_experts": {
+                                "wo_scale":
+                                _FakeArray((512, 1, 4096), np.float32,
+                                           _FakeSharding((8, 1, 1))),
+                            },
+                            "shared_expert": {
+                                "wi_0": {
+                                    "kernel":
+                                    _FakeArray((4096, 1024), np.float32,
+                                               _FakeSharding((1, 8))),
+                                },
+                            },
+                        },
+                        "cache": {
+                            "k":
+                            _FakeArray((4, 8), np.float32, _FakeSharding(
+                                (1, 1))),
+                        },
+                    },
+                },
+                "token_embedder": {
+                    "embedding":
+                    _FakeArray((248320, 4096), np.float32, _FakeSharding(
+                        (8, 1))),
+                },
+            }
+        }
+        worker.get_weights_state = MagicMock(return_value=state)
+
+        with patch("tpu_inference.rl.raiden_worker_sync.RaidenWorkerSync"
+                   ) as mock_sync_cls:
+            mesh_shapes = worker.get_weight_mesh_shapes()
+            mock_sync_cls.assert_not_called()
+
+        assert worker._raiden_rl_weight_sync is None
+        assert all(a.block_calls == 0 for a in created_arrays)
+        assert mesh_shapes == {
+            "decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1],
+            "decoder.layers.0.moe.shared_expert.wi.0.kernel": [1, 8],
+            "token_embedder.embedding": [8, 1],
+        }
+
+        # Conflicting canonical keys fail loudly instead of silently overwriting.
+        conflict_state = {
+            "base": {
+                "w": _FakeArray((8, 8), np.float32, _FakeSharding((2, 4)))
+            },
+            "model": {
+                "w": _FakeArray((8, 8), np.float32, _FakeSharding((4, 2)))
+            },
+        }
+        worker.get_weights_state = MagicMock(return_value=conflict_state)
+        with pytest.raises(RuntimeError, match="ambiguous"):
+            worker.get_weight_mesh_shapes()
+
+    def test_raiden_h2d_attaches_round_metrics_without_extra_rpc(
+            self, mock_vllm_config):
+        worker = self._weight_update_worker(mock_vllm_config)
+        fake_sync = MagicMock()
+        fake_sync.round_metrics.return_value = {
+            "h2h_recv_span_ms": 150.0,
+            "h2d_active_ms": 25.0,
+            "h2d_span_ms": 140.0,
+            "h2d_work_ms": 30.0,
+            "h2d_tail_ms": 3.0,
+            "delta_validate_ms": 0.0,
+            "delta_apply_ms": 0.0,
+            "delta_h2d_ms": 0.0,
+        }
+        raw_checksums = {"__grand_total__": 42.0}
+        fake_sync.checksums.return_value = raw_checksums
+        worker._raiden_rl_weight_sync = fake_sync
+
+        with patch("tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
+                   False):
+            res = worker.raiden_h2d(uuid=7)
+        fake_sync.h2d.assert_called_once_with(uuid=7)
+        assert res == {
+            "__raiden_metrics__": fake_sync.round_metrics.return_value
+        }
+
+        with patch("tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
+                   True):
+            res_verify = worker.raiden_h2d(uuid=8)
+        assert res_verify["__grand_total__"] == 42.0
+        assert res_verify[
+            "__raiden_metrics__"] == fake_sync.round_metrics.return_value
+        # checksums() dict is copied rather than mutated in-place.
+        assert "__raiden_metrics__" not in raw_checksums
+
+        # Empty metrics omits "__raiden_metrics__".
+        fake_sync.round_metrics.return_value = {}
+        with patch("tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
+                   False):
+            assert worker.raiden_h2d(uuid=9) == {}
+
+    def test_get_mamba_num_blocks_excludes_spec_scratch_in_align_mode(
+            self, mock_vllm_config):
+        """TPUWorker.get_mamba_num_blocks returns scheduler-usable blocks
+        (excluding runner-owned speculative verify-window scratch slots)."""
+        from types import SimpleNamespace
+
+        from tpu_inference.core.mamba_prefix_caching import \
+            set_mamba_prefix_caching
+        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test")
+        runner = MagicMock()
+        runner.vllm_config = mock_vllm_config
+        runner.max_num_reqs = 16
+        runner.dp_size = 2
+        set_mamba_prefix_caching(mock_vllm_config.cache_config, True)
+        mock_vllm_config.speculative_config = SimpleNamespace(
+            method="ngram", num_speculative_tokens=3)
+        runner.kv_cache_manager = KVCacheManager(runner)
+        worker.model_runner = runner
+
+        assert worker.get_mamba_num_blocks() is None
+
+        runner.kv_cache_manager.actual_mamba_num_blocks = 200
+        # 8 reqs/rank * (3 + 1) = 32 scratch slots/rank -> 64 across 2 DP ranks.
+        assert worker.get_mamba_num_blocks() == 136
+
+        set_mamba_prefix_caching(mock_vllm_config.cache_config, False)
+        assert worker.get_mamba_num_blocks() == 200

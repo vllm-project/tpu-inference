@@ -12,16 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+from unittest import mock
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tpu_inference import envs
 from tpu_inference.layers.common.attention_metadata import (
-    AttentionMetadata, GroupedAttentionMetadata)
+    AttentionMetadata, GroupedAttentionMetadata, MambaMetadata)
 from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
+from tpu_inference.layers.jax.sample import sampling
 from tpu_inference.layers.jax.sample.sampling_metadata import \
     TPUSupportedSamplingMetadata
+from tpu_inference.runner import decode_loop as decode_loop_module
 from tpu_inference.runner.decode_loop import (TpuSamplingState,
                                               _decode_core_impl, _split_rngs,
                                               _update_loop_state,
@@ -128,7 +134,6 @@ def test_continue_decode_early_exit():
     seq_lens = jnp.array([1, 1], dtype=jnp.int32)
     query_start_loc = jnp.array([0, 1, 2], dtype=jnp.int32)
     request_distribution = jnp.array([0, 0], dtype=jnp.int32)
-    mamba_state_indices = None
 
     attn_metadata = AttentionMetadata(
         input_positions=input_positions,
@@ -136,7 +141,7 @@ def test_continue_decode_early_exit():
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
         request_distribution=request_distribution,
-        mamba_state_indices=mamba_state_indices,
+        mamba=None,
     )
 
     init_state = TpuSamplingState(
@@ -246,7 +251,7 @@ def test_continue_decode_with_experts():
         seq_lens=jnp.array([1, 1], dtype=jnp.int32),
         query_start_loc=jnp.array([0, 1, 2], dtype=jnp.int32),
         request_distribution=jnp.array([0, 0], dtype=jnp.int32),
-        mamba_state_indices=None,
+        mamba=None,
     )
 
     init_state = TpuSamplingState(
@@ -324,7 +329,7 @@ def test_continue_decode_no_exit_on_eos():
         seq_lens=jnp.array([1, 1], dtype=jnp.int32),
         query_start_loc=jnp.array([0, 1, 2], dtype=jnp.int32),
         request_distribution=jnp.array([0, 0], dtype=jnp.int32),
-        mamba_state_indices=None,
+        mamba=None,
     )
 
     init_state = TpuSamplingState(
@@ -506,6 +511,94 @@ def test_continue_decode_no_exit_on_eos_drops_eos_reduction():
     assert "reduce_or" not in _lower_decode_core(-1)
 
 
+def _primitive_names(jaxpr):
+    """Primitive names in a jaxpr, including nested sub-jaxprs."""
+    names = set()
+    for eqn in jaxpr.eqns:
+        names.add(eqn.primitive.name)
+        for param in eqn.params.values():
+            for sub in param if isinstance(param, (list, tuple)) else [param]:
+                sub = getattr(sub, "jaxpr", sub)
+                if hasattr(sub, "eqns"):
+                    names |= _primitive_names(sub)
+    return names
+
+
+def test_continue_decode_checks_sampling_support_once():
+    """sample() checks that every row fits the distributed candidate sampler.
+    The check reduces over the batch, which is a cross-DP all-reduce in the
+    multi-device program. The sampling params are fixed for the whole loop, so
+    the check must run once before the while_loop, not on every step.
+    """
+    batch_size = 2
+
+    def mock_model_fn(state, kv_caches, current_tokens, attn_metadata, *args,
+                      **kwargs):
+        hidden_states = attn_metadata.input_positions.astype(jnp.float32)[:,
+                                                                          None,
+                                                                          None]
+        return kv_caches, hidden_states, None, None
+
+    def mock_compute_logits_fn(state, hidden_states, _):
+        logits = jnp.zeros((batch_size, 100))
+        return logits.at[:, 0].set(hidden_states[:, 0, 0])
+
+    def mock_sample_fn(rng, mesh, logits, sampling_metadata, **kwargs):
+        supported = sampling._can_sample_distributed(sampling_metadata)
+        tokens = jnp.where(supported, jnp.argmax(logits, axis=-1), 0)
+        return tokens.astype(jnp.int32), None
+
+    def run(sampling_metadata):
+        step_rngs, _ = _split_rngs(jax.random.PRNGKey(0), 5, 5)
+        return _decode_core_impl(
+            state={},
+            kv_caches=[jnp.zeros((2, 10))],
+            step_rngs=step_rngs,
+            sampling_metadata=sampling_metadata,
+            inputs_embeds=None,
+            lora_metadata=None,
+            intermediate_tensors=None,
+            block_tables=jnp.zeros((2, 16), dtype=jnp.int32),
+            query_start_loc=jnp.array([0, 1, 2], dtype=jnp.int32),
+            request_distribution=jnp.array([0, 0], dtype=jnp.int32),
+            mamba_state_indices=None,
+            current_tokens=jnp.array([10, 20], dtype=jnp.int32),
+            active_mask=jnp.array([True, True], dtype=jnp.bool_),
+            input_positions=jnp.array([0, 0], dtype=jnp.int32),
+            seq_lens=jnp.array([1, 1], dtype=jnp.int32),
+            model_fn=mock_model_fn,
+            compute_logits_fn=mock_compute_logits_fn,
+            sample_fn=mock_sample_fn,
+            mesh=None,
+            max_decode_steps=5,
+            static_max_decode_steps=5,
+            eos_token_id=(99, ),
+            padding_token_id=-1,
+            dp_size=1,
+            pad_len=0,
+            collect_expert_indices=False,
+            layer_name_to_kvcache_index=(),
+            is_first_rank=True,
+            is_last_rank=True,
+            max_logprobs=0,
+            logprobs_mode="raw",
+            continue_decode_eos_check_interval=-1,
+        )
+
+    metadata = TPUSupportedSamplingMetadata(
+        temperature=jnp.full((batch_size, ), 0.7, dtype=jnp.float32),
+        top_k=jnp.full((batch_size, ), 20, dtype=jnp.int32),
+        top_p=jnp.full((batch_size, ), 0.9, dtype=jnp.float32),
+        do_sampling=True,
+    )
+    jaxpr = jax.make_jaxpr(run)(metadata).jaxpr
+    loops = [eqn for eqn in jaxpr.eqns if eqn.primitive.name == "while"]
+    assert len(loops) == 1
+    assert "reduce_and" in _primitive_names(jaxpr)
+    assert "reduce_and" not in _primitive_names(
+        loops[0].params["body_jaxpr"].jaxpr)
+
+
 def test_continue_decode_exit_on_eos_interval():
     batch_size = 2
     max_decode_steps = 10
@@ -520,7 +613,7 @@ def test_continue_decode_exit_on_eos_interval():
         seq_lens=jnp.array([1, 1], dtype=jnp.int32),
         query_start_loc=jnp.array([0, 1, 2], dtype=jnp.int32),
         request_distribution=jnp.array([0, 0], dtype=jnp.int32),
-        mamba_state_indices=None,
+        mamba=None,
     )
 
     init_state = TpuSamplingState(
@@ -722,7 +815,7 @@ def test_continue_decode_grouped_attention_metadata_gdn(uses_mrope):
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
                 request_distribution=request_distribution,
-                mamba_state_indices=mamba_state_indices,
+                mamba=MambaMetadata(state_indices=mamba_state_indices),
                 padded_num_reqs=padded_num_reqs,
             ),
             AttentionMetadata(
@@ -731,7 +824,7 @@ def test_continue_decode_grouped_attention_metadata_gdn(uses_mrope):
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
                 request_distribution=request_distribution,
-                mamba_state_indices=mamba_state_indices,
+                mamba=MambaMetadata(state_indices=mamba_state_indices),
                 padded_num_reqs=padded_num_reqs,
             ),
         ),
@@ -758,7 +851,7 @@ def test_continue_decode_grouped_attention_metadata_gdn(uses_mrope):
         assert shared_am is not None
         assert shared_am.padded_num_reqs == padded_num_reqs
         pos_1d = positions[0] if positions.ndim == 2 else positions
-        hidden_states = (pos_1d + attn_layer1.mamba_state_indices).astype(
+        hidden_states = (pos_1d + attn_layer1.mamba.state_indices).astype(
             jnp.float32)[:, None, None]
         experts = jnp.ones((1, batch_size, 2), dtype=jnp.int32)
         return kv_caches, hidden_states, None, experts
@@ -836,7 +929,7 @@ def test_continue_decode_expert_shape_in_jit():
             query_start_loc=jnp.arange(batch_size + 1, dtype=jnp.int32),
             request_distribution=jnp.array(
                 [batch_size, batch_size, batch_size], dtype=jnp.int32),
-            mamba_state_indices=None,
+            mamba=None,
         )
         return TpuSamplingState(
             current_tokens=jnp.ones((batch_size, ), dtype=jnp.int32),
@@ -917,3 +1010,141 @@ def test_continue_decode_expert_shape_in_jit():
     assert all_expert_indices_3 is not None
     assert all_expert_indices_3.shape == (3, 2, 4, 4)
     assert trace_count > first_call_traces
+
+
+def _run_recording_attention_seq_lens(skip_finished_rows_kv):
+    """2 rows, 5 steps: row 0 samples EOS at position 2, row 1 never. The
+    stub model stores each step's attention seq_lens in the KV caches: the
+    per-layer metadata's in the first and the shared metadata's (which vLLM
+    models read) in the second, so the returned caches hold the last step's."""
+    batch_size = 2
+    eos_at = jnp.array([2, -1], dtype=jnp.int32)
+    init_state = TpuSamplingState(
+        current_tokens=jnp.array([10, 20], dtype=jnp.int32),
+        active_mask=jnp.array([True, True], dtype=jnp.bool_),
+        attn_metadata=AttentionMetadata(
+            input_positions=jnp.array([0, 0], dtype=jnp.int32),
+            block_tables=jnp.zeros((2, 16), dtype=jnp.int32),
+            seq_lens=jnp.array([1, 1], dtype=jnp.int32),
+            query_start_loc=jnp.array([0, 1, 2], dtype=jnp.int32),
+            request_distribution=jnp.array([0, 0], dtype=jnp.int32),
+            mamba=None,
+        ),
+        step_counter=jnp.array(0, dtype=jnp.int32),
+    )
+
+    def mock_model_fn(state, kv_caches, current_tokens, attn_metadata, *args,
+                      **kwargs):
+        hidden_states = attn_metadata.input_positions.astype(jnp.float32)[:,
+                                                                          None,
+                                                                          None]
+        return ([
+            attn_metadata.seq_lens,
+            kwargs["shared_attention_metadata"].seq_lens
+        ], hidden_states, None, None)
+
+    def mock_compute_logits_fn(state, hidden_states, _):
+        logits = jnp.zeros((batch_size, 100))
+        return logits.at[:, 0].set(hidden_states[:, 0, 0])
+
+    def mock_sample_fn(rng, mesh, logits, sampling_metadata, **kwargs):
+        pos = logits[:, 0].astype(jnp.int32)
+        return jnp.where(pos == eos_at, 99, 100 + pos), None
+
+    return continue_decode(
+        state={},
+        model_fn=mock_model_fn,
+        compute_logits_fn=mock_compute_logits_fn,
+        sample_fn=mock_sample_fn,
+        init_state=init_state,
+        kv_caches=[
+            jnp.zeros((batch_size, ), dtype=jnp.int32) for _ in range(2)
+        ],
+        max_decode_steps=5,
+        static_max_decode_steps=5,
+        eos_token_id=(99, ),
+        padding_token_id=-1,
+        rng=jax.random.PRNGKey(0),
+        mesh=None,
+        sampling_metadata=None,
+        continue_decode_eos_check_interval=-1,
+        skip_finished_rows_kv=skip_finished_rows_kv,
+    )
+
+
+def test_continue_decode_finished_rows_skip_kv():
+    """A finished row reads no KV (attention seq_lens 1); the carried
+    seq_lens, the tokens and the active rows do not change."""
+    tokens_off, kv_off, state_off, _, _, _ = (
+        _run_recording_attention_seq_lens(False))
+    tokens_on, kv_on, state_on, _, _, _ = (
+        _run_recording_attention_seq_lens(True))
+
+    # Last step: row 0 finished at step 2, row 1 is at seq_len 5. Both the
+    # per-layer and the shared attention metadata carry the clamp.
+    for recorded in (0, 1):
+        np.testing.assert_array_equal(kv_off[recorded], [3, 5])
+        np.testing.assert_array_equal(kv_on[recorded], [1, 5])
+    np.testing.assert_array_equal(tokens_on, tokens_off)
+    np.testing.assert_array_equal(state_on.attn_metadata.seq_lens,
+                                  state_off.attn_metadata.seq_lens)
+    np.testing.assert_array_equal(state_on.attn_metadata.seq_lens, [3, 6])
+    np.testing.assert_array_equal(state_on.active_mask, [False, True])
+
+
+@pytest.mark.parametrize("dp_size,pad_len", [(1, 0), (2, 0), (2, 1)])
+def test_finished_rows_attention_seq_lens(dp_size, pad_len):
+    active = jnp.array([True, False, False, True])
+    rows_per_rank = 4 // dp_size
+    seq_lens_2d = np.full((dp_size, rows_per_rank + pad_len), 7, np.int32)
+    seq_lens_2d[0, 1] = 0  # An empty row keeps seq_lens 0.
+    seq_lens = jnp.asarray(seq_lens_2d.ravel())
+
+    out = np.asarray(
+        decode_loop_module._finished_rows_attention_seq_lens(
+            active, seq_lens, dp_size, pad_len)).reshape(dp_size, -1)
+
+    finished = ~np.asarray(active).reshape(dp_size, rows_per_rank)
+    expected = seq_lens_2d.copy()
+    expected[:, :rows_per_rank][finished
+                                & (seq_lens_2d[:, :rows_per_rank] > 0)] = 1
+    np.testing.assert_array_equal(out, expected)
+
+
+def _skip_kv_config(prefix_caching=False,
+                    kv_transfer=False,
+                    speculative=False,
+                    prefill_cp_size=1,
+                    hybrid=False):
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
+        kv_transfer_config=object() if kv_transfer else None,
+        speculative_config=object() if speculative else None,
+        sharding_config=SimpleNamespace(prefill_cp_size=prefill_cp_size),
+        model_config=SimpleNamespace(is_hybrid=hybrid),
+    )
+
+
+def test_finished_rows_can_skip_kv():
+    can_skip = decode_loop_module.finished_rows_can_skip_kv
+    mesh = SimpleNamespace(shape={"data": 1, "model": 8})
+    assert can_skip(_skip_kv_config(), mesh)
+    assert not can_skip(_skip_kv_config(prefix_caching=True), mesh)
+    assert not can_skip(_skip_kv_config(prefix_caching=None), mesh)
+    # A KV connector may save or send the slot the pad KV overwrites.
+    assert not can_skip(_skip_kv_config(kv_transfer=True), mesh)
+    assert not can_skip(_skip_kv_config(speculative=True), mesh)
+    assert not can_skip(_skip_kv_config(prefill_cp_size=2), mesh)
+    assert not can_skip(_skip_kv_config(hybrid=True), mesh)
+    assert not can_skip(_skip_kv_config(),
+                        SimpleNamespace(shape={
+                            "dcp": 2,
+                            "model": 4
+                        }))
+    assert not can_skip(_skip_kv_config(),
+                        SimpleNamespace(shape={
+                            "pcp": 2,
+                            "model": 4
+                        }))
+    with mock.patch.object(envs, "USE_BATCHED_RPA_KERNEL", True):
+        assert not can_skip(_skip_kv_config(), mesh)

@@ -24,7 +24,7 @@ import torch
 from flax import nnx
 from jax.sharding import Mesh, PartitionSpec
 from parameterized import parameterized
-from vllm.config import AuxOutputConfig, ModelConfig
+from vllm.config import AuxOutputConfig, LoadConfig, ModelConfig
 
 # Assuming the model file is named deepseek_v3.py
 import tpu_inference.kernels.mla.v1.kernel as mla
@@ -75,8 +75,7 @@ class MockVllmConfig:
         hf_config.num_nextn_predict_layers = 1
         self.model_config.hf_config = hf_config
 
-        self.load_config = MagicMock()
-        self.load_config.download_dir = None
+        self.load_config = LoadConfig()
 
         self.cache_config = MagicMock()
         self.cache_config.cache_dtype = "auto"
@@ -429,7 +428,7 @@ class TestDeepSeekV3WeightLoader:
             assert mock_var.array.scale.value is not None
 
 
-# TODO (jacobplatin): remove once refactoring is complete
+# TODO: remove once refactoring is complete
 class TestDeepSeekV3NativeFP8:
     """Tests specifically for the native FP8 path with quantization blocks."""
 
@@ -705,8 +704,8 @@ class TestDeepseekV3Attention(unittest.TestCase):
             self.assertEqual(output.shape, (seq_len, hidden_size))
             self.assertEqual(new_kv_cache.shape, kv_cache.shape)
 
-    @parameterized.expand(
-        [["auto"]])  # TODO (gpolovets): MLA kernel does not support fp8 yet
+    @parameterized.expand([["auto"]
+                           ])  # TODO: MLA kernel does not support fp8 yet
     def test_deepseek_v3_mla_forward_pass(self, kv_cache_str):
         """
         Tests DeepseekV3MLA.

@@ -20,8 +20,10 @@ import jax
 import jax.numpy as jnp
 from vllm.v1.outputs import LogprobsTensors
 
+from tpu_inference import envs
 from tpu_inference.layers.common.attention_metadata import (
-    AttentionMetadata, GroupedAttentionMetadata, SharedAttentionMetadata)
+    AttentionMetadata, GroupedAttentionMetadata, MambaMetadata,
+    SharedAttentionMetadata)
 from tpu_inference.models.common.compiler_options import (
     get_sampling_compiler_options, get_step_fn_compiler_options)
 
@@ -51,6 +53,8 @@ def _build_attn_metadata(
     padded_num_reqs: int,
     layer_names_per_group: tuple[tuple[str, ...], ...] | None,
 ) -> AttentionMetadata | GroupedAttentionMetadata:
+    mamba = (MambaMetadata(state_indices=mamba_state_indices)
+             if mamba_state_indices is not None else None)
     if layer_names_per_group is None:
         return AttentionMetadata(
             input_positions=input_positions,
@@ -58,7 +62,7 @@ def _build_attn_metadata(
             seq_lens=seq_lens,
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
-            mamba_state_indices=mamba_state_indices,
+            mamba=mamba,
             padded_num_reqs=padded_num_reqs,
         )
     return GroupedAttentionMetadata(
@@ -69,7 +73,7 @@ def _build_attn_metadata(
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
                 request_distribution=request_distribution,
-                mamba_state_indices=mamba_state_indices,
+                mamba=mamba,
                 padded_num_reqs=padded_num_reqs,
             ) for bt in block_tables),
         layer_names_per_group=layer_names_per_group,
@@ -135,6 +139,58 @@ def _update_loop_state(
     return new_active_mask, next_input_ids, new_positions, new_seq_lens, step_record_tokens, any_hit_eos
 
 
+def finished_rows_can_skip_kv(vllm_config: Any, mesh: Any) -> bool:
+    """Whether the fused decode loop may stop finished rows reading their KV.
+
+    A row that sampled EOS stays in the batch until the window ends, and its
+    attention output is discarded (its later tokens are padding). Giving it
+    seq_lens=1 in the attention metadata skips reading its KV; the pad KV of
+    that step then goes to slot 0 of the row's own first page instead of the
+    slot after its last token. Neither slot is read again, which holds when no
+    page is shared between requests and only the per-sequence attention
+    kernel reads this metadata, so this is False when any of these is on:
+    prefix caching, a KV connector (`kv_transfer_config`, which may save or
+    send the overwritten slot), speculative decoding, prefill or decode
+    context parallelism, the batched RPA kernel, or a hybrid (linear
+    attention) model.
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if getattr(cache_config, "enable_prefix_caching", True) is not False:
+        return False
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        return False
+    if getattr(vllm_config, "speculative_config", None) is not None:
+        return False
+    sharding_config = getattr(vllm_config, "sharding_config", None)
+    if (getattr(sharding_config, "prefill_cp_size", 1) or 1) != 1:
+        return False
+    mesh_shape = dict(getattr(mesh, "shape", None) or {})
+    if mesh_shape.get("pcp", 1) != 1 or mesh_shape.get("dcp", 1) != 1:
+        return False
+    if envs.USE_BATCHED_RPA_KERNEL:
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    return not getattr(model_config, "is_hybrid", False)
+
+
+def _finished_rows_attention_seq_lens(active_mask: jax.Array,
+                                      seq_lens: jax.Array, dp_size: int,
+                                      pad_len: int) -> jax.Array:
+    """seq_lens for the attention metadata: 1 for the rows that finished
+    before this step (and have seq_lens > 0), laid out per DP rank as
+    _update_loop_state lays out its increment. The carried seq_lens are not
+    changed."""
+    finished_2d = jnp.logical_not(active_mask).reshape(dp_size, -1)
+    seq_lens_2d = seq_lens.reshape(dp_size, -1)
+    if pad_len > 0:
+        finished_2d = jnp.pad(finished_2d, ((0, 0), (0, pad_len)))
+    else:
+        finished_2d = finished_2d[:, :seq_lens_2d.shape[1]]
+    finished = finished_2d.ravel()
+    return jnp.where(jnp.logical_and(finished, seq_lens > 0),
+                     jnp.ones_like(seq_lens), seq_lens)
+
+
 @functools.partial(jax.jit, static_argnums=(1, ))
 def _split_rngs(rng, static_size, dynamic_size):
     all_rngs = jax.random.split(rng, static_size + 1)
@@ -180,12 +236,19 @@ def _decode_core_impl(
     continue_decode_eos_check_interval: int = 1,
     padded_num_reqs: int = -1,
     layer_names_per_group: tuple[tuple[str, ...], ...] | None = None,
+    skip_finished_rows_kv: bool = False,
 ):
     has_logprobs = False if sampling_metadata is None else sampling_metadata.logprobs
-    from tpu_inference.layers.jax.sample.sampling import \
-        distributed_sampling_allowed
+    from tpu_inference.layers.jax.sample.sampling import (
+        distributed_sampling_allowed, with_distributed_sampling_support)
     allow_distributed_sampling = distributed_sampling_allowed(
         has_logprobs, logprobs_mode)
+    if sampling_metadata is not None:
+        # The sampling params do not change inside the loop. Check once here
+        # whether every row fits the distributed candidate sampler; inside
+        # sample() that check is a cross-DP all-reduce on every decode step.
+        sampling_metadata = with_distributed_sampling_support(
+            sampling_metadata)
 
     # Discover the per-step expert-indices shape at JIT trace time without
     # executing a step. Gated by collect_expert_indices so the abstract trace is
@@ -226,7 +289,6 @@ def _decode_core_impl(
                 seq_lens=seq_lens_arg,
                 query_start_loc=query_start_loc_arg,
                 request_distribution=request_distribution_arg,
-                mamba_state_indices=mamba_state_indices_arg,
                 padded_num_reqs=padded_num_reqs,
             )
             _, _, _, experts = model_fn(
@@ -267,10 +329,12 @@ def _decode_core_impl(
 
     def _run_one_step(step_idx, ct, am, pos, sl, kvc):
         step_rng = step_rngs[step_idx]
+        attn_sl = (_finished_rows_attention_seq_lens(am, sl, dp_size, pad_len)
+                   if skip_finished_rows_kv else sl)
         attn_metadata = _build_attn_metadata(
             input_positions=pos,
             block_tables=block_tables,
-            seq_lens=sl,
+            seq_lens=attn_sl,
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             mamba_state_indices=mamba_state_indices,
@@ -279,10 +343,9 @@ def _decode_core_impl(
         )
         shared_attn_metadata = SharedAttentionMetadata(
             input_positions=pos,
-            seq_lens=sl,
+            seq_lens=attn_sl,
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
-            mamba_state_indices=mamba_state_indices,
             padded_num_reqs=padded_num_reqs,
         )
         kvc, hidden_states, _, expert_indices_step = model_fn(
@@ -487,6 +550,7 @@ def _get_decode_core():
             "continue_decode_eos_check_interval",
             "padded_num_reqs",
             "layer_names_per_group",
+            "skip_finished_rows_kv",
         ),
         donate_argnames=("kv_caches", ),
         compiler_options={
@@ -494,6 +558,18 @@ def _get_decode_core():
             **get_sampling_compiler_options(),
         },
     )(_decode_core_impl)
+
+
+def _sample_in_loop(*args, **kwargs):
+    """`sample` as the fused loop calls it.
+
+    The loop consumes the sampled tokens itself (the next step's inputs and
+    the token buffer, all inside the same jit), so they can stay sharded over
+    the data axes. A module-level function, so that the `sample_fn` static
+    argument stays the same object across calls.
+    """
+    from tpu_inference.layers.jax.sample.sampling import sample
+    return sample.__wrapped__(*args, shard_tokens=True, **kwargs)
 
 
 def continue_decode(
@@ -522,6 +598,7 @@ def continue_decode(
     max_logprobs: int = 0,
     logprobs_mode: str = "raw",
     continue_decode_eos_check_interval: int = 1,
+    skip_finished_rows_kv: bool = False,
 ) -> tuple[jax.Array, Any, TpuSamplingState, jax.Array, jax.Array | None,
            Optional["LogprobsTensors"]]:
     """Run the TPU decode loop as one fused, kv-cache-donating program.
@@ -534,7 +611,9 @@ def continue_decode(
         (rng, mesh, logits, sampling_metadata, allow_distributed_sampling=...)
         -> (next_tokens, _). Must be a stable object (not a per-call closure)
         so the jit cache persists; per-call sampling data is threaded via
-        `sampling_metadata`.
+        `sampling_metadata`. `sample` itself is swapped for
+        `_sample_in_loop`, which samples with `shard_tokens=True` because
+        the loop consumes the tokens inside its own jit.
       init_state: Initial TpuSamplingState.
       kv_caches: KV caches. Donated into the fused loop and returned updated.
       max_decode_steps: Max steps to run (static loop bound).
@@ -560,6 +639,10 @@ def continue_decode(
       logprobs_mode: Logprobs mode from model config. The processed modes
         (see PROCESSED_LOGPROBS_MODES) read sample()'s transformed logits;
         the raw modes read compute_logits' output.
+      continue_decode_eos_check_interval: How often the loop observes the
+        any-row-hit-EOS early exit (<= 0: never).
+      skip_finished_rows_kv: Rows that already finished read no KV in
+        attention; only valid where finished_rows_can_skip_kv() holds.
 
     Returns:
       Tuple of (generated_tokens, final_kv_caches, final_state, final_rng,
@@ -571,7 +654,7 @@ def continue_decode(
     """
     from tpu_inference.layers.jax.sample.sampling import sample
     if sample_fn is sample:
-        sample_fn = sample.__wrapped__
+        sample_fn = _sample_in_loop
 
     first_attn, block_tables, layer_names_per_group = _unpack_attn_metadata(
         init_state.attn_metadata)
@@ -582,6 +665,8 @@ def continue_decode(
     step_rngs, current_rng = _split_rngs(rng, static_max_decode_steps,
                                          max_decode_steps)
 
+    mamba_state_indices = (first_attn.mamba.state_indices
+                           if first_attn.mamba is not None else None)
     (step_counter, current_tokens, active_mask, positions, seq_lens, kv_caches,
      token_buffer, expert_buffer, lp_ids_buffer, lp_val_buffer,
      lp_ranks_buffer) = _get_decode_core()(
@@ -595,7 +680,7 @@ def continue_decode(
          block_tables=block_tables,
          query_start_loc=first_attn.query_start_loc,
          request_distribution=first_attn.request_distribution,
-         mamba_state_indices=first_attn.mamba_state_indices,
+         mamba_state_indices=mamba_state_indices,
          current_tokens=init_state.current_tokens,
          active_mask=init_state.active_mask,
          input_positions=first_attn.input_positions,
@@ -619,6 +704,7 @@ def continue_decode(
          continue_decode_eos_check_interval=continue_decode_eos_check_interval,
          padded_num_reqs=first_attn.padded_num_reqs,
          layer_names_per_group=layer_names_per_group,
+         skip_finished_rows_kv=skip_finished_rows_kv,
      )
 
     final_state = TpuSamplingState(
@@ -630,7 +716,7 @@ def continue_decode(
             seq_lens=seq_lens,
             query_start_loc=first_attn.query_start_loc,
             request_distribution=first_attn.request_distribution,
-            mamba_state_indices=first_attn.mamba_state_indices,
+            mamba_state_indices=mamba_state_indices,
             padded_num_reqs=first_attn.padded_num_reqs,
             layer_names_per_group=layer_names_per_group,
         ),

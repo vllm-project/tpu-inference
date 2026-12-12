@@ -102,7 +102,7 @@ def matmul_kernel(
         if is_last_step:
             acc *= w_scale_ref[...]
             if quantize_activation:
-                # TODO(kyuyeunk): Investigate caching broadcast.
+                # TODO: Investigate caching broadcast.
                 acc *= x_scale_tmp
             out_ref[...] = acc.astype(x_ref_dtype)
         else:
