@@ -26,8 +26,10 @@ from jax.sharding import NamedSharding, PartitionSpec
 from torchax.interop import jax_view, torch_view
 from torchax.ops.mappings import j2t, t2j
 from vllm.config import ParallelConfig, set_current_vllm_config
-from vllm.distributed.parallel_state import (ensure_model_parallel_initialized,
-                                             init_distributed_environment)
+from vllm.distributed.parallel_state import (destroy_model_parallel,
+                                             ensure_model_parallel_initialized,
+                                             init_distributed_environment,
+                                             model_parallel_is_initialized)
 from vllm.engine.arg_utils import EngineArgs
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers import linear as vllm_linear
@@ -208,6 +210,16 @@ def initialize_layer_weights(layer: torch.nn.Module):
 
 
 @pytest.fixture(autouse=True)
+def mock_get_pp_group():
+    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+               return_value=MagicMock(is_first_rank=True,
+                                      is_last_rank=True,
+                                      rank_in_group=0,
+                                      world_size=1)):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def setup_environment():
     # This is a fake config used for init dist env.
     # RowParallelLinear needs dist env to be initialized.
@@ -227,6 +239,8 @@ def setup_environment():
             local_rank=0,
             distributed_init_method=f"file://{temp_file}",
             backend="gloo")
+        if model_parallel_is_initialized():
+            destroy_model_parallel()
         ensure_model_parallel_initialized(1, 1)
 
 
