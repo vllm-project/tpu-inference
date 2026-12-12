@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import functools
 import importlib
 import os
 import random
-from typing import TYPE_CHECKING, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Optional, Tuple, Union
 
 import jax
 import jax.numpy as jnp
@@ -185,6 +186,57 @@ def _disable_uniproc_startup_thread_cap() -> None:
                 "(vllm#58946) on TPU.")
 
 
+class _PaddedNumHeads(int):
+    """int subclass tagging a padded num_attention_heads value.
+
+    Paired with ``_PaddedHiddenSize`` so that only ``hidden_size // num_heads``
+    (e.g. ``Qwen2Attention.__init__``, which ignores ``config.head_dim``)
+    resolves to the unpadded ``head_dim`` without affecting unrelated floor
+    divisions by the same integer (such as ``hidden_size // tp_size``).
+    """
+
+    def __new__(cls, value: int) -> "_PaddedNumHeads":
+        return super().__new__(cls, value)
+
+    def __reduce__(self) -> tuple[type, tuple[int]]:
+        return (_PaddedNumHeads, (int(self), ))
+
+
+class _PaddedHiddenSize(int):
+    """int subclass that returns head_dim when floor-divided by _PaddedNumHeads.
+
+    Required for vLLM model constructors such as ``Qwen2Attention`` that derive
+    ``self.head_dim = hidden_size // self.total_num_heads`` directly from
+    ``config.hidden_size`` and ``config.num_attention_heads`` instead of
+    reading ``config.head_dim``. Plain integer divisors (e.g.,
+    ``hidden_size // 16``) use standard integer division so unrelated
+    arithmetic is unaffected.
+    """
+
+    def __new__(
+        cls,
+        value: int,
+        padded_num_heads: int,
+        head_dim: int,
+    ) -> "_PaddedHiddenSize":
+        obj = super().__new__(cls, value)
+        obj._padded_num_heads = padded_num_heads
+        obj._head_dim = head_dim
+        return obj
+
+    def __floordiv__(self, other: object) -> Any:
+        if (isinstance(other, _PaddedNumHeads)
+                and other == self._padded_num_heads):
+            return self._head_dim
+        return int.__floordiv__(self, other)
+
+    def __reduce__(self) -> tuple[type, tuple[int, int, int]]:
+        return (
+            _PaddedHiddenSize,
+            (int(self), self._padded_num_heads, self._head_dim),
+        )
+
+
 class TpuPlatform(Platform):
     _enum = PlatformEnum.TPU
     device_name: str = "tpu"
@@ -237,6 +289,7 @@ class TpuPlatform(Platform):
         "SKIP_MAMBA_SCHEDULER_BLOCKS",
         "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW",
         "TPU_MESH_ATTN_DP_RING",
+        "TPU_PAD_GQA_HEADS",
     ]
 
     @classmethod
@@ -376,8 +429,259 @@ class TpuPlatform(Platform):
                     os.environ["TPU_MULTIPROCESS_DP"])
 
     @classmethod
-    def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+    def _validate_gqa_padding_model_impl(
+        cls,
+        model_config: Any,
+        vllm_config: Optional[VllmConfig] = None,
+        is_draft_model: Optional[bool] = None,
+    ) -> None:
+        """Fails fast when GQA head padding would run on a non-vLLM backend."""
+        if is_draft_model is None:
+            # Called from ModelConfig.verify_with_parallel_config before
+            # VllmConfig exists; if either target or draft explicitly opts into
+            # vLLM, defer exact role validation to check_and_update_config.
+            if (envs.MODEL_IMPL_TYPE == "vllm"
+                    or envs.DRAFT_MODEL_IMPL_TYPE == "vllm"):
+                return
+            impl_env_name = "MODEL_IMPL_TYPE"
+            impl_env = envs.MODEL_IMPL_TYPE
+        elif is_draft_model:
+            impl_env_name = "DRAFT_MODEL_IMPL_TYPE"
+            impl_env = envs.DRAFT_MODEL_IMPL_TYPE
+        else:
+            impl_env_name = "MODEL_IMPL_TYPE"
+            impl_env = envs.MODEL_IMPL_TYPE
 
+        if impl_env == "vllm":
+            return
+        if impl_env != "auto":
+            raise ValueError(
+                f"TPU_PAD_GQA_HEADS=1 is only supported with the vLLM model "
+                f"implementation ({impl_env_name}=vllm), got "
+                f"{impl_env_name}={impl_env!r}. Set {impl_env_name}=vllm to "
+                f"use GQA head padding.")
+
+        hf_config = (getattr(model_config, "hf_config", None)
+                     or getattr(model_config, "hf_text_config", None))
+        architectures = getattr(hf_config, "architectures", None) or []
+        if not architectures:
+            return
+
+        from tpu_inference.models.common import model_loader
+
+        if vllm_config is not None and len(architectures) == 1:
+            resolved_impl = model_loader.resolve_model_impl_type(
+                vllm_config, is_draft_model=bool(is_draft_model))
+            if resolved_impl == "vllm":
+                return
+        elif architectures[0] in model_loader._VLLM_PREFERRED_ARCHITECTURES:
+            return
+
+        # Unregistered architectures fall back to vLLM in model_loader.get_model;
+        # only reject architectures that actually load through flax_nnx.
+        try:
+            model_loader._get_model_architecture(hf_config)
+        except model_loader.UnsupportedArchitectureError:
+            return
+
+        raise ValueError(
+            f"TPU_PAD_GQA_HEADS=1 is only supported with the vLLM model "
+            f"implementation ({impl_env_name}=vllm), but architecture "
+            f"{architectures[0]!r} resolves to 'flax_nnx' under "
+            f"{impl_env_name}='auto'. Set {impl_env_name}=vllm to use GQA "
+            f"head padding.")
+
+    @classmethod
+    def _maybe_pad_gqa_attention_heads_for_model(
+        cls,
+        model_config: Optional[ModelConfig],
+        parallel_config: Optional[object],
+        *,
+        vllm_config: Optional[VllmConfig] = None,
+        lora_config: Optional[object] = None,
+        is_draft_model: Optional[bool] = None,
+    ) -> None:
+        """Pads GQA query heads when num_attention_heads % tp_size != 0."""
+        if not envs.TPU_PAD_GQA_HEADS:
+            return
+        if model_config is None or parallel_config is None:
+            return
+        tp_size = getattr(parallel_config, "tensor_parallel_size", 1)
+        if not isinstance(tp_size, int) or tp_size <= 1:
+            return
+        hf_text_config = getattr(model_config, "hf_text_config", None)
+        if hf_text_config is None:
+            return
+        if getattr(hf_text_config, "is_heterogeneous", False) is True:
+            logger.warning(
+                "Skipping GQA head padding: heterogeneous per-layer attention "
+                "config is not supported.")
+            return
+        try:
+            orig_num_heads = getattr(
+                hf_text_config,
+                "_unpadded_num_attention_heads",
+                getattr(hf_text_config, "num_attention_heads", None),
+            )
+            num_kv_heads = getattr(hf_text_config, "num_key_value_heads", None)
+            raw_hidden_size = getattr(hf_text_config, "hidden_size", None)
+            explicit_head_dim = getattr(hf_text_config, "head_dim", None)
+        except RuntimeError as e:
+            logger.warning(
+                "Skipping GQA head padding: heterogeneous per-layer attention "
+                "config is not supported (%s).",
+                e,
+            )
+            return
+
+        if (not isinstance(orig_num_heads, int)
+                or not isinstance(raw_hidden_size, int)
+                or orig_num_heads <= 0):
+            return
+        if orig_num_heads % tp_size == 0:
+            return
+
+        if (not isinstance(num_kv_heads, int) or num_kv_heads <= 0
+                or num_kv_heads == orig_num_heads):
+            logger.warning(
+                "Skipping GQA head padding: num_attention_heads=%d is not "
+                "divisible by tensor_parallel_size=%d, but model is not GQA "
+                "(num_key_value_heads=%r).",
+                orig_num_heads,
+                tp_size,
+                num_kv_heads,
+            )
+            return
+        if orig_num_heads % num_kv_heads != 0 or tp_size % num_kv_heads != 0:
+            logger.warning(
+                "Skipping GQA head padding: ineligible head geometry "
+                "(num_attention_heads=%d, num_key_value_heads=%d, "
+                "tensor_parallel_size=%d).",
+                orig_num_heads,
+                num_kv_heads,
+                tp_size,
+            )
+            return
+
+        # Fail fast on unsupported configurations whenever padding activates.
+        if getattr(model_config, "use_mla", False) is True:
+            raise ValueError(
+                "TPU_PAD_GQA_HEADS=1 is not supported with MLA models "
+                "(use_mla=True).")
+        quantization = getattr(model_config, "quantization", None)
+        if quantization is not None:
+            raise ValueError(
+                f"TPU_PAD_GQA_HEADS=1 is not supported with quantized "
+                f"checkpoints (quantization={quantization!r}). Disable "
+                f"TPU_PAD_GQA_HEADS or use an unquantized checkpoint.")
+        if lora_config is not None:
+            raise ValueError(
+                "TPU_PAD_GQA_HEADS=1 is not supported with LoRA "
+                "(lora_config is set).")
+        cls._validate_gqa_padding_model_impl(
+            model_config,
+            vllm_config=vllm_config,
+            is_draft_model=is_draft_model,
+        )
+
+        hidden_size = int(raw_hidden_size)
+        head_dim = (int(explicit_head_dim)
+                    if isinstance(explicit_head_dim, int)
+                    and explicit_head_dim > 0 else
+                    hidden_size // orig_num_heads)
+        # Since tp_size % num_kv_heads == 0, lcm(num_kv_heads, tp_size) == tp_size.
+        padded_num_heads = ((orig_num_heads + tp_size - 1) // tp_size) * tp_size
+        if (getattr(hf_text_config, "num_attention_heads", None)
+                == padded_num_heads and isinstance(
+                    getattr(hf_text_config, "hidden_size", None),
+                    _PaddedHiddenSize)
+                and isinstance(
+                    getattr(hf_text_config, "num_attention_heads", None),
+                    _PaddedNumHeads)):
+            return
+
+        # Mutate only hf_text_config; when hf_config is hf_text_config (dense
+        # text models), both references observe the update without touching a
+        # composite VLM hf_config.
+        hf_text_config._unpadded_num_attention_heads = int(orig_num_heads)
+        hf_text_config.head_dim = head_dim
+        hf_text_config.hidden_size = _PaddedHiddenSize(hidden_size,
+                                                       padded_num_heads,
+                                                       head_dim)
+        hf_text_config.num_attention_heads = _PaddedNumHeads(padded_num_heads)
+
+        if hasattr(model_config, "get_model_arch_config"):
+            model_config.model_arch_config = (
+                model_config.get_model_arch_config())
+        logger.info(
+            "Padded GQA num_attention_heads %d -> %d (num_kv_heads=%d,"
+            " head_dim=%d) for tensor_parallel_size=%d.",
+            orig_num_heads,
+            padded_num_heads,
+            num_kv_heads,
+            head_dim,
+            tp_size,
+        )
+
+    @classmethod
+    def _maybe_pad_gqa_attention_heads(cls, vllm_config: VllmConfig) -> None:
+        lora_config = getattr(vllm_config, "lora_config", None)
+        cls._maybe_pad_gqa_attention_heads_for_model(
+            vllm_config.model_config,
+            vllm_config.parallel_config,
+            vllm_config=vllm_config,
+            lora_config=lora_config,
+            is_draft_model=False,
+        )
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        draft_model_config = getattr(speculative_config, "draft_model_config",
+                                     None)
+        if draft_model_config is not None:
+            draft_parallel_config = (getattr(speculative_config,
+                                             "draft_parallel_config", None)
+                                     or vllm_config.parallel_config)
+            cls._maybe_pad_gqa_attention_heads_for_model(
+                draft_model_config,
+                draft_parallel_config,
+                vllm_config=vllm_config,
+                lora_config=lora_config,
+                is_draft_model=True,
+            )
+
+    @classmethod
+    def _install_gqa_head_padding_config_hook(cls) -> None:
+        """Hooks ModelConfig.verify_with_parallel_config to pad GQA heads before validation."""
+        if not envs.TPU_PAD_GQA_HEADS:
+            return
+        try:
+            from vllm.config.model import ModelConfig as _VllmModelConfig
+        except ImportError:
+            return
+        if getattr(
+                _VllmModelConfig.verify_with_parallel_config,
+                "_tpu_gqa_padding_patched",
+                False,
+        ):
+            return
+        orig_verify = _VllmModelConfig.verify_with_parallel_config
+
+        @functools.wraps(orig_verify)
+        def _verify_with_parallel_config(self: Any,
+                                         parallel_config: Any) -> Any:
+            cls._maybe_pad_gqa_attention_heads_for_model(self, parallel_config)
+            return orig_verify(self, parallel_config)
+
+        _verify_with_parallel_config._tpu_gqa_padding_patched = True  # type: ignore[attr-defined]
+        _VllmModelConfig.verify_with_parallel_config = (
+            _verify_with_parallel_config)
+
+    @classmethod
+    def pre_register_and_update(cls, parser: Optional[Any] = None) -> None:
+        cls._install_gqa_head_padding_config_hook()
+
+    @classmethod
+    def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        cls._maybe_pad_gqa_attention_heads(vllm_config)
         cls._resolve_multiprocess_dp(vllm_config)
 
         if vllm_envs.VLLM_TPU_USING_PATHWAYS:
@@ -694,3 +998,6 @@ class TpuPlatform(Platform):
     def manual_seed_all(cls, seed: int) -> None:
         random.seed(seed)
         numpy.random.seed(seed)
+
+
+TpuPlatform._install_gqa_head_padding_config_hook()

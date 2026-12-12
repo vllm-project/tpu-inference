@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import json
 import os
+import pickle
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -1090,3 +1093,382 @@ class TestEnvOverrideSamplingParamsCircularImport:
         importlib.reload(env_override)
         assert "vllm.sampling_params" not in sys.modules
         assert "vllm.utils.torch_utils" not in sys.modules
+
+
+class TestGqaHeadPadding:
+    """Tests for opt-in GQA query-head padding (TPU_PAD_GQA_HEADS)."""
+
+    @staticmethod
+    def _make_vllm_config(
+        *,
+        num_attention_heads: int = 14,
+        num_key_value_heads: int | None = 2,
+        hidden_size: int = 896,
+        tp_size: int = 8,
+        quantization: str | None = None,
+        use_mla: bool = False,
+        lora_config: object | None = None,
+        architectures: list[str] | None = None,
+        separate_hf_config: bool = False,
+        draft_model_config: object | None = None,
+    ) -> SimpleNamespace:
+        hf_text_kwargs: dict[str, object] = {
+            "num_attention_heads": num_attention_heads,
+            "hidden_size": hidden_size,
+        }
+        if num_key_value_heads is not None:
+            hf_text_kwargs["num_key_value_heads"] = num_key_value_heads
+        if architectures is not None:
+            hf_text_kwargs["architectures"] = architectures
+        hf_text_config = SimpleNamespace(**hf_text_kwargs)
+        hf_config = (SimpleNamespace(**hf_text_kwargs)
+                     if separate_hf_config else hf_text_config)
+        model_config = SimpleNamespace(
+            hf_text_config=hf_text_config,
+            hf_config=hf_config,
+            quantization=quantization,
+            use_mla=use_mla,
+        )
+        speculative_config = (
+            SimpleNamespace(draft_model_config=draft_model_config)
+            if draft_model_config is not None else None)
+        return SimpleNamespace(
+            model_config=model_config,
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+            lora_config=lora_config,
+            speculative_config=speculative_config,
+        )
+
+    def test_additional_env_vars_covers_tpu_pad_gqa_heads(self):
+        assert "TPU_PAD_GQA_HEADS" in TpuPlatform.additional_env_vars
+        assert "TPU_PAD_GQA_HEADS" in envs.environment_variables
+
+    def test_gqa_head_padding_disabled_by_default(self, monkeypatch):
+        monkeypatch.delenv("TPU_PAD_GQA_HEADS", raising=False)
+        vllm_config = self._make_vllm_config()
+        hf_text_config = vllm_config.model_config.hf_text_config
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert hf_text_config.num_attention_heads == 14
+        assert not hasattr(hf_text_config, "_unpadded_num_attention_heads")
+
+    def test_gqa_head_padding_enabled_pads_to_tp_multiple(self, monkeypatch):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+        vllm_config = self._make_vllm_config()
+        hf_text_config = vllm_config.model_config.hf_text_config
+
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert hf_text_config.num_attention_heads == 16
+        assert hf_text_config._unpadded_num_attention_heads == 14
+        assert hf_text_config.head_dim == 64
+        assert int(hf_text_config.hidden_size) == 896
+        # Paired _PaddedHiddenSize // _PaddedNumHeads preserves head_dim (64)
+        # while plain integer divisors (e.g. TP=16) keep standard floor div.
+        assert hf_text_config.hidden_size // hf_text_config.num_attention_heads == 64
+        assert hf_text_config.hidden_size // 16 == 56
+        assert hf_text_config.hidden_size // 8 == 112
+        assert divmod(hf_text_config.hidden_size, 16) == (56, 0)
+
+        # Verify pickle and deepcopy roundtrips
+        for copied_cfg in (
+                copy.deepcopy(hf_text_config),
+                pickle.loads(pickle.dumps(hf_text_config)),
+        ):
+            assert int(copied_cfg.hidden_size) == 896
+            assert int(copied_cfg.num_attention_heads) == 16
+            assert copied_cfg.hidden_size // copied_cfg.num_attention_heads == 64
+            assert copied_cfg.hidden_size // 16 == 56
+
+        # Verify idempotency on repeated invocation
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert hf_text_config.num_attention_heads == 16
+        assert hf_text_config._unpadded_num_attention_heads == 14
+
+    def test_gqa_head_padding_qwen2_config_deepcopy_pickle_to_dict(
+            self, monkeypatch):
+        from transformers import Qwen2Config
+
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+        qwen_cfg = Qwen2Config(
+            hidden_size=896,
+            num_attention_heads=14,
+            num_key_value_heads=2,
+            num_hidden_layers=2,
+            intermediate_size=4864,
+        )
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=qwen_cfg,
+                hf_config=qwen_cfg,
+                quantization=None,
+                use_mla=False,
+            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=8),
+            lora_config=None,
+            speculative_config=None,
+        )
+
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert qwen_cfg.num_attention_heads == 16
+        assert qwen_cfg._unpadded_num_attention_heads == 14
+        assert qwen_cfg.head_dim == 64
+        assert qwen_cfg.hidden_size // qwen_cfg.num_attention_heads == 64
+        assert qwen_cfg.hidden_size // 16 == 56
+
+        deepcopied = copy.deepcopy(qwen_cfg)
+        assert deepcopied.hidden_size // deepcopied.num_attention_heads == 64
+        assert deepcopied.hidden_size // 16 == 56
+
+        unpickled = pickle.loads(pickle.dumps(qwen_cfg))
+        assert unpickled.hidden_size // unpickled.num_attention_heads == 64
+        assert unpickled.hidden_size // 16 == 56
+
+        as_dict = qwen_cfg.to_dict()
+        assert as_dict["num_attention_heads"] == 16
+        assert as_dict["hidden_size"] == 896
+        assert as_dict["head_dim"] == 64
+        parsed = json.loads(qwen_cfg.to_json_string())
+        assert parsed["num_attention_heads"] == 16
+        assert parsed["hidden_size"] == 896
+
+    def test_gqa_head_padding_draft_model_config(self, monkeypatch):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "auto")
+        monkeypatch.setenv("DRAFT_MODEL_IMPL_TYPE", "vllm")
+        draft_hf = SimpleNamespace(
+            num_attention_heads=14,
+            num_key_value_heads=2,
+            hidden_size=896,
+            architectures=["Qwen2ForCausalLM"],
+        )
+        draft_model_config = SimpleNamespace(
+            hf_text_config=draft_hf,
+            hf_config=draft_hf,
+            quantization=None,
+            use_mla=False,
+        )
+        vllm_config = self._make_vllm_config(
+            num_attention_heads=32,
+            num_key_value_heads=8,
+            hidden_size=4096,
+            tp_size=8,
+            draft_model_config=draft_model_config,
+        )
+
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert vllm_config.model_config.hf_text_config.num_attention_heads == 32
+        assert not hasattr(vllm_config.model_config.hf_text_config,
+                           "_unpadded_num_attention_heads")
+        assert draft_hf.num_attention_heads == 16
+        assert draft_hf._unpadded_num_attention_heads == 14
+        assert draft_hf.head_dim == 64
+
+    def test_gqa_head_padding_does_not_mutate_separate_vlm_hf_config(
+            self, monkeypatch):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+        vllm_config = self._make_vllm_config(separate_hf_config=True)
+        hf_text_config = vllm_config.model_config.hf_text_config
+        hf_config = vllm_config.model_config.hf_config
+
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert hf_text_config.num_attention_heads == 16
+        assert hf_text_config._unpadded_num_attention_heads == 14
+        assert hf_config.num_attention_heads == 14
+        assert not hasattr(hf_config, "_unpadded_num_attention_heads")
+
+    def test_verify_with_parallel_config_hook_and_arch_config_refresh(
+            self, monkeypatch):
+        from vllm.config.model import ModelConfig as _VllmModelConfig
+
+        class _FakeModelConfig:
+
+            def __init__(self, num_heads: int = 14):
+                self.hf_text_config = SimpleNamespace(
+                    num_attention_heads=num_heads,
+                    num_key_value_heads=2,
+                    hidden_size=896,
+                )
+                self.hf_config = self.hf_text_config
+                self.quantization = None
+                self.use_mla = False
+                self.arch_refresh_calls = 0
+                self.model_arch_config = self.get_model_arch_config()
+
+            def get_model_arch_config(self):
+                self.arch_refresh_calls += 1
+                return SimpleNamespace(
+                    total_num_attention_heads=int(
+                        self.hf_text_config.num_attention_heads))
+
+            def verify_with_parallel_config(self, parallel_config):
+                tp = parallel_config.tensor_parallel_size
+                if self.model_arch_config.total_num_attention_heads % tp != 0:
+                    raise ValueError(
+                        "Total number of attention heads must be divisible by "
+                        "tensor parallel size.")
+
+        orig_verify = _VllmModelConfig.verify_with_parallel_config
+        try:
+            _VllmModelConfig.verify_with_parallel_config = (
+                _FakeModelConfig.verify_with_parallel_config)
+
+            # Unset default: hook does not pad and validation raises ValueError.
+            monkeypatch.delenv("TPU_PAD_GQA_HEADS", raising=False)
+            TpuPlatform.pre_register_and_update()
+            cfg_disabled = _FakeModelConfig()
+            with pytest.raises(ValueError, match="divisible"):
+                _VllmModelConfig.verify_with_parallel_config(
+                    cfg_disabled, SimpleNamespace(tensor_parallel_size=8))
+
+            # Enabled: hook pads before validation and refreshes model_arch_config.
+            monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+            monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+            TpuPlatform.pre_register_and_update()
+            cfg_enabled = _FakeModelConfig()
+            _VllmModelConfig.verify_with_parallel_config(
+                cfg_enabled, SimpleNamespace(tensor_parallel_size=8))
+            assert cfg_enabled.hf_text_config.num_attention_heads == 16
+            assert cfg_enabled.model_arch_config.total_num_attention_heads == 16
+            assert cfg_enabled.arch_refresh_calls == 2
+        finally:
+            _VllmModelConfig.verify_with_parallel_config = orig_verify
+
+    def test_gqa_head_padding_rejects_flax_nnx_explicit_and_auto(
+            self, monkeypatch):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+
+        # Explicit MODEL_IMPL_TYPE=flax_nnx fails fast.
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "flax_nnx")
+        vllm_config = self._make_vllm_config(
+            architectures=["Qwen2ForCausalLM"])
+        with pytest.raises(ValueError, match="MODEL_IMPL_TYPE=vllm"):
+            TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert vllm_config.model_config.hf_text_config.num_attention_heads == 14
+
+        # Default MODEL_IMPL_TYPE=auto on Qwen2ForCausalLM resolves to flax_nnx
+        # and fails fast without mutating hf_config.
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "auto")
+        vllm_config_auto = self._make_vllm_config(
+            architectures=["Qwen2ForCausalLM"])
+        with pytest.raises(ValueError, match="MODEL_IMPL_TYPE=vllm"):
+            TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config_auto)
+        assert (vllm_config_auto.model_config.hf_text_config.
+                num_attention_heads == 14)
+
+        # Draft model under default DRAFT_MODEL_IMPL_TYPE=auto fails fast.
+        monkeypatch.setenv("DRAFT_MODEL_IMPL_TYPE", "auto")
+        draft_hf = SimpleNamespace(
+            num_attention_heads=14,
+            num_key_value_heads=2,
+            hidden_size=896,
+            architectures=["Qwen2ForCausalLM"],
+        )
+        vllm_config_draft = self._make_vllm_config(
+            num_attention_heads=32,
+            num_key_value_heads=8,
+            hidden_size=4096,
+            draft_model_config=SimpleNamespace(
+                hf_text_config=draft_hf,
+                hf_config=draft_hf,
+                quantization=None,
+                use_mla=False,
+            ),
+        )
+        with pytest.raises(ValueError, match="DRAFT_MODEL_IMPL_TYPE=vllm"):
+            TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config_draft)
+        assert draft_hf.num_attention_heads == 14
+
+    @pytest.mark.parametrize("quantization", ["awq", "fp8"])
+    def test_gqa_head_padding_rejects_quantized_checkpoint(
+            self, monkeypatch, quantization):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+        vllm_config = self._make_vllm_config(quantization=quantization)
+        with pytest.raises(ValueError, match="quantized"):
+            TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert vllm_config.model_config.hf_text_config.num_attention_heads == 14
+
+    def test_gqa_head_padding_rejects_use_mla(self, monkeypatch):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+        vllm_config = self._make_vllm_config(use_mla=True)
+        with pytest.raises(ValueError, match="MLA"):
+            TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+
+    def test_gqa_head_padding_rejects_lora_config(self, monkeypatch):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+        vllm_config = self._make_vllm_config(
+            lora_config=SimpleNamespace(max_loras=1))
+        with pytest.raises(ValueError, match="LoRA"):
+            TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+
+    def test_gqa_head_padding_skips_heterogeneous_configs(
+            self, monkeypatch, caplog):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+
+        class _HeterogeneousConfig:
+            num_attention_heads = 14
+            hidden_size = 896
+
+            @property
+            def num_key_value_heads(self):
+                raise RuntimeError("AmbiguousGlobalPerLayerAttributeError")
+
+        cfg = _HeterogeneousConfig()
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=cfg,
+                hf_config=cfg,
+                quantization=None,
+                use_mla=False,
+            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=8),
+            lora_config=None,
+            speculative_config=None,
+        )
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert cfg.num_attention_heads == 14
+        assert not hasattr(cfg, "_unpadded_num_attention_heads")
+
+        # Also test explicit is_heterogeneous=True flag.
+        vllm_config_flag = self._make_vllm_config()
+        vllm_config_flag.model_config.hf_text_config.is_heterogeneous = True
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config_flag)
+        assert (vllm_config_flag.model_config.hf_text_config.
+                num_attention_heads == 14)
+
+    def test_gqa_head_padding_skips_mha_without_num_key_value_heads(
+            self, monkeypatch):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+        # MHA config omitting num_key_value_heads where orig_num_heads < tp_size
+        # and tp_size % orig_num_heads == 0.
+        vllm_config = self._make_vllm_config(
+            num_attention_heads=4,
+            num_key_value_heads=None,
+            hidden_size=256,
+            tp_size=8,
+        )
+        hf_text_config = vllm_config.model_config.hf_text_config
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert hf_text_config.num_attention_heads == 4
+        assert not hasattr(hf_text_config, "_unpadded_num_attention_heads")
+
+    def test_gqa_head_padding_skips_ineligible_geometry(self, monkeypatch):
+        monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+        monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+        # tp_size=3 is not divisible by num_key_value_heads=2.
+        vllm_config = self._make_vllm_config(
+            num_attention_heads=14,
+            num_key_value_heads=2,
+            hidden_size=896,
+            tp_size=3,
+        )
+        hf_text_config = vllm_config.model_config.hf_text_config
+        TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
+        assert hf_text_config.num_attention_heads == 14
+        assert not hasattr(hf_text_config, "_unpadded_num_attention_heads")
