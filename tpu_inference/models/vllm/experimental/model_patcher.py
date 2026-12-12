@@ -96,6 +96,27 @@ class _FunctionalJittableModule(JittableModule):
             self._resolve_store(self.buffers, self._buffer_targets),
         )
 
+    def drop_unconverted_tensors(self) -> list[str]:
+        """Drop params/buffers still holding raw torch.Tensors.
+
+        JittableModule.__init__ scans dir(module) via extract_all_buffers,
+        which picks up unregistered plain tensor attributes (such as
+        RMSNorm(has_weight=False).weight) absent from params_and_buffers.
+        """
+        dropped: list[str] = []
+        for store, targets in (
+            (self.params, self._param_targets),
+            (self.buffers, self._buffer_targets),
+        ):
+            for k in list(store):
+                if not isinstance(
+                        store[k],
+                    (torchax.tensor.Tensor, torchax.tensor.View)):
+                    del store[k]
+                    targets.pop(k, None)
+                    dropped.append(k)
+        return dropped
+
     def make_jitted(self, key: str):
         jitted = jax_jit(
             functools.partial(self.functional_call, key),
@@ -274,6 +295,15 @@ def patch_mm_model(
                 jitted_module.buffers[inner_k] = torch_view(v)
             else:
                 raise ValueError(f"Unexpect key {k} in params_and_buffers")
+
+        dropped = jitted_module.drop_unconverted_tensors()
+        if dropped:
+            logger.debug(
+                "Dropped %d unconverted tensor attributes from jitted module %s: %s",
+                len(dropped),
+                module_key,
+                dropped,
+            )
 
         params_and_buffers = new_params_and_buffers
         logger.info("Jit module %s", module_key)
