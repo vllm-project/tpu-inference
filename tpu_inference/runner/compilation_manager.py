@@ -1608,6 +1608,16 @@ class CompilationManager:
             self.runner.mesh, PartitionSpec(ShardingAxisName.ATTN_DATA, None))
         dp_sharding = NamedSharding(self.runner.mesh,
                                     PartitionSpec(ShardingAxisName.ATTN_DATA))
+        rejection_sampler = self.runner.rejection_sampler
+        # Bind the underlying @jax.jit `forward` method via functools.partial so
+        # `_run_compilation` unwraps it and lowers/compiles in parallel AOT
+        # instead of falling back to serial warmup (`not a jit`).
+        rejection_sampler_fn = (
+            functools.partial(
+                type(rejection_sampler).forward, rejection_sampler)
+            if hasattr(type(rejection_sampler), "forward")
+            and hasattr(type(rejection_sampler).forward, "lower") else
+            rejection_sampler)
         for num_logits in self.runner.num_logits_paddings:
             for num_reqs in self.runner.num_reqs_paddings:
                 if self._should_skip_padding_combination(num_logits,
@@ -1657,7 +1667,7 @@ class CompilationManager:
                     for meta in sampling_metadata.static_variants():
                         self._run_compilation(
                             f"worker{self.runner.rank} {compilation_name}",
-                            self.runner.rejection_sampler,
+                            rejection_sampler_fn,
                             draft_token_ids,
                             num_draft_tokens,
                             draft_probs,
