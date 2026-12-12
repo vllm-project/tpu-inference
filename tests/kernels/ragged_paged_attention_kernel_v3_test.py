@@ -846,9 +846,9 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
                     max_num_seqs=4,
                     pages_per_seq=64,
                     case=self._k.RpaCase.PREFILL,
-                    sliding_window=1024,
+                    sliding_window=512,
                 )
-                self.assertEqual(bs_prefill["bkv_sz"], 1024)
+                self.assertEqual(bs_prefill["bkv_sz"], 512)
 
 
 if __name__ == "__main__":

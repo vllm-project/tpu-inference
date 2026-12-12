@@ -275,6 +275,8 @@ def test_calculate_block_sizes_page_size_and_sliding_window():
             assert p_t.bkv_sz % page_sz == 0
             assert p_t.bkv_sz % 128 == 0
             assert p_t.bq_sz % 128 == 0
+            if (vmem_mb, page_sz) == (128, 1024):
+                assert p_t.batch_size == 2
 
         # 3b. When even the minimum tile exceeds the 80% VMEM estimate, warn
         # instead of raising ValueError and return the minimum aligned tile.

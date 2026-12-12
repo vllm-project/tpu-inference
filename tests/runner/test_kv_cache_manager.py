@@ -3657,7 +3657,8 @@ class TestKVCacheManager:
         self.runner.vllm_config.model_config.hf_text_config = text_cfg
         self.runner.vllm_config.compilation_config.static_forward_context = {}
         self.runner.speculative_config = (SimpleNamespace(
-            method="gemma4_mtp") if with_gemma4_mtp else None)
+            method="gemma4_mtp", draft_model_config=None)
+                                          if with_gemma4_mtp else None)
 
         with (
                 patch("vllm.config.ModelConfig.get_num_layers",
@@ -3711,13 +3712,7 @@ class TestKVCacheManager:
         kv_cache_tensors = [
             KVCacheTensor(
                 size=num_blocks * page_size_bytes,
-                layers=["layer.0"],
-                layer_stride=num_blocks * page_size_bytes,
-                block_stride=page_size_bytes,
-            ),
-            KVCacheTensor(
-                size=num_blocks * page_size_bytes,
-                layers=["layer.1"],
+                layers=["layer.0", "layer.1"],
                 layer_stride=num_blocks * page_size_bytes,
                 block_stride=page_size_bytes,
             ),
