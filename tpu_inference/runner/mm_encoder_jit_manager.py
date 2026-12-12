@@ -512,7 +512,7 @@ class MMEncoderJITManager(EncoderCudaGraphManager):
         normal torch, not through torchax. The t2j conversion to jax happens
         later, inside ``_run_budget_graph``'s env block.
 
-        TODO(lk-chen): cache the non-pixel metadata tensors keyed on
+        TODO: cache the non-pixel metadata tensors keyed on
         (token_budget, grid_thw) to skip the expensive
         fast_pos_embed_interpolate + rot_pos_emb host CPU work on repeated
         requests with the same resolution. pixel_values must always come from

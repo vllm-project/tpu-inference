@@ -453,7 +453,7 @@ def get_default_qwix_quantization_config(
         hf_config, "model_type") else None
     quant_method = hf_config.quantization_config["quant_method"] if hasattr(
         hf_config, "quantization_config") else None
-    # TODO (jacobplatin): remove this so that we can support various quantization types + make
+    # TODO: remove this so that we can support various quantization types + make
     # more flexible
     if model_type == "llama4" and quant_method == "compressed-tensors":
         return DEFAULT_LLAMA4_FP8_CONFIG
@@ -575,7 +575,7 @@ def load_random_weights_into_qwix_abstract_model(rng: PRNGKey,
         quantization_config: The quantization config for the model.
     """
     logger.info("Initializing Qwix-quantized model with random weights...")
-    # TODO (jacobplatin): clean up this logic
+    # TODO: clean up this logic
     scale_dtype = model.weight_loader.scale_dtype
     scale_shape_map = model.weight_loader.scale_shape_map_for_random_weight_loading if hasattr(
         model.weight_loader,
@@ -620,7 +620,7 @@ def manually_quantize_qwix_weight(name: str, weight: jax.Array,
     Manually quantizes a weight tensor using Qwix.  Only needed for the SparseMatmul DeepSeek case right now, since
     otherwise, Qwix will handle this automatically (through our application of `qwix.quantize_model`).
     """
-    # TODO (jacobplatin): clean this up; this is needed because of issues with Qwix quantizing the `shard_map` in SpraseMatmul
+    # TODO: clean this up; this is needed because of issues with Qwix quantizing the `shard_map` in SpraseMatmul
     how_to_quantize = ptq.qarray.HowToQuantize(
         qtype=qtype,
         channelwise_axes=channelwise_axes,
@@ -660,7 +660,7 @@ def manually_quantize_qwix_activation(inputs: jax.Array, rule_name: str,
 
     # channelwise_axes should be set to (a subset of) non-contraction axes. e.g.
     # for ragged_dot [m, k] x [g, k, n], they are [0] and [0, 2]
-    # TODO (jacobplatin): add support for `act_name`
+    # TODO: add support for `act_name`
     return ptq.quantize_act(inputs, lhs_how, rule, "")
 
 
@@ -679,7 +679,7 @@ def get_quant_dtype_from_qwix_config(
                                                     {}).get("qwix", {})
     scale_dtype = getattr(jnp, qwix_config.get("scale_dtype", "bfloat16"))
     quant_dtype = None
-    # TODO (jacobplatin): this needs to be much more robust
+    # TODO: this needs to be much more robust
     for rule in qwix_config.get("rules", []):
         if rule.get("module_path") == ".*":
             quant_dtype_str = rule.get("weight_qtype", "")

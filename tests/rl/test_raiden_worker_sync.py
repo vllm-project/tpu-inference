@@ -1262,5 +1262,798 @@ class TestFourBitWeights(unittest.TestCase):
         self.assertEqual(sums["__grand_total__"], rws._l1_norm([narrow, wide]))
 
 
+class TestRaidenWorkerSyncDelta(unittest.TestCase):
+
+    def test_param_key_normalizes_weight_paths(self):
+        cases = [
+            ("['model']['layers_0']['w'].value", "layers.0.w"),
+            (
+                "['base']['decoder']['layers_0']['moe']['wi_0']['kernel']",
+                "decoder.layers.0.moe.wi.0.kernel",
+            ),
+            ("['base']['']['w']", "w"),
+            ("['base']['model']['value']", ""),
+            (
+                "decoder.layers.0.moe.wi.0.kernel",
+                "decoder.layers.0.moe.wi.0.kernel",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(rws._param_key(raw), expected)
+                # Idempotent on canonical output.
+                self.assertEqual(rws._param_key(expected), expected)
+
+    def test_bind_without_delta_layers_omits_delta_kwarg(self):
+        for delta_layers in (None, {}):
+            with self.subTest(delta_layers=delta_layers):
+                mock_ws_cls = unittest.mock.MagicMock()
+                mock_ws_lib = SimpleNamespace(WeightSynchronizer=mock_ws_cls)
+                with unittest.mock.patch.object(
+                        rws, "_ws_lib",
+                        mock_ws_lib), unittest.mock.patch.object(
+                            rws,
+                            "flatten_weights",
+                            return_value=(["w"],
+                                          [object()
+                                           ])), unittest.mock.patch.object(
+                                               rws,
+                                               "_filter_bindable",
+                                               side_effect=lambda n, a:
+                                               (n, a)):
+                    sync = rws.RaidenWorkerSync(
+                        "rollout",
+                        bind_ip="1.2.3.4",
+                        delta_layers=delta_layers,
+                    )
+                    sync.bind({"w": object()})
+                mock_ws_cls.assert_called_once()
+                self.assertNotIn("delta_layers", mock_ws_cls.call_args.kwargs)
+
+    def test_native_delta_layers_maps_names_to_indices_and_copies_defensively(
+            self):
+        caller_shards = [4, 8]
+        caller_delta = {
+            "w_moe": {
+                "capacity": 64,
+                "trainer_shards": caller_shards,
+            },
+            "w_tuple": {
+                "capacity": np.int64(32),
+                "trainer_shards": (np.int32(2), 4),
+            },
+        }
+        sync = rws.RaidenWorkerSync("rollout", delta_layers=caller_delta)
+        caller_shards.append(999)
+        caller_delta["w_moe"]["capacity"] = 999
+        sync.names = ["w_dense", "w_moe", "w_tuple"]
+        self.assertEqual(
+            sync._native_delta_layers(),
+            {
+                1: {
+                    "patch_capacity": 64,
+                    "sender_shards": [4, 8],
+                },
+                2: {
+                    "patch_capacity": 32,
+                    "sender_shards": [2, 4],
+                },
+            },
+        )
+
+    def test_native_delta_layers_validates_specs_and_rejects_bools(self):
+        # Boundary valid values succeed.
+        valid = rws.RaidenWorkerSync(
+            "rollout",
+            delta_layers={
+                "w_min": {
+                    "capacity": 1,
+                    "trainer_shards": (1, ),
+                },
+                "w_max": {
+                    "capacity": (1 << 32) - 1,
+                    "trainer_shards": [(1 << 63) - 1],
+                },
+            },
+        )
+        valid.names = ["w_min", "w_max"]
+        self.assertEqual(
+            valid._native_delta_layers(),
+            {
+                0: {
+                    "patch_capacity": 1,
+                    "sender_shards": [1],
+                },
+                1: {
+                    "patch_capacity": (1 << 32) - 1,
+                    "sender_shards": [(1 << 63) - 1],
+                },
+            },
+        )
+
+        invalid_delta_layers = [
+            [("w", {
+                "capacity": 4,
+                "trainer_shards": [1]
+            })],
+            {
+                "": {
+                    "capacity": 4,
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                123: {
+                    "capacity": 4,
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": "not_a_mapping"
+            },
+            {
+                "w": {
+                    "capacity": 4
+                }
+            },
+            {
+                "w": {
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": [1],
+                    "extra": 2
+                }
+            },
+            {
+                "w": {
+                    "capacity": True,
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": {
+                    "capacity": False,
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": {
+                    "capacity": np.bool_(True),
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 0,
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": {
+                    "capacity": -1,
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 1 << 32,
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 1.5,
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": {
+                    "capacity": "64",
+                    "trainer_shards": [1]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": "4"
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": b"4"
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": 4
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": []
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": [True]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": [False]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": [np.bool_(True)]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": [0]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": [-2]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": [1 << 63]
+                }
+            },
+            {
+                "w": {
+                    "capacity": 4,
+                    "trainer_shards": [2.0]
+                }
+            },
+        ]
+        for bad in invalid_delta_layers:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    rws.RaidenWorkerSync("rollout", delta_layers=bad)
+
+        # Direct mutation of _delta_layers is still rejected by _native_delta_layers().
+        mutated = rws.RaidenWorkerSync("rollout")
+        mutated.names = ["w"]
+        mutated._delta_layers = {
+            "w": {
+                "capacity": True,
+                "trainer_shards": [1]
+            }
+        }
+        with self.assertRaises(ValueError):
+            mutated._native_delta_layers()
+
+    def test_native_delta_layers_rejects_unbound_weight(self):
+        sync = rws.RaidenWorkerSync(
+            "rollout",
+            delta_layers={
+                "missing_weight": {
+                    "capacity": 64,
+                    "trainer_shards": [4],
+                }
+            },
+        )
+        sync.names = ["w_dense"]
+        with self.assertRaisesRegex(RuntimeError, "missing_weight"):
+            sync._native_delta_layers()
+
+    def test_bind_passes_native_delta_layers_to_synchronizer(self):
+        mock_ws_cls = unittest.mock.MagicMock()
+        mock_ws_lib = SimpleNamespace(WeightSynchronizer=mock_ws_cls)
+        with unittest.mock.patch.object(
+                rws, "_ws_lib", mock_ws_lib), unittest.mock.patch.object(
+                    rws,
+                    "flatten_weights",
+                    return_value=(["w_dense", "w_moe"], [
+                        object(), object()
+                    ])), unittest.mock.patch.object(rws,
+                                                    "_filter_bindable",
+                                                    side_effect=lambda n, a:
+                                                    (n, a)):
+            sync = rws.RaidenWorkerSync(
+                "rollout",
+                bind_ip="1.2.3.4",
+                delta_layers={
+                    "w_moe": {
+                        "capacity": 128,
+                        "trainer_shards": [2, 4, 1],
+                    }
+                },
+            )
+            sync.bind({"w_dense": object(), "w_moe": object()})
+        mock_ws_cls.assert_called_once()
+        self.assertEqual(
+            mock_ws_cls.call_args.kwargs["delta_layers"],
+            {1: {
+                "patch_capacity": 128,
+                "sender_shards": [2, 4, 1],
+            }},
+        )
+        # _delta_layers stays intact for tpu_worker rebind validation.
+        self.assertEqual(
+            sync._delta_layers,
+            {"w_moe": {
+                "capacity": 128,
+                "trainer_shards": [2, 4, 1],
+            }},
+        )
+
+    def test_native_delta_layers_rejects_ambiguous_and_duplicate_keys(self):
+        sync = rws.RaidenWorkerSync(
+            "rollout",
+            delta_layers={"w": {
+                "capacity": 16,
+                "trainer_shards": [1],
+            }},
+        )
+        sync.names = ["['base']['w']", "['model']['w']"]
+        with self.assertRaisesRegex(RuntimeError, "multiple bound weights"):
+            sync._native_delta_layers()
+
+        dup_sync = rws.RaidenWorkerSync(
+            "rollout",
+            delta_layers={
+                "['base']['w']": {
+                    "capacity": 16,
+                    "trainer_shards": [1],
+                },
+                "w": {
+                    "capacity": 16,
+                    "trainer_shards": [1],
+                },
+            },
+        )
+        dup_sync.names = ["['base']['w']"]
+        with self.assertRaisesRegex(RuntimeError, "duplicate entries"):
+            dup_sync._native_delta_layers()
+
+    def test_validate_rebind_delta_layers_equivalence_and_mismatches(self):
+        raw = "['base']['decoder']['layers_0']['moe']['wi']"
+        canonical = "decoder.layers.0.moe.wi"
+        sync = rws.RaidenWorkerSync(
+            "rollout",
+            delta_layers={raw: {
+                "capacity": 64,
+                "trainer_shards": [4, 8],
+            }},
+        )
+        sync.names = ["['base']['dense']", raw]
+
+        # Canonical key + tuple shards resolves to the same bound layer/spec.
+        sync.validate_rebind_delta_layers(
+            {canonical: {
+                "capacity": 64,
+                "trainer_shards": (4, 8),
+            }}, )
+        # Exact key + list shards matches.
+        sync.validate_rebind_delta_layers(
+            {raw: {
+                "capacity": 64,
+                "trainer_shards": [4, 8],
+            }}, )
+
+        # Turning delta off or changing capacity/shards/weights fails loudly.
+        for mismatched in (
+            {},
+            {
+                canonical: {
+                    "capacity": 128,
+                    "trainer_shards": [4, 8]
+                }
+            },
+            {
+                canonical: {
+                    "capacity": 64,
+                    "trainer_shards": [8, 4]
+                }
+            },
+            {
+                "unbound.weight": {
+                    "capacity": 64,
+                    "trainer_shards": [4, 8]
+                }
+            },
+        ):
+            with self.subTest(mismatched=mismatched):
+                with self.assertRaisesRegex(RuntimeError, "delta_layers"):
+                    sync.validate_rebind_delta_layers(mismatched)
+
+        # Invalid spec raises ValueError.
+        with self.assertRaises(ValueError):
+            sync.validate_rebind_delta_layers(
+                {canonical: {
+                    "capacity": True,
+                    "trainer_shards": [4, 8]
+                }})
+
+        # Existing delta-OFF sync accepts empty dict and rejects non-empty.
+        off_sync = rws.RaidenWorkerSync("rollout")
+        off_sync.names = [raw]
+        off_sync.validate_rebind_delta_layers({})
+        with self.assertRaisesRegex(RuntimeError, "delta_layers"):
+            off_sync.validate_rebind_delta_layers(
+                {canonical: {
+                    "capacity": 64,
+                    "trainer_shards": [4, 8]
+                }})
+
+    def test_metadata_dict_appends_patch_variables(self):
+        sync = rws.RaidenWorkerSync(
+            "rollout",
+            bind_ip="1.2.3.4",
+            delta_layers={
+                "w_moe": {
+                    "capacity": 64,
+                    "trainer_shards": [4, 4],
+                }
+            },
+        )
+        dev0, dev1 = object(), object()
+        mesh = SimpleNamespace(axis_names=("x", "y"), shape={"x": 2, "y": 2})
+        moe_sharding = SimpleNamespace(
+            mesh=mesh,
+            spec=("x", "y"),
+            shard_shape=lambda shape: (4, 8),
+            devices_indices_map=lambda shape: {
+                dev0: (slice(4, 8), slice(0, 8)),
+                dev1: (slice(4, 8), slice(8, 16)),
+            },
+        )
+        dense_sharding = SimpleNamespace(
+            mesh=mesh,
+            spec=(),
+            shard_shape=lambda shape: shape,
+            devices_indices_map=lambda shape: {
+                dev0: (slice(None), ),
+                dev1: (slice(None), ),
+            },
+        )
+        sync.names = ["w_moe", "w_dense"]
+        sync.arrays = [
+            SimpleNamespace(
+                shape=(8, 16),
+                dtype=SimpleNamespace(itemsize=1),
+                sharding=moe_sharding,
+                ndim=2,
+                addressable_shards=[
+                    SimpleNamespace(device=dev0),
+                    SimpleNamespace(device=dev1),
+                ],
+            ),
+            SimpleNamespace(
+                shape=(8, ),
+                dtype=SimpleNamespace(itemsize=4),
+                sharding=dense_sharding,
+                ndim=1,
+                addressable_shards=[
+                    SimpleNamespace(device=dev0),
+                    SimpleNamespace(device=dev1),
+                ],
+            ),
+        ]
+        sync._sync = SimpleNamespace(
+            num_shards=2,
+            local_port=12345,
+            listener_port=23456,
+            delta_patch_layers=lambda: [{
+                "patch_layer_idx": 2,
+                "weight_layer_idx": 0,
+                "patch_capacity": 64,
+                "segment_words": 81,
+                "segments_per_shard": [4, 4],
+            }],
+        )
+        meta = sync.metadata_dict()
+        self.assertEqual(len(meta["variables"]), 3)
+        patch_var = meta["variables"][2]
+        self.assertEqual(
+            patch_var,
+            {
+                "name": "w_moe" + rws.DELTA_PATCH_SUFFIX,
+                "shape": [4, 4, 81],
+                "mesh_shape": [2, 2, 1],
+                "layout": [2, 1, 0],
+                "item_size": 4,
+                "layer_idx": 2,
+                "sharding_spec": ["x", "y", ""],
+                "global_shard_indices": [2, 3],
+            },
+        )
+
+    def test_metadata_dict_patch_variable_preserves_empty_sharding_spec(self):
+        sync = rws.RaidenWorkerSync(
+            "rollout",
+            bind_ip="1.2.3.4",
+            delta_layers={
+                "w_rep": {
+                    "capacity": 32,
+                    "trainer_shards": [2, 2],
+                }
+            },
+        )
+        dev0 = object()
+        mesh = SimpleNamespace(axis_names=("x", ), shape={"x": 1})
+        rep_sharding = SimpleNamespace(
+            mesh=mesh,
+            spec=(),
+            shard_shape=lambda shape: shape,
+            devices_indices_map=lambda shape: {
+                dev0: (slice(None), slice(None)),
+            },
+        )
+        sync.names = ["w_rep"]
+        sync.arrays = [
+            SimpleNamespace(
+                shape=(8, 8),
+                dtype=SimpleNamespace(itemsize=1),
+                sharding=rep_sharding,
+                ndim=2,
+                addressable_shards=[SimpleNamespace(device=dev0)],
+            )
+        ]
+        sync._sync = SimpleNamespace(
+            num_shards=1,
+            local_port=12345,
+            listener_port=23456,
+            delta_patch_layers=lambda: [{
+                "patch_layer_idx": 1,
+                "weight_layer_idx": 0,
+                "patch_capacity": 32,
+                "segment_words": 49,
+                "segments_per_shard": [4],
+            }],
+        )
+        meta = sync.metadata_dict()
+        self.assertEqual(len(meta["variables"]), 2)
+        self.assertEqual(meta["variables"][1]["sharding_spec"], ["", "", ""])
+        self.assertEqual(meta["variables"][1]["mesh_shape"], [1, 1, 1])
+        self.assertEqual(meta["variables"][1]["shape"], [2, 2, 49])
+        self.assertEqual(meta["variables"][1]["global_shard_indices"], [0])
+
+        # Direct call with an empty sharding_spec keeps it empty.
+        empty_spec_var = dict(meta["variables"][0], sharding_spec=[])
+        patches = sync._patch_variables([empty_spec_var])
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(patches[0]["sharding_spec"], [])
+
+    def test_delta_layers_matches_canonical_keys_against_bracketed_names(self):
+        canonical = "decoder.layers.0.moe_block.wi"
+        raw = "['base']['decoder']['layers_0']['moe_block']['wi']"
+        sync = rws.RaidenWorkerSync(
+            "rollout",
+            bind_ip="1.2.3.4",
+            delta_layers={
+                canonical: {
+                    "capacity": 64,
+                    "trainer_shards": [2, 2],
+                }
+            },
+        )
+        sync.names = [raw]
+        self.assertEqual(
+            sync._native_delta_layers(),
+            {0: {
+                "patch_capacity": 64,
+                "sender_shards": [2, 2],
+            }},
+        )
+        sync._sync = SimpleNamespace(
+            delta_patch_layers=lambda: [{
+                "patch_layer_idx": 1,
+                "weight_layer_idx": 0,
+                "patch_capacity": 64,
+                "segment_words": 81,
+                "segments_per_shard": [4],
+            }], )
+        patches = sync._patch_variables([{
+            "name": raw,
+            "shape": [8, 8],
+            "mesh_shape": [1, 1],
+            "sharding_spec": ["", ""],
+            "global_shard_indices": [0],
+        }])
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(patches[0]["name"], raw + rws.DELTA_PATCH_SUFFIX)
+        self.assertEqual(patches[0]["shape"], [2, 2, 81])
+
+        # Also pairs canonical key against a `.value`-suffixed nnx leaf name.
+        val_raw = "['model']['layers_0']['w'].value"
+        val_sync = rws.RaidenWorkerSync(
+            "rollout",
+            delta_layers={
+                "layers.0.w": {
+                    "capacity": 32,
+                    "trainer_shards": [2],
+                }
+            },
+        )
+        val_sync.names = [val_raw]
+        self.assertEqual(
+            val_sync._native_delta_layers(),
+            {0: {
+                "patch_capacity": 32,
+                "sender_shards": [2],
+            }},
+        )
+        val_sync._sync = SimpleNamespace(
+            delta_patch_layers=lambda: [{
+                "patch_layer_idx": 1,
+                "weight_layer_idx": 0,
+                "patch_capacity": 32,
+                "segment_words": 49,
+                "segments_per_shard": [2],
+            }], )
+        val_patches = val_sync._patch_variables([{
+            "name": val_raw,
+            "shape": [8],
+            "mesh_shape": [2],
+            "sharding_spec": ["x"],
+            "global_shard_indices": [0],
+        }])
+        self.assertEqual(val_patches[0]["name"],
+                         val_raw + rws.DELTA_PATCH_SUFFIX)
+        self.assertEqual(val_patches[0]["shape"], [2, 49])
+
+    def test_weight_mesh_shapes_handles_4bit_and_canonical_collisions(self):
+        self.assertEqual(rws.weight_mesh_shapes(None), {})
+
+        class _FakeDev:
+
+            def __init__(self, platform):
+                self.platform = platform
+
+        tpu_dev = _FakeDev("tpu")
+        cpu_dev = _FakeDev("cpu")
+
+        def _fake_arr(shape, dtype, mesh_shape=None, dev=tpu_dev):
+            sharding = (SimpleNamespace(
+                shard_shape=lambda s: tuple(g // m for g, m in zip(
+                    s, mesh_shape))) if mesh_shape is not None else None)
+            return SimpleNamespace(
+                shape=shape,
+                dtype=dtype,
+                ndim=len(shape),
+                sharding=sharding,
+                devices=lambda: {dev},
+            )
+
+        state = {
+            "base": {
+                "w_bf16":
+                _fake_arr((8, 16), jnp.dtype(jnp.bfloat16), (2, 4)),
+                "w_int4":
+                _fake_arr((8, 16), jnp.dtype(jnp.int4), (2, 2)),
+                "w_int4_odd":
+                _fake_arr((8, 6), jnp.dtype(jnp.int4), (1, 2)),
+                "w_unsharded":
+                _fake_arr((4, 4), jnp.dtype(jnp.float32), None),
+                "w_bad_shard":
+                SimpleNamespace(
+                    shape=(8, 16),
+                    dtype=jnp.dtype(jnp.float32),
+                    ndim=2,
+                    sharding=SimpleNamespace(shard_shape=lambda s: (3, 0)),
+                    devices=lambda: {tpu_dev},
+                ),
+                "value":
+                _fake_arr((4, 4), jnp.dtype(jnp.float32), (1, 1)),
+                "w_cpu":
+                _fake_arr((4, 4), jnp.dtype(jnp.float32), (1, 1), cpu_dev),
+                "cache": {
+                    "k": _fake_arr((4, 8), jnp.dtype(jnp.float32), (1, 1)),
+                },
+            }
+        }
+        with unittest.mock.patch.object(rws, "_pack_4bit") as mock_pack:
+            shapes = rws.weight_mesh_shapes(state)
+        mock_pack.assert_not_called()
+        self.assertEqual(
+            shapes,
+            {
+                "w_bf16": [2, 4],
+                "w_int4": [2, 2],
+                "w_unsharded": [1, 1],
+                "w_bad_shard": [1, 1],
+            },
+        )
+
+        # Identical mesh shape collision warns and keeps the shared shape.
+        same_collision = {
+            "base": {
+                "w": _fake_arr((8, 8), jnp.dtype(jnp.float32), (2, 2))
+            },
+            "model": {
+                "w": _fake_arr((8, 8), jnp.dtype(jnp.float32), (2, 2))
+            },
+        }
+        with unittest.mock.patch.object(rws.logger, "warning") as warn:
+            self.assertEqual(rws.weight_mesh_shapes(same_collision),
+                             {"w": [2, 2]})
+        warn.assert_called_once()
+
+        # Conflicting mesh shape collision raises RuntimeError.
+        conflict_collision = {
+            "base": {
+                "w": _fake_arr((8, 8), jnp.dtype(jnp.float32), (2, 4))
+            },
+            "model": {
+                "w": _fake_arr((8, 8), jnp.dtype(jnp.float32), (4, 2))
+            },
+        }
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            rws.weight_mesh_shapes(conflict_collision)
+
+    def test_round_metrics_extracts_known_finite_floats_and_handles_missing(
+            self):
+        sync = rws.RaidenWorkerSync("rollout")
+        self.assertEqual(sync.round_metrics(), {})
+
+        sync._sync = SimpleNamespace(
+            get_metrics=lambda: {
+                "last_h2h_recv_span_ms": 120.5,
+                "last_h2d_active_ms": 34.25,
+                "last_h2d_span_ms": 110.0,
+                "last_h2d_work_ms": 48.0,
+                "last_h2d_time_ms": 5.5,
+                "last_delta_validate_ms": 1.25,
+                "last_delta_apply_ms": 9.75,
+                "last_delta_h2d_ms": 4.0,
+                "last_d2h_time_ms": 999.0,  # ignored
+                "bad_bool": True,
+            })
+        self.assertEqual(
+            sync.round_metrics(),
+            {
+                "h2h_recv_span_ms": 120.5,
+                "h2d_active_ms": 34.25,
+                "h2d_span_ms": 110.0,
+                "h2d_work_ms": 48.0,
+                "h2d_tail_ms": 5.5,
+                "delta_validate_ms": 1.25,
+                "delta_apply_ms": 9.75,
+                "delta_h2d_ms": 4.0,
+            },
+        )
+
+        # Partial, non-finite, bool, and complex values are filtered cleanly.
+        sync._sync = SimpleNamespace(
+            get_metrics=lambda: {
+                "last_h2d_time_ms": np.float32(2.0),
+                "last_h2d_active_ms": float("nan"),
+                "last_h2d_span_ms": float("inf"),
+                "last_h2d_work_ms": True,
+                "last_delta_apply_ms": np.bool_(True),
+                "last_delta_h2d_ms": complex(1.0, 2.0),
+            })
+        self.assertEqual(sync.round_metrics(), {"h2d_tail_ms": 2.0})
+
+        # Non-mapping return or errors degrade gracefully to empty dict.
+        sync._sync = SimpleNamespace(get_metrics=lambda: ["not", "a", "dict"])
+        self.assertEqual(sync.round_metrics(), {})
+
+        def _boom():
+            raise RuntimeError("metrics unavailable")
+
+        sync._sync = SimpleNamespace(get_metrics=_boom)
+        self.assertEqual(sync.round_metrics(), {})
+
+
 if __name__ == "__main__":
     unittest.main()

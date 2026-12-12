@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import collections.abc
 import functools
+import math
 import os
+import re
 import socket
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -65,6 +67,132 @@ def local_ip() -> str:
 
 
 _TRUTHY = ("1", "true", "yes", "on")
+
+# Appended to a weight's name to name its delta patch variable. The trainer
+# side (tunix) uses the same suffix.
+DELTA_PATCH_SUFFIX = "#delta_patch"
+
+_DELTA_LAYER_SPEC_KEYS = frozenset({"capacity", "trainer_shards"})
+_UINT32_MAX = (1 << 32) - 1
+_INT64_MAX = (1 << 63) - 1
+
+# Receiver-side `get_metrics()` keys surfaced after `h2d()` completes.
+_ROUND_METRIC_KEYS: Tuple[Tuple[str, str], ...] = (
+    ("last_h2h_recv_span_ms", "h2h_recv_span_ms"),
+    ("last_h2d_active_ms", "h2d_active_ms"),
+    ("last_h2d_span_ms", "h2d_span_ms"),
+    ("last_h2d_work_ms", "h2d_work_ms"),
+    ("last_h2d_time_ms", "h2d_tail_ms"),
+    ("last_delta_validate_ms", "delta_validate_ms"),
+    ("last_delta_apply_ms", "delta_apply_ms"),
+    ("last_delta_h2d_ms", "delta_h2d_ms"),
+)
+
+# Matches tunix.dist_rl.weight_sync.weight_utils.param_key so canonical dotted
+# keys in `delta_layers` pair with raw `jax.tree_util.keystr` names in `names`.
+_PATH_COMPONENT_RE = re.compile(r"\[([^\]]*)\]|([^.\[\]]+)")
+_FOLDED_INDEX_RE = re.compile(r"^(.+?)_(\d+)$")
+
+
+def _param_key(name: str) -> str:
+    """Canonical dotted key matching Tunix `weight_utils.param_key`."""
+    segments: List[str] = []
+    for bracketed, dotted in _PATH_COMPONENT_RE.findall(name):
+        component = (bracketed or dotted).strip("'\"")
+        if not component:
+            continue
+        folded = _FOLDED_INDEX_RE.match(component)
+        segments.extend(folded.groups() if folded else (component, ))
+    while segments and segments[0] in ("base", "model"):
+        segments.pop(0)
+    if segments and segments[-1] == "value":
+        segments.pop()
+    return ".".join(segments)
+
+
+def _require_delta_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int,
+    max_value: int,
+) -> int:
+    """Validates an integer delta option (rejecting bool) within bounds."""
+    if isinstance(value,
+                  (bool, np.bool_)) or not isinstance(value,
+                                                      (int, np.integer)):
+        raise ValueError(f"{name} must be an int (not bool), got "
+                         f"{type(value).__name__}: {value!r}")
+    int_value = int(value)
+    if int_value < min_value or int_value > max_value:
+        raise ValueError(
+            f"{name} must be in [{min_value}, {max_value}], got {int_value}")
+    return int_value
+
+
+def _parse_delta_layer_spec(
+    delta_name: str,
+    spec: Any,
+) -> Tuple[int, List[int]]:
+    """Validates one `delta_layers` entry and returns `(capacity, shards)`."""
+    if not isinstance(spec, collections.abc.Mapping):
+        raise ValueError(
+            f"delta_layers[{delta_name!r}]: spec must be a mapping, got "
+            f"{type(spec).__name__}")
+    keys = set(spec.keys())
+    if keys != _DELTA_LAYER_SPEC_KEYS:
+        missing = sorted(_DELTA_LAYER_SPEC_KEYS - keys, key=repr)
+        extra = sorted(keys - _DELTA_LAYER_SPEC_KEYS, key=repr)
+        raise ValueError(f"delta_layers[{delta_name!r}]: invalid keys "
+                         f"(missing={missing}, unexpected={extra})")
+    capacity = _require_delta_int(
+        spec["capacity"],
+        f"delta_layers[{delta_name!r}]['capacity']",
+        min_value=1,
+        max_value=_UINT32_MAX,
+    )
+    raw_shards = spec["trainer_shards"]
+    if isinstance(raw_shards, (str, bytes, bytearray)) or not isinstance(
+            raw_shards, collections.abc.Sequence):
+        raise ValueError(
+            f"delta_layers[{delta_name!r}]['trainer_shards'] must be a "
+            f"sequence of ints, got {type(raw_shards).__name__}")
+    if not raw_shards:
+        raise ValueError(
+            f"delta_layers[{delta_name!r}]['trainer_shards'] must be "
+            "non-empty")
+    trainer_shards = [
+        _require_delta_int(
+            n,
+            f"delta_layers[{delta_name!r}]['trainer_shards'][{dim_idx}]",
+            min_value=1,
+            max_value=_INT64_MAX,
+        ) for dim_idx, n in enumerate(raw_shards)
+    ]
+    return capacity, trainer_shards
+
+
+def _normalize_delta_layers(
+    delta_layers: Optional[collections.abc.Mapping[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """Validates and defensively copies a `delta_layers` mapping."""
+    if delta_layers is None:
+        return {}
+    if not isinstance(delta_layers, collections.abc.Mapping):
+        raise ValueError("delta_layers must be a mapping or None, got "
+                         f"{type(delta_layers).__name__}")
+    normalized: Dict[str, Dict[str, Any]] = {}
+    for delta_name, spec in delta_layers.items():
+        if not isinstance(delta_name, str) or not delta_name:
+            raise ValueError(
+                "delta_layers keys must be non-empty strings, got "
+                f"{delta_name!r}")
+        capacity, trainer_shards = _parse_delta_layer_spec(delta_name, spec)
+        normalized[delta_name] = {
+            "capacity": capacity,
+            "trainer_shards": trainer_shards,
+        }
+    return normalized
 
 
 def _resolve_data_nic_ips(default_ip: str) -> List[str]:
@@ -257,6 +385,17 @@ def _container_writer(
     return None
 
 
+def _on_tpu(arr: Any) -> bool:
+    """True if `arr` lives exclusively on TPU devices."""
+    try:
+        devices = arr.devices()
+        if not devices:
+            return False
+        return all(getattr(d, "platform", "?") == "tpu" for d in devices)
+    except Exception:
+        return False
+
+
 def _bindable(arr: Any) -> bool:
     """True if the native layer can bind this leaf."""
     try:
@@ -266,10 +405,7 @@ def _bindable(arr: Any) -> bool:
             return False
         if not jnp.issubdtype(arr.dtype, jnp.floating):
             return False
-        devices = arr.devices()
-        if not devices:
-            return False
-        return all(getattr(d, "platform", "?") == "tpu" for d in devices)
+        return _on_tpu(arr)
     except Exception:
         return False
 
@@ -359,6 +495,62 @@ def _describe(names: List[str], arrays: List[Any], limit: int = 5) -> str:
     if len(names) > limit:
         out.append(f"... and {len(names) - limit} more")
     return "; ".join(out) if out else "<no array leaves at all>"
+
+
+def _bindable_for_inspection(arr: Any) -> bool:
+    """True if `bind()` would bind `arr` (directly or via 4-bit packing)."""
+    return _bindable(arr) or (_is_packable_4bit(arr) and _on_tpu(arr))
+
+
+def weight_mesh_shapes(state: Any) -> Dict[str, List[int]]:
+    """Returns bindable weights' logical mesh shapes by canonical name.
+
+    Read-only and side-effect-free: inspects live weight shardings directly
+    without packing arrays or constructing `RaidenWorkerSync`.
+
+    Raises:
+      RuntimeError: If two bindable weights map to the same canonical key with
+        conflicting mesh shapes.
+    """
+    if state is None:
+        return {}
+    names, arrays = flatten_weights(state)
+    mesh_shapes: Dict[str, List[int]] = {}
+    first_name_by_key: Dict[str, str] = {}
+    for name, arr in zip(names, arrays):
+        if not _is_weight(name) or not _bindable_for_inspection(arr):
+            continue
+        key = _param_key(name)
+        if not key:
+            continue
+        shape = tuple(int(d) for d in arr.shape)
+        sharding = getattr(arr, "sharding", None)
+        try:
+            local = sharding.shard_shape(shape)
+            if len(local) != len(shape) or any(
+                    int(s) <= 0 or g % int(s) != 0
+                    for g, s in zip(shape, local)):
+                raise ValueError(
+                    f"invalid shard_shape {local} for shape {shape}")
+            mesh_shape = [int(g // int(s)) for g, s in zip(shape, local)]
+        except Exception:  # pylint: disable=broad-exception-caught
+            mesh_shape = [1] * arr.ndim
+        if key in mesh_shapes:
+            prev_name = first_name_by_key[key]
+            if mesh_shapes[key] != mesh_shape:
+                raise RuntimeError(
+                    f"Canonical weight key {key!r} is ambiguous across "
+                    f"bindable weights {prev_name!r} "
+                    f"(mesh_shape={mesh_shapes[key]}) and {name!r} "
+                    f"(mesh_shape={mesh_shape}).")
+            logger.warning(
+                "Canonical weight key %r matched multiple bindable weights "
+                "(%r, %r) with identical mesh_shape=%s.", key, prev_name, name,
+                mesh_shape)
+            continue
+        mesh_shapes[key] = mesh_shape
+        first_name_by_key[key] = name
+    return mesh_shapes
 
 
 def _axis_name(axis: Any) -> str:
@@ -526,8 +718,27 @@ class RaidenWorkerSync:
         parallelism: int = 4,
         bind_ip: Optional[str] = None,
         auto_h2d: Optional[bool] = None,
+        delta_layers: Optional[collections.abc.Mapping[str, Any]] = None,
     ):
+        """Initializes the Raiden worker synchronizer.
+
+        Args:
+          job_name: Raiden job name published in registration metadata.
+          worker_index: Worker replica index within the job.
+          parallelism: Number of parallel Raiden transfer threads.
+          bind_ip: Explicit host IP to advertise; auto-detected when None.
+          auto_h2d: Whether the receiver auto-ingests slices on arrival; falls
+            back to `not is_parallel_h2h_enabled()` when None.
+          delta_layers: Turns on delta weight sync. Maps the name of each
+            delta-encoded weight (exact name in `names` after `bind()` or
+            canonical dotted `_param_key(name)`) to `{"capacity": entries per
+            patch segment, "trainer_shards": the trainer's shard count per
+            dimension of the weight}`, both as on the trainer. Fixed once the
+            synchronizer exists. None or empty leaves delta sync off.
+        """
         self.job_name = job_name
+        self._delta_layers: Dict[str, Dict[str, Any]] = (
+            _normalize_delta_layers(delta_layers))
         self.worker_index = worker_index
         self.names: List[str] = []
         self.arrays: List[Any] = []
@@ -634,6 +845,11 @@ class RaidenWorkerSync:
             is_multi_numa = multi_numa_env.strip().lower() in _TRUTHY
             multi_nic = len(_resolve_data_nic_ips(self.ip)) > 1
             bind_ip_arg = "0.0.0.0" if multi_nic and not is_multi_numa else None
+            # Passed only when delta sync is on, so that the call is unchanged
+            # otherwise.
+            delta_kwargs: Dict[str, Any] = {}
+            if self._delta_layers:
+                delta_kwargs["delta_layers"] = self._native_delta_layers()
             self._sync = _ws_lib.WeightSynchronizer(
                 self.arrays,
                 local_port=0,
@@ -651,10 +867,145 @@ class RaidenWorkerSync:
                 # transfer completion and trigger explicit h2d() during the pause
                 # window.
                 auto_h2d=self._auto_h2d,
+                **delta_kwargs,
             )
             self._effective_auto_h2d = self._auto_h2d
         else:
             self._sync.bind_weights(self.arrays)
+
+    def _native_delta_layers(
+        self,
+        delta_layers: Optional[collections.abc.Mapping[str, Any]] = None,
+    ) -> Dict[int, Dict[str, Any]]:
+        """Returns `delta_layers` keyed by position in `names`.
+
+        Accepts either exact bound names from `self.names` or canonical dotted
+        keys matching `_param_key(name)` (as published by the trainer).
+
+        Returns:
+          Mapping from bound weight layer index to native delta layer options.
+
+        Raises:
+          ValueError: If `delta_layers` or any entry fails type/range/key
+            validation.
+          RuntimeError: If a delta-encoded weight is not among the bound ones,
+            matches multiple bound weights, or is specified twice.
+        """
+        source = self._delta_layers if delta_layers is None else delta_layers
+        normalized = _normalize_delta_layers(source)
+        exact_index = {name: idx for idx, name in enumerate(self.names)}
+        canonical_indices: Dict[str, List[int]] = {}
+        for idx, name in enumerate(self.names):
+            key = _param_key(name)
+            if key:
+                canonical_indices.setdefault(key, []).append(idx)
+
+        native: Dict[int, Dict[str, Any]] = {}
+        missing: List[str] = []
+        for delta_name, spec in normalized.items():
+            if delta_name in exact_index:
+                idx = exact_index[delta_name]
+            else:
+                matches = canonical_indices.get(delta_name)
+                if not matches:
+                    missing.append(delta_name)
+                    continue
+                if len(matches) > 1:
+                    dup_names = [self.names[i] for i in matches]
+                    raise RuntimeError(
+                        f"{self.job_name}: delta_layers key {delta_name!r}"
+                        f" matches multiple bound weights: {dup_names}")
+                idx = matches[0]
+            if idx in native:
+                raise RuntimeError(
+                    f"{self.job_name}: delta_layers specifies duplicate"
+                    f" entries for bound weight {self.names[idx]!r}")
+            native[idx] = {
+                "patch_capacity": spec["capacity"],
+                "sender_shards": list(spec["trainer_shards"]),
+            }
+        if missing:
+            raise RuntimeError(
+                f"{self.job_name}: delta_layers names weights that are not"
+                f" bound: {sorted(missing)}")
+        return native
+
+    def validate_rebind_delta_layers(
+        self,
+        delta_layers: collections.abc.Mapping[str, Any],
+    ) -> None:
+        """Verifies `delta_layers` matches this synchronizer's bound config.
+
+        Args:
+          delta_layers: Requested delta-layer mapping on rebind.
+
+        Raises:
+          ValueError: If `delta_layers` fails type, range, or key validation.
+          RuntimeError: If `delta_layers` does not resolve to the same bound
+            layers and options as this synchronizer's existing configuration.
+        """
+        try:
+            requested = self._native_delta_layers(delta_layers)
+        except RuntimeError as exc:
+            raise RuntimeError("bind_raiden_sync received incompatible "
+                               f"delta_layers={delta_layers!r} for existing "
+                               f"RaidenWorkerSync: {exc}") from exc
+        if requested != self._native_delta_layers():
+            raise RuntimeError(
+                "bind_raiden_sync received "
+                f"delta_layers={delta_layers!r}, which differs from the "
+                "existing RaidenWorkerSync's "
+                f"delta_layers={self._delta_layers!r}.")
+
+    def _patch_variables(
+        self,
+        variables: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Returns registration metadata of the delta patch layers.
+
+        One entry is emitted per delta-encoded weight in layer order. The patch
+        variable of weight W is a tensor with one leading dimension per
+        dimension of W, sized by the trainer's shard count on it, and a trailing
+        dimension of `segment_words` 32-bit words. It is sharded like W, so each
+        device receives the patch segments of the trainer shards that make up
+        its slice of W.
+
+        Args:
+          variables: Weight variable metadata dicts in layer order.
+
+        Returns:
+          Patch variable metadata dicts in layer order.
+        """
+        if not self._delta_layers or self._sync is None:
+            return []
+        patch_variables = []
+        for info in self._sync.delta_patch_layers():
+            weight = variables[info["weight_layer_idx"]]
+            weight_name = weight["name"]
+            if weight_name in self._delta_layers:
+                spec = self._delta_layers[weight_name]
+            else:
+                spec = self._delta_layers[_param_key(weight_name)]
+            rank = len(weight["shape"])
+            patch_variables.append({
+                "name":
+                weight_name + DELTA_PATCH_SUFFIX,
+                "shape": ([int(n) for n in spec["trainer_shards"]] +
+                          [int(info["segment_words"])]),
+                "mesh_shape":
+                list(weight["mesh_shape"]) + [1],
+                "layout":
+                list(reversed(range(rank + 1))),
+                "item_size":
+                4,
+                "layer_idx":
+                info["patch_layer_idx"],
+                "sharding_spec": (list(weight["sharding_spec"]) +
+                                  [""] if weight["sharding_spec"] else []),
+                "global_shard_indices":
+                list(weight["global_shard_indices"]),
+            })
+        return patch_variables
 
     def _require_sync(self, op: str) -> Any:
         if self._sync is None:
@@ -763,6 +1114,23 @@ class RaidenWorkerSync:
                          getattr(self._sync, "metrics", None))
         return getter() if getter is not None else {}
 
+    def round_metrics(self) -> Dict[str, float]:
+        """Returns compact receiver-side latency metrics (ms) for this round."""
+        try:
+            raw = self.metrics()
+        except Exception:  # pylint: disable=broad-exception-caught
+            return {}
+        if not isinstance(raw, collections.abc.Mapping):
+            return {}
+        out: Dict[str, float] = {}
+        for src_key, dst_key in _ROUND_METRIC_KEYS:
+            val = raw.get(src_key)
+            if (isinstance(val, (int, float, np.integer, np.floating))
+                    and not isinstance(val, (bool, np.bool_))
+                    and math.isfinite(val)):
+                out[dst_key] = float(val)
+        return out
+
     def checksums(self, sample: int = 3) -> dict:
         """Per-tensor float32 abs-sums for cross-process verification.
 
@@ -835,6 +1203,8 @@ class RaidenWorkerSync:
             _tensor_metadata_dict(name, arr, idx, shard_devices)
             for idx, (name, arr) in enumerate(zip(self.names, self.arrays))
         ]
+
+        variables += self._patch_variables(variables)
 
         num_shards = self._sync.num_shards if self._sync else 1
         shards_list = [""] * num_shards

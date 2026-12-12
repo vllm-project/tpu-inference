@@ -343,7 +343,7 @@ class PersistentBatchManager:
             self.input_batch.condense(removed_req_indices)
 
         batch_changed = len(unscheduled_req_ids) > 0 or len(req_ids_to_add) > 0
-        # TODO(jevinjiang): I assume we do not need to set batch_changed to true if just swapping requests.
+        # TODO: I assume we do not need to set batch_changed to true if just swapping requests.
         swap_cnt = self._reorder_batch(scheduler_output)
         if (isinstance(self.input_batch, InputBatch)
                 and self.input_batch.has_mamba_layers
