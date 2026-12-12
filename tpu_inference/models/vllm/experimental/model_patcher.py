@@ -25,6 +25,7 @@ import importlib
 from typing import TYPE_CHECKING, Sequence
 
 import jax
+import torch
 import torchax
 from torchax.interop import JittableModule, jax_jit, torch_view
 
@@ -36,6 +37,7 @@ from tpu_inference.models.vllm.experimental.qwen3_omni_patcher import \
     maybe_apply_qwen3_omni_patches
 from tpu_inference.models.vllm.experimental.qwen3_vl_patcher import \
     maybe_apply_qwen3_vl_patches
+from tpu_inference.utils import t2j
 
 if TYPE_CHECKING:
     from tpu_inference.models.vllm.vllm_model_wrapper import _VllmRunner
@@ -82,9 +84,13 @@ class _FunctionalJittableModule(JittableModule):
         for k, fallback in store.items():
             parent, attr_name, init_val = targets[k]
             cur = getattr(parent, attr_name)
-            resolved[k] = (cur if (cur is not init_val and isinstance(
+            val = (cur if (cur is not init_val and isinstance(
                 cur,
                 (torchax.tensor.Tensor, torchax.tensor.View))) else fallback)
+            if isinstance(val, torch.Tensor) and not isinstance(
+                    val, (torchax.tensor.Tensor, torchax.tensor.View)):
+                val = torch_view(t2j(val, use_dlpack=False))
+            resolved[k] = val
         return resolved
 
     def _current_params_and_buffers(
@@ -96,6 +102,13 @@ class _FunctionalJittableModule(JittableModule):
             self._resolve_store(self.buffers, self._buffer_targets),
         )
 
+    @staticmethod
+    def _ensure_torchax(v):
+        if isinstance(v, torch.Tensor) and not isinstance(
+                v, (torchax.tensor.Tensor, torchax.tensor.View)):
+            return torch_view(t2j(v, use_dlpack=False))
+        return v
+
     def make_jitted(self, key: str):
         jitted = jax_jit(
             functools.partial(self.functional_call, key),
@@ -104,6 +117,8 @@ class _FunctionalJittableModule(JittableModule):
 
         def call(*args, **kwargs):
             params, buffers = self._current_params_and_buffers()
+            args = jax.tree.map(self._ensure_torchax, args)
+            kwargs = jax.tree.map(self._ensure_torchax, kwargs)
             return jitted(params, buffers, *args, **kwargs)
 
         self._jitted[key] = call
