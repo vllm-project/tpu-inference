@@ -334,6 +334,15 @@ class TPUDualBlockPool(BlockPool):
         if attn_ids:
             self.attention_pool.evict_blocks(attn_ids)
 
+    def new_step_starts(self) -> None:
+        self.attention_pool.new_step_starts()
+        self.mamba_pool.new_step_starts()
+
+    def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
+        if id(block) in self.mamba_block_identities:
+            return self.mamba_pool.is_block_unmaterialized(block)
+        return self.attention_pool.is_block_unmaterialized(block)
+
     def get_cached_block(
             self, block_hash: BlockHash,
             kv_cache_group_ids: list[int]) -> list[KVCacheBlock] | None:

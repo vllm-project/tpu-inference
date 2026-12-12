@@ -299,7 +299,6 @@ class PunicaWrapperTPU(PunicaWrapperBase):
         mapping: "LoRAMapping",
         lora_index_to_id: list[Optional[int]],
         max_loras: int,
-        vocab_size: int,
     ):
         # Pad the prompt mapping to avoid running into recompiles on the TPU
         # TODO: Should this happen inside mapping internally? If so how can we
@@ -317,7 +316,6 @@ class PunicaWrapperTPU(PunicaWrapperBase):
             mapping,
             lora_index_to_id,
             max_loras,
-            vocab_size,
             "cpu",
         )
         with torchax.default_env():
