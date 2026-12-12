@@ -496,6 +496,48 @@ class TestTPUWorker:
         expected_mem = int(2000 * 1024**3 * 0.92 - 300 * 1024**3)
         assert available_mem == expected_mem
 
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    def test_determine_available_memory_post_kv_headroom_shortfall(
+            self, mock_utils, mock_vllm_config):
+        """Tests post-KV XLA compilation headroom deduction and error message."""
+        from types import SimpleNamespace
+
+        gib = 1024**3
+        mock_utils.GBYTES = gib
+        mock_utils.hbm_usage_bytes.return_value = [(20 * gib, 32 * gib)]
+        mock_vllm_config.cache_config.gpu_memory_utilization = 0.95
+        mock_vllm_config.cache_config.resolved_gpu_memory_utilization = 0.95
+        mock_vllm_config.scheduler_config.max_num_batched_tokens = 8192
+        mock_vllm_config.model_config.hf_text_config = SimpleNamespace(
+            hidden_size=5376,
+            num_attention_heads=32,
+            head_dim=256,
+            intermediate_size=21504,
+            is_heterogeneous=False,
+        )
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=['tpu:0'])
+
+        headroom = worker._estimate_post_kv_cache_headroom_bytes()
+        assert headroom >= int(2.25 * gib)
+
+        avail = worker.determine_available_memory()
+        unreserved = 32 * gib - 32 * gib * 0.95
+        expected_shortfall = headroom - unreserved
+        assert expected_shortfall > 0
+        assert avail == int(32 * gib * 0.95 - 20 * gib - expected_shortfall)
+
+        # When weights + headroom exceed HBM limit (while cap - used > 0), raise
+        # a headroom-specific error rather than telling the user to raise
+        # --gpu-memory-utilization.
+        mock_utils.hbm_usage_bytes.return_value = [(30 * gib, 32 * gib)]
+        with pytest.raises(ValueError,
+                           match="post-KV-cache XLA compilation headroom"):
+            worker.determine_available_memory()
+
     #
     # --- Core Logic Tests ---
     #
