@@ -60,6 +60,32 @@ def mamba_prefix_caching_enabled(cache_config: Any,
             and not isinstance(mamba_block_size, bool))
 
 
+def validate_mamba_prefix_caching_config(cache_config: Any,
+                                         model_config: Any) -> None:
+    """Fail fast when Mamba-only and generic align-mode checks disagree.
+
+    Callers that only run for Mamba models may call
+    `mamba_prefix_caching_enabled(cache_config)` without `model_config`, while
+    generic coordinator/platform/scheduler hooks pass `model_config`. If
+    `enable_prefix_caching` is enabled on a hybrid model whose `model_config`
+    reports neither `is_hybrid=True` nor a populated
+    `cache_config.mamba_block_size`, those two checks disagree: the worker
+    allocates a compact Mamba cache while EngineCore skips installing
+    `TPUHybridKVCacheCoordinator`, causing unified-pool block IDs to overflow
+    the compact Mamba cache.
+    """
+    if (mamba_prefix_caching_enabled(cache_config)
+            and not mamba_prefix_caching_enabled(cache_config, model_config)):
+        raise ValueError(
+            "[tpu_inference] Hybrid model has Mamba/GDN layers with prefix "
+            "caching enabled, but neither model_config.is_hybrid is True nor "
+            "cache_config.mamba_block_size is set. Without this, "
+            "TPUHybridKVCacheCoordinator hooks are skipped and Mamba block "
+            "IDs from the unified pool will overflow the compact Mamba cache. "
+            "Set is_hybrid=True on the registered model class or populate "
+            "cache_config.mamba_block_size via MODELS_CONFIG_MAP.")
+
+
 def set_mamba_prefix_caching(cache_config: Any, enabled: bool) -> None:
     """Sets prefix caching, and the legacy `mamba_cache_mode` if present."""
     cache_config.enable_prefix_caching = enabled
