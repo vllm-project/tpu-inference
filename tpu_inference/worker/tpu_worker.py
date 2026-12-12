@@ -5,7 +5,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import jax
 import jaxlib
@@ -773,10 +773,14 @@ class TPUWorker(WorkerBase):
         something to operate on.
         """
         logger.info("init_weight_transfer_engine: %s", sorted(init_info or {}))
+        bind_kwargs: Dict[str, Any] = {}
+        if init_info and init_info.get("delta_layers") is not None:
+            bind_kwargs["delta_layers"] = init_info["delta_layers"]
         self.bind_raiden_sync(
             worker_index=init_info.get("worker_index", 0),
             parallelism=init_info.get("parallelism", 4),
             job_name=init_info.get("job_name", "rollout"),
+            **bind_kwargs,
         )
 
     def start_weight_update(self, free_kv_cache: bool = True) -> None:
@@ -838,19 +842,39 @@ class TPUWorker(WorkerBase):
             getattr(self.model_runner, "model", None),
         )
 
+    def get_weight_mesh_shapes(self) -> Dict[str, List[int]]:
+        """Returns bindable weights' logical mesh shapes by canonical name.
+
+        Read-only and side-effect-free: inspects live weight shardings directly
+        without constructing or binding `RaidenWorkerSync`, so the orchestrator
+        can align trainer sharding before the first Raiden round.
+        """
+        from tpu_inference.rl import \
+            raiden_worker_sync  # pylint: disable=g-import-not-at-top
+
+        return raiden_worker_sync.weight_mesh_shapes(self.get_weights_state())
+
     def _require_raiden_sync(self, op: str) -> Any:
         sync = self._raiden_rl_weight_sync
         if sync is None:
             raise RuntimeError(f"bind_raiden_sync must run before {op}.")
         return sync
 
-    def bind_raiden_sync(self,
-                         worker_index: int = 0,
-                         parallelism: int = 4,
-                         job_name: str = "rollout",
-                         auto_h2d: Optional[bool] = None) -> dict:
+    def bind_raiden_sync(
+            self,
+            worker_index: int = 0,
+            parallelism: int = 4,
+            job_name: str = "rollout",
+            auto_h2d: Optional[bool] = None,
+            delta_layers: Optional[Mapping[str, Any]] = None) -> dict:
         """Binds this worker's live weights to Raiden and returns wire-safe
-        registration metadata (never the arrays)."""
+        registration metadata (never the arrays).
+
+        `delta_layers` is fixed after the first bind: passing `None` on rebind
+        keeps the existing configuration, while passing a mapping (including
+        `{}` to assert delta sync is off) must resolve to the same bound
+        layers and options or `RuntimeError` is raised.
+        """
         from tpu_inference.rl import \
             raiden_worker_sync  # pylint: disable=g-import-not-at-top
 
@@ -858,19 +882,28 @@ class TPUWorker(WorkerBase):
         worker_idx = worker_index if worker_index != 0 else getattr(
             self, "rank", 0)
         if self._raiden_rl_weight_sync is None:
-            self._raiden_rl_weight_sync = raiden_worker_sync.RaidenWorkerSync(
+            sync_kwargs: Dict[str, Any] = {}
+            if delta_layers is not None:
+                sync_kwargs["delta_layers"] = delta_layers
+            sync = raiden_worker_sync.RaidenWorkerSync(
                 job_name=job_name,
                 worker_index=worker_idx,
                 parallelism=parallelism,
                 auto_h2d=auto_h2d,
+                **sync_kwargs,
             )
+            sync.bind(state, auto_h2d=auto_h2d)
+            self._raiden_rl_weight_sync = sync
         else:
+            if delta_layers is not None:
+                self._raiden_rl_weight_sync.validate_rebind_delta_layers(
+                    delta_layers)
             # Re-bind: the transport is reused, but the caller may have moved
             # this worker to a different Raiden job (per-replica job names), and
             # metadata_dict() would otherwise re-register under the stale one.
             self._raiden_rl_weight_sync.job_name = job_name
             self._raiden_rl_weight_sync.worker_index = worker_idx
-        self._raiden_rl_weight_sync.bind(state, auto_h2d=auto_h2d)
+            self._raiden_rl_weight_sync.bind(state, auto_h2d=auto_h2d)
         return self._raiden_rl_weight_sync.metadata_dict()
 
     def refresh_model_state_leaves(self) -> None:
@@ -889,13 +922,18 @@ class TPUWorker(WorkerBase):
     def raiden_h2d(self, uuid: Optional[int] = None) -> dict:
         """Blocks until the transfer that just landed is visible on-device.
 
-        Returns tensor checksums when `VERIFY_WEIGHTS=true`.
+        Returns tensor checksums when `VERIFY_WEIGHTS=true`, plus optional
+        receiver-side transfer metrics under `"__raiden_metrics__"`.
         """
         sync = self._require_raiden_sync("raiden_h2d")
         sync.h2d(uuid=uuid)
-        if envs.VERIFY_WEIGHTS:
-            return sync.checksums()
-        return {}
+        out: dict = dict(sync.checksums()) if envs.VERIFY_WEIGHTS else {}
+        getter = getattr(sync, "round_metrics", None)
+        if callable(getter):
+            metrics = getter()
+            if isinstance(metrics, dict) and metrics:
+                out["__raiden_metrics__"] = metrics
+        return out
 
     def raiden_metrics(self) -> dict:
         return self._require_raiden_sync("raiden_metrics").metrics()
