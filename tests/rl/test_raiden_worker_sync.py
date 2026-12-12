@@ -149,6 +149,8 @@ class TestFilterBindableRngState(unittest.TestCase):
         self.assertTrue(rws._is_rng_state(jnp.uint32(0)))
         not_rng_state = [
             jnp.float32(2.0),
+            # The stream counter is unsigned; a 0-d signed int is not one.
+            jnp.int32(0),
             jnp.zeros((2, ), jnp.uint32),
             jnp.zeros((2, 2), jnp.int8),
             object(),
@@ -202,9 +204,13 @@ class TestBindWithNothingBindable(unittest.TestCase):
 
     def _bind_error(self, state):
         mock_ws_cls = unittest.mock.MagicMock()
+        # CI runs this file on a TPU host, where these arrays would be on TPU
+        # and bindable. Turning off only the platform check keeps the real
+        # ndim and dtype checks and gives the same result on CPU and TPU.
         with unittest.mock.patch.object(
                 rws, "_ws_lib",
-                SimpleNamespace(WeightSynchronizer=mock_ws_cls)):
+                SimpleNamespace(WeightSynchronizer=mock_ws_cls)), \
+             unittest.mock.patch.object(rws, "_on_tpu", lambda _arr: False):
             sync = rws.RaidenWorkerSync("rollout", bind_ip="10.0.0.1")
             with self.assertRaises(RuntimeError) as ctx:
                 sync.bind(state)
@@ -212,7 +218,7 @@ class TestBindWithNothingBindable(unittest.TestCase):
         return str(ctx.exception)
 
     def test_raises_naming_the_unbindable_weight_leaves(self):
-        # CPU arrays are not on the tpu platform, so none is bindable.
+        # With the platform check off, neither leaf is bindable.
         message = self._bind_error({
             "w": jnp.zeros((2, 2), jnp.float32),
             "q": jnp.zeros((4, ), jnp.int8),
