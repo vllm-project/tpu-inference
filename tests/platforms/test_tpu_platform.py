@@ -1091,6 +1091,9 @@ class TestEnvOverrideSamplingParamsCircularImport:
         assert "vllm.sampling_params" not in sys.modules
         assert "vllm.utils.torch_utils" not in sys.modules
 
+
+class TestTpuKvCacheHooks:
+
     def test_install_tpu_kv_cache_utils_hooks_clamps_sliding_window_admission(
             self, monkeypatch):
         """Verify _install_tpu_kv_cache_utils_hooks clamps max_in_flight_tokens

@@ -3630,17 +3630,17 @@ class TestKVCacheManager:
         assert block_tables[1].max_num_blocks_per_req == (
             self.runner.max_model_len // (256 * 4))
 
-    @pytest.mark.parametrize("model_type,disable_hybrid,expect_sliding", [
-        ("gemma4_text", False, True),
-        ("gemma4_text", True, False),
-        ("gpt_oss", False, False),
-    ])
+    @pytest.mark.parametrize(
+        "model_type,disable_hybrid,with_gemma4_mtp,expect_sliding", [
+            ("gemma4_text", False, False, True),
+            ("gemma4_text", True, False, False),
+            ("gemma4_text", False, True, False),
+            ("gpt_oss", False, False, False),
+        ])
     def test_jax_path_sliding_window_gating(self, model_type, disable_hybrid,
-                                            expect_sliding):
-        """JAX path emits SlidingWindowManager only for models that support
-        GroupedAttentionMetadata (Gemma 4) and respects
-        disable_hybrid_kv_cache_manager."""
-        self.runner.vllm_config.model_config.model_impl = "flax_nnx"
+                                            with_gemma4_mtp, expect_sliding):
+        """JAX path emits SlidingWindowManager only for Gemma 4 (without MTP)
+        and respects disable_hybrid_kv_cache_manager."""
         self.runner.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = disable_hybrid
         text_cfg = SimpleNamespace(
             model_type=model_type,
@@ -3651,17 +3651,27 @@ class TestKVCacheManager:
             global_head_dim=512,
             num_key_value_heads=16,
             num_global_key_value_heads=4,
+            num_kv_shared_layers=0,
         )
         self.runner.vllm_config.model_config.hf_config = text_cfg
         self.runner.vllm_config.model_config.hf_text_config = text_cfg
-        self.runner.vllm_config.model_config.get_num_layers.return_value = 2
-        self.runner.vllm_config.model_config.get_total_num_kv_heads.return_value = 16
-        self.runner.vllm_config.model_config.get_head_size.return_value = 256
-        self.runner.vllm_config.speculative_config = None
-        self.runner.is_vllm_model = False
+        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.speculative_config = (SimpleNamespace(
+            method="gemma4_mtp") if with_gemma4_mtp else None)
 
-        layer_configs = self.runner.kv_cache_manager.get_kv_cache_layer_configs(
-        )
+        with (
+                patch("vllm.config.ModelConfig.get_num_layers",
+                      return_value=2),
+                patch("vllm.config.ModelConfig.get_total_num_kv_heads",
+                      return_value=16),
+                patch("vllm.config.ModelConfig.get_head_size",
+                      return_value=256),
+                patch("tpu_inference.runner.kv_cache_manager.uses_gemma4_mtp",
+                      return_value=with_gemma4_mtp),
+        ):
+            layer_configs = (
+                self.runner.kv_cache_manager.get_kv_cache_layer_configs())
+
         if expect_sliding:
             assert layer_configs["layer.0"].manager_cls is SlidingWindowManager
             assert layer_configs[
@@ -3669,3 +3679,59 @@ class TestKVCacheManager:
         else:
             assert layer_configs["layer.0"].manager_cls is FullAttentionManager
         assert layer_configs["layer.1"].manager_cls is FullAttentionManager
+
+    def test_initialize_kv_cache_aliases_mixed_geometry_by_page_size(self):
+        """Mixed-geometry specs with identical page_size_bytes (e.g. Gemma 4
+        global 4x512@512 and sliding 16x256@256) alias into one physical slot
+        allocated using the widest num_kv_heads geometry."""
+        num_blocks = 8
+        global_spec = AttentionSpec(
+            block_size=512,
+            num_kv_heads=4,
+            head_size=512,
+            dtype=torch.float8_e4m3fn,
+        )
+        sliding_spec = AttentionSpec(
+            block_size=256,
+            num_kv_heads=16,
+            head_size=256,
+            dtype=torch.float8_e4m3fn,
+        )
+        assert global_spec.page_size_bytes == sliding_spec.page_size_bytes
+        page_size_bytes = sliding_spec.page_size_bytes
+
+        kv_cache_groups = [
+            self._make_group(["layer.0"], global_spec),
+            self._make_group(
+                ["layer.1"],
+                sliding_spec,
+                SlidingWindowManager.config(sliding_window=1024),
+            ),
+        ]
+        kv_cache_tensors = [
+            KVCacheTensor(
+                size=num_blocks * page_size_bytes,
+                layers=["layer.0"],
+                layer_stride=num_blocks * page_size_bytes,
+                block_stride=page_size_bytes,
+            ),
+            KVCacheTensor(
+                size=num_blocks * page_size_bytes,
+                layers=["layer.1"],
+                layer_stride=num_blocks * page_size_bytes,
+                block_stride=page_size_bytes,
+            ),
+        ]
+        kv_cache_config = KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=kv_cache_groups,
+        )
+
+        self.runner.initialize_kv_cache(kv_cache_config)
+
+        assert len(self.runner.kv_caches) == 1
+        assert self.runner.layer_name_to_kvcache_index["layer.0"] == 0
+        assert self.runner.layer_name_to_kvcache_index["layer.1"] == 0
+        # Physical tensor uses the wider num_kv_heads=16, head_size=256 layout.
+        assert self.runner.kv_caches[0].shape == (num_blocks, 256, 8, 4, 256)
