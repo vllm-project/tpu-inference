@@ -148,6 +148,60 @@ class TestPrecompileGatherLogprobsSharding:
                                       None)) is uses_processed
 
 
+class TestSkipPromptLogprobsPrecompile:
+    """SKIP_PROMPT_LOGPROBS_PRECOMPILE drops only the prompt-logprobs compiles.
+
+    The sampled-token gather_logprobs compiles still run, and the method still
+    marks itself done; otherwise capture_model runs it again after the KV
+    cache is allocated.
+    """
+
+    def _precompile(self, monkeypatch, flag, speculative):
+        if flag is None:
+            monkeypatch.delenv("SKIP_PROMPT_LOGPROBS_PRECOMPILE",
+                               raising=False)
+        else:
+            monkeypatch.setenv("SKIP_PROMPT_LOGPROBS_PRECOMPILE", flag)
+        devices = np.array(jax.devices()[:1]).reshape(
+            (1, ) * len(MESH_AXIS_NAMES))
+        manager = CompilationManager.__new__(CompilationManager)
+        manager.runner = SimpleNamespace(
+            mesh=Mesh(devices, MESH_AXIS_NAMES),
+            rank=0,
+            vocab_size=256,
+            num_reqs_paddings=[8],
+            num_logits_paddings=[16],
+            num_tokens_paddings=[16],
+            speculative_config=object() if speculative else None,
+            model_config=SimpleNamespace(max_logprobs=5,
+                                         logprobs_mode="raw_logprobs"),
+        )
+        manager._gather_logprobs_precompiled = False
+        names = []
+        manager._run_compilation = (
+            lambda name, *args, **kwargs: names.append(name))
+        CompilationManager._precompile_gather_logprobs(manager)
+        return manager, names
+
+    @pytest.mark.parametrize("speculative", [False, True])
+    def test_flag_skips_only_prompt_logprobs(self, monkeypatch, speculative):
+        manager, names = self._precompile(monkeypatch, "1", speculative)
+        expected = ["worker0 gather_logprobs"]
+        if speculative:
+            expected.append("worker0 gather_logprobs_spec")
+        assert names == expected
+        assert manager._gather_logprobs_precompiled is True
+
+    @pytest.mark.parametrize("flag", [None, "0"])
+    def test_default_keeps_prompt_logprobs(self, monkeypatch, flag):
+        manager, names = self._precompile(monkeypatch, flag, False)
+        assert names == [
+            "worker0 gather_logprobs",
+            "worker0 compute_and_gather_prompt_logprobs",
+        ]
+        assert manager._gather_logprobs_precompiled is True
+
+
 class TestMultiHostLockstep:
     """On multi-host, every host must finish compiling before any host
     starts the warmup collectives, or the PJRT stream can deadlock."""
