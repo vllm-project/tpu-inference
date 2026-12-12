@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import \
 from vllm.model_executor.layers.quantization.utils.config_utils import \
     is_equal_or_regex_match
 
+from tpu_inference.layers.common.quant_methods import COMPRESSED_TENSORS
 from tpu_inference.layers.jax import JaxModule
 from tpu_inference.layers.jax.linear import (JaxEinsum,
                                              JaxMergedColumnParallelLinear)
@@ -84,6 +85,10 @@ def _check_equal_or_regex_match(layer_name: str,
 
 class CompressedTensorsConfig(QuantizationConfig):
     """JAX-native ``compressed-tensors`` config; registered in the quant map."""
+
+    @classmethod
+    def get_name(cls) -> str:
+        return COMPRESSED_TENSORS
 
     def __init__(self, hf_quant_config: dict):
         # Reuse upstream parsing of config_groups -> target_scheme_map + ignore.

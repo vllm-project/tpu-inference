@@ -24,6 +24,7 @@ from tpu_inference.layers.common.moe import MoEBackend, moe_apply
 from tpu_inference.layers.common.process_weights.moe_weights import (
     FusedMoEWeights, process_moe_weights, quantize_moe_weights,
     shard_moe_weights)
+from tpu_inference.layers.common.quant_methods import MXFP4
 from tpu_inference.layers.common.quantization import (
     MXFP4_REQUANTIZED_BLOCK_SIZE, dequantize_tensor_from_mxfp4_packed)
 from tpu_inference.layers.common.sharding import ShardingAxisName
@@ -264,6 +265,10 @@ class Mxfp4Config(QuantizationConfig):
 
     GPT-OSS MXFP4 has no configurable JAX-side options yet.
     """
+
+    @classmethod
+    def get_name(cls) -> str:
+        return MXFP4
 
     def get_quant_method(self, layer: JaxModule,
                          prefix: str) -> Optional[QuantizeMethodBase]:

@@ -43,6 +43,7 @@ from vllm.v1.core.sched.output import (CachedRequestData, GrammarOutput,
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.metrics.perf import PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -594,6 +595,11 @@ class DPScheduler(SchedulerInterface):
 
         # DP state
         self.dp_size = vllm_config.sharding_config.total_dp_size
+        raw_model_dp = getattr(vllm_config.sharding_config, "model_dp_size",
+                               None)
+        self.model_dp_size = (raw_model_dp if isinstance(raw_model_dp, int)
+                              and not isinstance(raw_model_dp, bool) else
+                              self.dp_size)
         self.assigned_dp_rank: Dict[str, int] = {}  # req_id -> dp_rank
         self.cached_schedulers_output = deque()
         self._create_per_rank_configs(kv_cache_config)
@@ -1455,6 +1461,42 @@ class DPScheduler(SchedulerInterface):
             kv_str,
         )
 
+    def _combine_perf_stats(
+        self,
+        rank_stats_list: List[Optional[SchedulerStats]],
+    ) -> Optional[PerfStats]:
+        """Combine per-rank PerfStats across DP ranks.
+
+        Each rank's ModelMetrics divides by parallel_config.tensor_parallel_size,
+        which under Attention DP stays at the full per-replica chip count (while
+        data_parallel_size is reset to 1). We therefore sum across all ranks and
+        divide by `self.model_dp_size` (data_parallelism) rather than
+        `self.dp_size` (total_dp_size) so Attention DP does not double-divide by
+        `attn_dp * attn_dp_expert`. Ranks with `perf_stats is None` (e.g. idle
+        ranks) contribute 0 to the replica average, matching `avg_kv_cache_usage`.
+        """
+        total_flops_per_gpu = 0
+        total_read_bytes_per_gpu = 0
+        total_write_bytes_per_gpu = 0
+        has_perf_stats = False
+        for rank_stats in rank_stats_list:
+            if rank_stats is not None and rank_stats.perf_stats is not None:
+                total_flops_per_gpu += rank_stats.perf_stats.num_flops_per_gpu
+                total_read_bytes_per_gpu += (
+                    rank_stats.perf_stats.num_read_bytes_per_gpu)
+                total_write_bytes_per_gpu += (
+                    rank_stats.perf_stats.num_write_bytes_per_gpu)
+                has_perf_stats = True
+        if not has_perf_stats or self.model_dp_size <= 0:
+            return None
+        return PerfStats(
+            num_flops_per_gpu=total_flops_per_gpu // self.model_dp_size,
+            num_read_bytes_per_gpu=(total_read_bytes_per_gpu //
+                                    self.model_dp_size),
+            num_write_bytes_per_gpu=(total_write_bytes_per_gpu //
+                                     self.model_dp_size),
+        )
+
     def _combine_scheduler_stats(
         self,
         rank_stats_list: List[Optional[SchedulerStats]],
@@ -1557,6 +1599,7 @@ class DPScheduler(SchedulerInterface):
             prefix_cache_stats=combined_prefix_cache_stats,
             connector_prefix_cache_stats=combined_connector_prefix_cache_stats,
             spec_decoding_stats=combined_spec_decoding_stats,
+            perf_stats=self._combine_perf_stats(rank_stats_list),
         )
 
     def get_grammar_bitmask(
@@ -1978,6 +2021,7 @@ class DPScheduler(SchedulerInterface):
             spec_decoding_stats=spec_decoding_stats,
             kv_connector_stats=kv_connector_stats.data
             if kv_connector_stats else None,
+            perf_stats=self._combine_perf_stats(rank_stats_list),
         )
 
     def update_draft_token_ids(self, draft_token_ids) -> None:
