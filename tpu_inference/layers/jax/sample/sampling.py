@@ -586,6 +586,58 @@ def compute_logprobs(logits: jax.Array) -> jax.Array:
     return jax.nn.log_softmax(logits, axis=-1)
 
 
+def _contiguous_chunked_top_k(values: jax.Array,
+                              k: int,
+                              chunk: int = 128) -> tuple[jax.Array, jax.Array]:
+    batch, num_values = values.shape
+    rem = num_values % chunk
+    if rem != 0:
+        pad = chunk - rem
+        padded = jnp.pad(values, ((0, 0), (0, pad)), constant_values=-jnp.inf)
+    else:
+        padded = values
+    num_chunks = padded.shape[-1] // chunk
+    if num_chunks < k:
+        return jax.lax.top_k(values, k)
+    chunks = padded.reshape(batch, num_chunks, chunk)
+    _, chunk_ids = jax.lax.top_k(jnp.max(chunks, axis=-1), k)
+    gathered = jnp.take_along_axis(chunks, chunk_ids[:, :, None], axis=1)
+    top_vals, pos = jax.lax.top_k(gathered.reshape(batch, k * chunk), k)
+    which_chunk = pos // chunk
+    in_chunk = pos % chunk
+    orig_chunk = jnp.take_along_axis(chunk_ids, which_chunk, axis=1)
+    top_ids = jnp.minimum(orig_chunk * chunk + in_chunk, num_values - 1)
+    return top_vals, top_ids
+
+
+def _compute_and_gather_logprobs_chunk(
+    logits: jax.Array,
+    token_ids: jax.Array,
+    max_logprobs: int,
+) -> LogprobsTensors:
+    logits_f32 = logits.astype(jnp.float32)
+    lse = jax.nn.logsumexp(logits_f32, axis=-1, keepdims=True)
+    tok_ids_2d = jnp.expand_dims(token_ids, axis=-1)
+    tok_logits = jnp.take_along_axis(logits_f32, tok_ids_2d, axis=-1)
+    token_logprobs = tok_logits - lse
+    token_ranks = jnp.sum(logits_f32 >= tok_logits, axis=-1)
+    if max_logprobs > 0:
+        vocab_size = logits_f32.shape[-1]
+        if vocab_size >= 4096:
+            topk_logits, topk_indices = _contiguous_chunked_top_k(
+                logits_f32, max_logprobs, 128)
+        else:
+            topk_logits, topk_indices = jax.lax.top_k(logits_f32,
+                                                      k=max_logprobs)
+        topk_logprobs = topk_logits - lse
+        indices = jnp.concatenate((tok_ids_2d, topk_indices), axis=1)
+        out_logprobs = jnp.concatenate((token_logprobs, topk_logprobs), axis=1)
+    else:
+        indices = tok_ids_2d
+        out_logprobs = token_logprobs
+    return LogprobsTensors(jnp.int32(indices), out_logprobs, token_ranks)
+
+
 # Replicate outputs via out_shardings=P() so multi-host device_get() succeeds
 # under DP attention (ATTN_DATA). Callers must run under jax.set_mesh().
 @jax.jit(static_argnames=("max_logprobs", ), out_shardings=P())
@@ -595,8 +647,25 @@ def compute_and_gather_logprobs(
     max_logprobs: int,
 ) -> LogprobsTensors:
     """Compute logprobs from logits and gather the requested top-k."""
-    logprobs = compute_logprobs(logits)
-    return gather_logprobs(logprobs, next_tokens, max_logprobs)
+    mb = 128
+    bs = logits.shape[0]
+    if bs > mb and bs % mb == 0:
+        n_mb = bs // mb
+        l_mb = logits.reshape((n_mb, mb, logits.shape[-1]))
+        t_mb = next_tokens.reshape((n_mb, mb))
+
+        def _step(pair):
+            return _compute_and_gather_logprobs_chunk(pair[0], pair[1],
+                                                      max_logprobs)
+
+        out = jax.lax.map(_step, (l_mb, t_mb))
+        return LogprobsTensors(
+            out.logprob_token_ids.reshape((bs, -1)),
+            out.logprobs.reshape((bs, -1)),
+            out.selected_token_ranks.reshape((bs, )),
+        )
+    return _compute_and_gather_logprobs_chunk(logits, next_tokens,
+                                              max_logprobs)
 
 
 @jax.jit(static_argnames=("max_logprobs", ), out_shardings=P())
