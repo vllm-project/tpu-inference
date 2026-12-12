@@ -20,6 +20,7 @@ during inference.
 """
 
 import functools
+import math
 from enum import Enum
 from typing import Any
 
@@ -31,6 +32,11 @@ from jax.experimental.pallas import tpu as pltpu
 
 from tpu_inference.kernels.ragged_paged_attention.v3.util import (
     align_to, cdiv, get_dtype_packing, get_tpu_version, next_power_of_2)
+
+# Fraction of VMEM capacity reserved for explicit tile buffers and scratch when
+# clamping default block sizes; the remaining headroom covers compiler-internal
+# scratch and vreg spills while CompilerParams still receives full capacity.
+_VMEM_CLAMP_UTILIZATION = 0.85
 
 
 class RpaCase(Enum):
@@ -241,7 +247,7 @@ def get_smem_estimate_bytes(max_num_seqs, pages_per_seq):
     return cdiv(total_bits, 8)
 
 
-def get_vmem_estimate_bytes(
+def _get_vmem_component_bytes(
     actual_num_kv_heads,
     actual_num_q_heads_per_kv_head,
     actual_head_dim,
@@ -249,20 +255,28 @@ def get_vmem_estimate_bytes(
     bkv_sz,
     q_dtype,
     kv_dtype,
-):
+    *,
+    cp_group_size: int | None = None,
+) -> tuple[int, int]:
+    """Return estimated (bkv_bytes, bq_and_scratch_bytes) in VMEM."""
     q_packing = get_dtype_packing(q_dtype)
     kv_packing = get_dtype_packing(kv_dtype)
     num_q_heads_per_kv_head = align_to(actual_num_q_heads_per_kv_head,
                                        q_packing)
-    bkv_stride = cdiv(actual_num_kv_heads * 2, kv_packing)
+    num_kv_heads_x2_per_kv_packing = cdiv(actual_num_kv_heads * 2, kv_packing)
+    bkv_stride = num_kv_heads_x2_per_kv_packing
     if has_bank_conflicts(bkv_stride):
         bkv_stride += 1
     head_dim = align_to(actual_head_dim, 128)
 
-    total_bits = (
-        # bkv_x2_ref
-        (2 * bkv_sz * bkv_stride * kv_packing * head_dim) *
-        (32 // kv_packing) +
+    # bkv_x2_ref (+ optional kv_shuffle_scratch under CP)
+    bkv_bits = (2 * bkv_sz * bkv_stride * kv_packing * head_dim) * (
+        32 // kv_packing)
+    if cp_group_size is not None:
+        bkv_bits += ((bkv_sz // cp_group_size) *
+                     num_kv_heads_x2_per_kv_packing * kv_packing * head_dim *
+                     (32 // kv_packing))
+    bq_and_scratch_bits = (
         # bq_x2_ref + bo_x2_ref
         2 * (2 * actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head *
              head_dim) * (32 // q_packing) +
@@ -272,7 +286,28 @@ def get_vmem_estimate_bytes(
         # acc_ref
         (actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * head_dim) *
         32)
-    return cdiv(total_bits, 8)
+    return cdiv(bkv_bits, 8), cdiv(bq_and_scratch_bits, 8)
+
+
+def get_vmem_estimate_bytes(
+    actual_num_kv_heads,
+    actual_num_q_heads_per_kv_head,
+    actual_head_dim,
+    bq_sz,
+    bkv_sz,
+    q_dtype,
+    kv_dtype,
+):
+    bkv_bytes, bq_and_scratch_bytes = _get_vmem_component_bytes(
+        actual_num_kv_heads,
+        actual_num_q_heads_per_kv_head,
+        actual_head_dim,
+        bq_sz,
+        bkv_sz,
+        q_dtype,
+        kv_dtype,
+    )
+    return bkv_bytes + bq_and_scratch_bytes
 
 
 def get_kv_cache_shape(
@@ -380,7 +415,6 @@ def _ragged_paged_attention_kernel_loop(
     if case == RpaCase.DECODE:
         use_causal_mask = False
 
-    out_dtype = acc_ref.dtype
     (
         actual_num_kv_heads,
         max_num_tokens,
@@ -629,9 +663,6 @@ def _ragged_paged_attention_kernel_loop(
             s = jnp.where(mask, s, jnp.array(mask_value, dtype=s.dtype))
 
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
-
-        # if converting the type too early, there will be accuracy issue.
-        s_rowmax = s_rowmax.astype(out_dtype)
         m_prev = m_ref[...]
         m_curr = jnp.maximum(m_prev, s_rowmax)
         m_ref[...] = m_curr
@@ -639,7 +670,7 @@ def _ragged_paged_attention_kernel_loop(
                     broadcast_minor(m_curr, s.shape).astype(s.dtype)).astype(
                         v.dtype)
 
-        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=out_dtype)
+        p_rowsum = jnp.sum(p, axis=1, keepdims=True, dtype=jnp.float32)
         exp_m_diff = jnp.exp(m_prev - m_curr)
         l_prev = l_ref[...]
         l_ref[...] = exp_m_diff * l_prev + p_rowsum
@@ -665,11 +696,8 @@ def _ragged_paged_attention_kernel_loop(
 
         if v_scale is not None:
             pv *= v_scale
-        # if converting the type too early, there will be accuracy issue.
-        pv = pv.astype(out_dtype)
         o_prev = o_ref[...]
-        o_ref[...] = (broadcast_minor(exp_m_diff, o_prev.shape) * o_prev +
-                      pv).astype(o_ref.dtype)
+        o_ref[...] = broadcast_minor(exp_m_diff, o_prev.shape) * o_prev + pv
 
     def _async_copy(src, dst, sem, wait):
         if debug_mode:
@@ -1529,9 +1557,9 @@ def _ragged_paged_attention_kernel_loop(
             acc = acc_ref[...]
             l = broadcast_minor(l_ref[...], acc.shape)  # noqa
             l_safe = jnp.where(l == 0.0, 1.0, l)
-            out = (acc * pltpu.reciprocal(l_safe, approx=True) if
-                   (l.dtype == jnp.float32 and out_dtype != jnp.float32) else
-                   lax.div(acc, l_safe)).astype(out_dtype)
+            out = (acc * pltpu.reciprocal(l_safe, approx=True)
+                   if q_dtype != jnp.float32 else lax.div(acc, l_safe)).astype(
+                       q_dtype)
 
             # Emit LSE = m + log(l) for this bq block.
             if return_lse:
@@ -2074,6 +2102,7 @@ def get_default_block_sizes(
     case: RpaCase = RpaCase.MIXED,
     pcp_ring: bool = False,
     vmem_limit_bytes: int | None = None,
+    cp_group_size: int | None = None,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
 
@@ -2085,8 +2114,8 @@ def get_default_block_sizes(
     num_kv_heads_x2 = next_power_of_2(
         align_to(actual_num_kv_heads * 2, kv_packing))
     head_dim = align_to(head_dim, 128)
-    num_q_heads_per_kv_head = next_power_of_2(actual_num_q_heads //
-                                              actual_num_kv_heads)
+    actual_num_q_heads_per_kv_head = actual_num_q_heads // actual_num_kv_heads
+    num_q_heads_per_kv_head = next_power_of_2(actual_num_q_heads_per_kv_head)
 
     max_q = next_power_of_2(max_num_tokens)
     max_kv = pages_per_seq * page_size
@@ -2169,6 +2198,69 @@ def get_default_block_sizes(
             "bq_csz": bq_csz,
             "bkv_sz": bkv_sz,
             "bkv_csz": bkv_csz
+        }
+
+    if vmem_limit_bytes is not None:
+        bq_sz = bs["bq_sz"]
+        bkv_sz = bs["bkv_sz"]
+        bq_csz = max(1, min(bs["bq_csz"], bq_sz))
+        bq_sz = (bq_sz // bq_csz) * bq_csz
+        min_bkv_sz = (math.lcm(page_size, cp_group_size)
+                      if (cp_group_size is not None
+                          and bkv_sz % cp_group_size == 0) else page_size)
+        bkv_csz = min(align_to(max(page_size, bs["bkv_csz"]), page_size),
+                      bkv_sz)
+        if bkv_sz % bkv_csz != 0:
+            floored = (bkv_sz // bkv_csz) * bkv_csz
+            if floored >= min_bkv_sz and floored % min_bkv_sz == 0:
+                bkv_sz = floored
+            else:
+                bkv_csz = math.gcd(bkv_sz // page_size,
+                                   bkv_csz // page_size) * page_size
+        vmem_budget = int(vmem_limit_bytes * _VMEM_CLAMP_UTILIZATION)
+        while True:
+            bkv_bytes, bq_and_scratch_bytes = _get_vmem_component_bytes(
+                actual_num_kv_heads,
+                actual_num_q_heads_per_kv_head,
+                head_dim,
+                bq_sz,
+                bkv_sz,
+                q_dtype,
+                kv_dtype,
+                cp_group_size=cp_group_size,
+            )
+            if bkv_bytes + bq_and_scratch_bytes <= vmem_budget:
+                break
+            # Outside pcp_ring MIXED mode, prefer shrinking bkv_sz toward
+            # bkv_csz first when Q/scratch fits to avoid doubling KV traffic.
+            prefer_bkv = (not (pcp_ring and case == RpaCase.MIXED)
+                          and bkv_sz >= 2 * bkv_csz
+                          and bq_and_scratch_bytes < vmem_budget)
+            if bkv_sz > min_bkv_sz and (prefer_bkv
+                                        or bkv_bytes >= bq_and_scratch_bytes
+                                        or bq_sz <= 1):
+                cand = ((bkv_sz // bkv_csz) //
+                        2) * bkv_csz if bkv_sz >= 2 * bkv_csz else 0
+                if cand >= min_bkv_sz and cand % min_bkv_sz == 0:
+                    bkv_sz = cand
+                else:
+                    bkv_sz = max(min_bkv_sz,
+                                 (bkv_sz // min_bkv_sz // 2) * min_bkv_sz)
+                    bkv_csz = (bkv_sz if bkv_sz <= bkv_csz else math.gcd(
+                        bkv_sz // page_size, bkv_csz // page_size) * page_size)
+            elif bq_sz > 1:
+                if bq_sz >= 2 * bq_csz:
+                    bq_sz = ((bq_sz // bq_csz) // 2) * bq_csz
+                else:
+                    bq_sz //= 2
+                    bq_csz = bq_sz
+            else:
+                break
+        bs = {
+            "bq_sz": bq_sz,
+            "bkv_sz": bkv_sz,
+            "bq_csz": bq_csz,
+            "bkv_csz": bkv_csz,
         }
 
     return bs
@@ -2303,9 +2395,10 @@ def ragged_paged_attention(
     sm_scale: the softmax scale which will be applied to the Q@K^T.
     sliding_window: the sliding window size for the attention.
     soft_cap: the logit soft cap for the attention.
-    out_dtype: the dtype of the output and the accumulator for matmul. Set
-      lower for better performance, set higher for better accuracy. If None, it
-      uses q.dtype.
+    out_dtype: the dtype of the returned output tensor. Online softmax and
+      matmul accumulation always run in float32; the kernel stores in q.dtype
+      and casts to out_dtype if needed. If None, it uses float32 for float32
+      queries and bfloat16 otherwise.
     mask_value: mask value for causal mask.
     return_lse: if true, return the Log-Sum-Exp (LSE) vector of the attention
       scores per query token along with the attention output.
@@ -2402,9 +2495,9 @@ def ragged_paged_attention(
     # 3D LSE buffer: (actual_num_kv_heads, max_num_tokens * num_q_heads_per_kv_head, 128).
     # The heads dim is flattened with tokens for better DMA alignment.
     # Initialize to -inf so skipped sequences get LSE=-inf, which results in merged output.
-    # Softmax accumulators (running max `m` and running sum `l`) must be
-    # fp32 when we emit the LSE: bf16 accumulators make `m + log(l)`
-    # underflow to -inf.
+    # Softmax accumulators (running max `m`, running sum `l`, and output `acc`)
+    # are always kept in fp32 so online softmax and LSE do not overflow,
+    # underflow, or suffer bf16 swamping across KV tiles.
     lse_hbm = jnp.full(
         (actual_num_kv_heads, max_num_tokens * num_q_heads_per_kv_head, 128),
         -jnp.inf,
@@ -2460,19 +2553,16 @@ def ragged_paged_attention(
 
         bo_double_buf = bq_double_buf
 
-        lse_acc_dtype = jnp.float32 if return_lse else out_dtype
         l_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128),
-            lse_acc_dtype,
+            jnp.float32,
         )
-        m_scratch = pltpu.VMEM(
-            (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128),
-            lse_acc_dtype,
-        ) if return_lse else l_scratch
+        # Each scratch_shapes entry receives its own VMEM allocation.
+        m_scratch = l_scratch
 
         acc_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim),
-            out_dtype,
+            jnp.float32,
         )
 
         # NOTE(weiyulin): kv_shuffle_scratch is a staging buffer for (1/cp_goup_size) of kv tokens.
@@ -2642,6 +2732,7 @@ def ragged_paged_attention(
                 case=case,
                 pcp_ring=pcp_ring_axis_name is not None,
                 vmem_limit_bytes=vmem_limit_bytes,
+                cp_group_size=cp_group_size,
             )
         else:
             bs = {
@@ -2682,7 +2773,7 @@ def ragged_paged_attention(
     )
 
     attn_out = prepare_outputs(q, actual_num_q_heads_per_kv_head,
-                               actual_head_dim)
+                               actual_head_dim).astype(out_dtype)
 
     if return_lse:
         # LSE (Log-Sum-Exp) represents the log of the softmax denominator:
