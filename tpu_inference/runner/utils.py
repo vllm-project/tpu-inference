@@ -996,6 +996,19 @@ def host_extract_sampled_tokens(
     return valid_sampled_token_ids
 
 
+def mm_disabled_by_limits(multimodal_config: Any) -> bool:
+    """Whether ``--limit-mm-per-prompt`` turns a multimodal model text-only.
+
+    vLLM treats a modality missing from ``limit_per_prompt`` as unlimited
+    (https://github.com/vllm-project/vllm/blob/21d2b53f88d99f9ab369444f6d53ed2b9c260e4f/vllm/config/multimodal.py#L79-L95),
+    so multimodality is disabled only when limits are set and all are 0,
+    e.g. ``--limit-mm-per-prompt '{"image": 0, "video": 0}'``.
+    """
+    mm_limits = multimodal_config.limit_per_prompt
+    return bool(mm_limits) and all(limit.count == 0
+                                   for limit in mm_limits.values())
+
+
 def get_eos_token_id(model_config: Any) -> tuple[int, ...]:
     """Extract EOS token ID from the model configuration with fallback."""
     eos_ids: list[int] = []
