@@ -1012,13 +1012,15 @@ def test_continue_decode_expert_shape_in_jit():
     assert trace_count > first_call_traces
 
 
-def _run_recording_attention_seq_lens(skip_finished_rows_kv):
+def _run_recording_attention_seq_lens(skip_finished_rows_kv,
+                                      eos_at=(2, -1),
+                                      **loop_kwargs):
     """2 rows, 5 steps: row 0 samples EOS at position 2, row 1 never. The
     stub model stores each step's attention seq_lens in the KV caches: the
     per-layer metadata's in the first and the shared metadata's (which vLLM
     models read) in the second, so the returned caches hold the last step's."""
     batch_size = 2
-    eos_at = jnp.array([2, -1], dtype=jnp.int32)
+    eos_at = jnp.array(eos_at, dtype=jnp.int32)
     init_state = TpuSamplingState(
         current_tokens=jnp.array([10, 20], dtype=jnp.int32),
         active_mask=jnp.array([True, True], dtype=jnp.bool_),
@@ -1069,6 +1071,7 @@ def _run_recording_attention_seq_lens(skip_finished_rows_kv):
         sampling_metadata=None,
         continue_decode_eos_check_interval=-1,
         skip_finished_rows_kv=skip_finished_rows_kv,
+        **loop_kwargs,
     )
 
 
@@ -1090,6 +1093,28 @@ def test_continue_decode_finished_rows_skip_kv():
                                   state_off.attn_metadata.seq_lens)
     np.testing.assert_array_equal(state_on.attn_metadata.seq_lens, [3, 6])
     np.testing.assert_array_equal(state_on.active_mask, [False, True])
+
+
+def test_fixed_trip_count_rows_past_window_keep_their_kv():
+    """With fixed_trip_count a row past its window is re-run inactive on its
+    last in-window step and must read its full KV, so the finished-row KV
+    skip leaves it alone (a seq_lens of 1 would write over slot 0 of the
+    row's first page while the request is still running)."""
+    loop_kwargs = dict(eos_at=(-1, -1),
+                       fixed_trip_count=True,
+                       row_decode_steps=jnp.array([2, 5], dtype=jnp.int32))
+    tokens_off, kv_off, state_off, _, _, _ = (
+        _run_recording_attention_seq_lens(False, **loop_kwargs))
+    tokens_on, kv_on, state_on, _, _, _ = (_run_recording_attention_seq_lens(
+        True, **loop_kwargs))
+
+    # Last step: row 0 re-runs its last in-window step (seq_lens 2), row 1
+    # is at seq_len 5.
+    for recorded in (0, 1):
+        np.testing.assert_array_equal(kv_off[recorded], [2, 5])
+        np.testing.assert_array_equal(kv_on[recorded], [2, 5])
+    np.testing.assert_array_equal(tokens_on, tokens_off)
+    np.testing.assert_array_equal(state_on.active_mask, [True, True])
 
 
 @pytest.mark.parametrize("dp_size,pad_len", [(1, 0), (2, 0), (2, 1)])
