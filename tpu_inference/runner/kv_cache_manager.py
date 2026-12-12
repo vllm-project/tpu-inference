@@ -929,8 +929,9 @@ class KVCacheManager:
 
             # Only emit per-layer sliding_window on the JAX path for models
             # whose forward pass supports GroupedAttentionMetadata dicts and
-            # layer_name_to_kvcache_index remapping (e.g. Gemma 4; JAX gpt_oss
-            # still assumes a single AttentionMetadata and kv_caches[i]).
+            # layer_name_to_kvcache_index remapping (e.g. Gemma 4 without MTP;
+            # JAX gpt_oss and Gemma4MultiTokenPredictor still assume a single
+            # AttentionMetadata).
             jax_model_types = {
                 getattr(text_config, "model_type", None),
                 getattr(model_config.hf_config, "model_type", None),
@@ -938,6 +939,8 @@ class KVCacheManager:
             enable_jax_sliding_window = (
                 not self.runner.vllm_config.scheduler_config.
                 disable_hybrid_kv_cache_manager
+                and not (self.runner.speculative_config
+                         and uses_gemma4_mtp(self.runner.speculative_config))
                 and bool(jax_model_types & {"gemma4", "gemma4_text"}))
 
             num_layers = model_config.get_num_layers(parallel_config)

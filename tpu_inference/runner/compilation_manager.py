@@ -64,9 +64,10 @@ logger = init_logger(__name__)
 # Constants for block bucketing in disaggregated utilities
 BLOCK_BUCKETS = [1, 2, 4, 8, 16, 32, 64]
 # Default upper bound on num_tokens buckets precompiled for the secondary
-# multimodal inputs_embeds backbone and merger (matching MAX_PRECOMPILE_PROMPT_TOKENS)
-# so large multimodal models do not duplicate multi-GiB PJRT backbone executables
-# across high-token text prefill buckets.
+# multimodal inputs_embeds backbone and merger (matching the 1024-token cap
+# used for _precompile_gather_logprobs) so large multimodal models do not
+# duplicate multi-GiB PJRT backbone executables across high-token text prefill
+# buckets.
 DEFAULT_MAX_MM_PRECOMPILE_TOKENS = 1024
 
 

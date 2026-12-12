@@ -817,35 +817,38 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
             self.assertEqual(bs["bkv_csz"] % 16, 0)
 
     def test_sliding_window_clamps_bkv_sz(self):
-        bs_decode = self._k.get_default_block_sizes(
-            jnp.bfloat16,
-            jnp.float8_e4m3fn,
-            actual_num_q_heads=32,
-            actual_num_kv_heads=16,
-            head_dim=256,
-            page_size=256,
-            max_num_tokens=64,
-            max_num_seqs=64,
-            pages_per_seq=64,
-            case=self._k.RpaCase.DECODE,
-            sliding_window=1024,
-        )
-        self.assertEqual(bs_decode["bkv_sz"], 256)
-        bs_prefill = self._k.get_default_block_sizes(
-            jnp.bfloat16,
-            jnp.float8_e4m3fn,
-            actual_num_q_heads=32,
-            actual_num_kv_heads=16,
-            head_dim=256,
-            page_size=256,
-            max_num_tokens=2048,
-            max_num_seqs=4,
-            pages_per_seq=64,
-            case=self._k.RpaCase.PREFILL,
-            sliding_window=1024,
-        )
-        self.assertLessEqual(bs_prefill["bkv_sz"], 1024)
-        self.assertEqual(bs_prefill["bkv_sz"] % 256, 0)
+        for tpu_ver in (6, 7):
+            with mock.patch.object(self._k,
+                                   "get_tpu_version",
+                                   return_value=tpu_ver):
+                bs_decode = self._k.get_default_block_sizes(
+                    jnp.bfloat16,
+                    jnp.float8_e4m3fn,
+                    actual_num_q_heads=32,
+                    actual_num_kv_heads=16,
+                    head_dim=256,
+                    page_size=256,
+                    max_num_tokens=64,
+                    max_num_seqs=64,
+                    pages_per_seq=64,
+                    case=self._k.RpaCase.DECODE,
+                    sliding_window=1024,
+                )
+                self.assertEqual(bs_decode["bkv_sz"], 256)
+                bs_prefill = self._k.get_default_block_sizes(
+                    jnp.bfloat16,
+                    jnp.float8_e4m3fn,
+                    actual_num_q_heads=32,
+                    actual_num_kv_heads=16,
+                    head_dim=256,
+                    page_size=256,
+                    max_num_tokens=2048,
+                    max_num_seqs=4,
+                    pages_per_seq=64,
+                    case=self._k.RpaCase.PREFILL,
+                    sliding_window=1024,
+                )
+                self.assertEqual(bs_prefill["bkv_sz"], 1024)
 
 
 if __name__ == "__main__":

@@ -297,7 +297,7 @@ def test_calculate_block_sizes_page_size_and_sliding_window():
     mock_sfs.bf16_ops_per_second = 1
     with mock.patch("jax.experimental.pallas.tpu.get_tpu_info",
                     return_value=mock_sfs), \
-         mock.patch.object(configs, "is_sfs", return_value=True):
+         mock.patch.object(configs, "is_tpu_8i", return_value=True):
         m_sfs = configs.ModelConfigs(
             num_q_heads=8,
             num_kv_heads=2,
@@ -319,4 +319,4 @@ def test_calculate_block_sizes_page_size_and_sliding_window():
                                              1024)
         assert d_sfs.bkv_sz % 1024 == 0
         assert p_sfs.bkv_sz % 1024 == 0
-        assert p_sfs.bq_sz <= configs.SFS_PREFILL_MAX_BQ_SZ
+        assert p_sfs.bq_sz <= configs.TPU_8I_PREFILL_MAX_BQ_SZ
