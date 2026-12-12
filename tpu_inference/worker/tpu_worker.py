@@ -21,7 +21,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from tpu_inference import envs, utils
+from tpu_inference import env_override, envs, utils
 from tpu_inference.distributed import jax_parallel_state
 from tpu_inference.distributed.jax_parallel_state import get_pp_group
 from tpu_inference.distributed.utils import (get_device_topology_order_id,
@@ -339,6 +339,9 @@ class TPUWorker(WorkerBase):
                     tpu_process_bounds="",
                     tpu_chips_per_process_bounds="",
                     tpu_visible_chips=""):
+        # Re-apply LIBTPU_INIT_ARGS after Ray propagates driver env vars and
+        # before JAX initializes libtpu.
+        env_override.apply_libtpu_env_overrides()
 
         if (envs.TPU_MULTIPROCESS_DP
                 and self.parallel_config.pipeline_parallel_size == 1):

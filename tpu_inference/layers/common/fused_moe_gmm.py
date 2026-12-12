@@ -37,6 +37,8 @@ from tpu_inference.kernels.sparse_core.ragged_gather_reduce_v3 import \
     ragged_gather_reduce as ragged_gather_reduce_v3
 from tpu_inference.kernels.sparse_core.ragged_gather_v2 import \
     ragged_gather_v2 as ragged_gather
+from tpu_inference.layers.common.fused_moe_ragged_a2a import \
+    fused_moe_ragged_a2a
 from tpu_inference.layers.common.linear import _safe_calculate_tiling
 from tpu_inference.layers.common.moe_router import select_experts
 from tpu_inference.layers.common.quantization import quantize_tensor
@@ -1515,6 +1517,14 @@ def fused_moe_func(
             "(use_ep=%s, use_gmm_fused_rs_kernel=%s).", use_ep,
             use_gmm_fused_rs_kernel)
 
+    if envs.MOE_RAGGED_A2A and not use_ep:
+        logger.warning_once(
+            "MOE_RAGGED_A2A is set but ignored: it only applies when "
+            "use_ep=True (use_ep=%s).", use_ep)
+    if use_ep and envs.MOE_RAGGED_A2A and use_gmm_fused_rs_kernel:
+        raise ValueError(
+            "MOE_RAGGED_A2A is incompatible with use_gmm_fused_rs_kernel.")
+
     if use_ep and use_gmm_fused_rs_kernel and not quantize_lhs:
         raise ValueError(
             "quantize_lhs=False is not supported with use_gmm_fused_rs_kernel."
@@ -1544,6 +1554,53 @@ def fused_moe_func(
     dtype = hidden_states.dtype
 
     assert gating_output.shape == (num_tokens, global_num_experts)
+
+    if use_ep and envs.MOE_RAGGED_A2A:
+        incompatible = [
+            name for name, active in (
+                ("FORCE_MOE_RANDOM_ROUTING", envs.FORCE_MOE_RANDOM_ROUTING),
+                ("MOE_HIERARCHICAL_DISPATCH", envs.MOE_HIERARCHICAL_DISPATCH),
+                ("MOE_HIERARCHICAL_COLLECT", envs.MOE_HIERARCHICAL_COLLECT),
+                ("MOE_TC_PERMUTE", envs.MOE_TC_PERMUTE),
+                ("MOE_FOLD_ROUTING_INTO_DISPATCH",
+                 envs.MOE_FOLD_ROUTING_INTO_DISPATCH),
+                ("TPU_MOE_LOWTOK", envs.TPU_MOE_LOWTOK),
+                ("TPU_MOE_SINGLE_SORT", envs.TPU_MOE_SINGLE_SORT),
+                ("enable_rs_kernel", enable_rs_kernel),
+                ("moe_chunk_size", moe_chunk_size > 0),
+                ("onehot_moe_permute_threshold",
+                 onehot_moe_permute_threshold > 0),
+                ("ragged_gather_reduce_version",
+                 ragged_gather_reduce_version is not None),
+                ("all_gather_fp8", all_gather_fp8),
+            ) if active
+        ]
+        if incompatible:
+            raise ValueError("MOE_RAGGED_A2A is incompatible with: "
+                             f"{', '.join(incompatible)}.")
+        return fused_moe_ragged_a2a(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            gating_output,
+            topk=topk,
+            renormalize=renormalize,
+            mesh=mesh,
+            activation=activation,
+            scoring_fn=scoring_fn,
+            capacity_factor=envs.MOE_RAGGED_A2A_CAPACITY_FACTOR,
+            scatter_results=scatter_results,
+            defer_all_reduce=defer_all_reduce,
+            keep_token_sharding=keep_token_sharding,
+            quantize_lhs=quantize_lhs,
+            hash_based_topk_indices=hash_based_topk_indices,
+            expert_score_correction_bias=expert_score_correction_bias,
+            num_valid_tokens=num_valid_tokens,
+        )
 
     topk_weights, topk_indices = select_experts(
         gating_output,
