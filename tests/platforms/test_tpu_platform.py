@@ -124,6 +124,13 @@ class TestTpuPlatform:
                 in TpuPlatform.additional_env_vars)
         assert "MOE_FOLD_ROUTING_INTO_DISPATCH" in envs.environment_variables
 
+    def test_additional_env_vars_covers_vocab_major_layout(self):
+        """The workers trace sample(), so they must see the flag."""
+        assert ("DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT"
+                in TpuPlatform.additional_env_vars)
+        assert ("DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT"
+                in envs.environment_variables)
+
     def test_additional_env_vars_covers_full_kvcache_for_sliding_window(self):
         """The workers build the KV cache specs, so they must see the flag."""
         assert ("USE_FULL_KVCACHE_FOR_SLIDING_WINDOW"

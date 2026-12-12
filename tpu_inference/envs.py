@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     SAMPLING_MICROBATCH_SIZE: int = 0
     DISTRIBUTED_SAMPLING_MAX_TOP_K: int = 64
     ENABLE_TOPK_PREFILTER: bool = False
+    DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT: bool = True
     RAIDEN_H2D_SETTLE: bool = True
     SKIP_MAMBA_SCHEDULER_BLOCKS: bool = False
     USE_FULL_KVCACHE_FOR_SLIDING_WINDOW: bool = True
@@ -677,6 +678,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # plain lax.top_k is usually as fast or faster.
     "ENABLE_TOPK_PREFILTER":
     env_bool("ENABLE_TOPK_PREFILTER", default=False),
+    # Distributed candidate sampling: before the per-shard top-k, constrain
+    # the logits layout so the vocabulary dimension is major and the batch
+    # dimension is minor (across TPU vector lanes). On by default. Set to 0 to
+    # let XLA pick the layout, which can be faster depending on the chip and
+    # the rows per shard. Read at trace time; TpuPlatform.additional_env_vars
+    # carries it to Ray workers on other hosts.
+    "DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT":
+    env_bool("DISTRIBUTED_SAMPLING_VOCAB_MAJOR_LAYOUT", default=True),
     # RL weight sync: wait for the async Raiden H2D DMA to settle before
     # letting the rollout resume. See RaidenWorkerSync._wait_until_settled.
     "RAIDEN_H2D_SETTLE":
