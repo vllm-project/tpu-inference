@@ -823,6 +823,29 @@ class TestTPUConnectorWorker(unittest.TestCase):
 
         self.assertIsNone(worker._pull_kv("req1", conn, load_meta))
 
+    @patch(
+        'tpu_inference.distributed.tpu_connector.dist_utils.get_enable_block_kv_transfer',
+        return_value=False)
+    def test_pull_kv_returns_kv_without_blocking(self, _):
+        """With blocking off, the pull is handed back without waiting on it."""
+        worker, load_meta = self._make_consumer_for_pull()
+        chunk = MagicMock(nbytes=1024 * 1024)
+        chunk.is_ready.return_value = False
+        conn = MagicMock()
+        conn.pull.return_value = [chunk]
+        # start, end of prepare; nothing after that is timed.
+        self.all_mocks["time"].perf_counter.side_effect = [0.0, 0.5]
+
+        self.assertEqual(worker._pull_kv("req1", conn, load_meta), [chunk])
+
+        chunk.is_ready.assert_not_called()
+        # Recorded as a successful transfer, with no pull time measured.
+        stats = worker.transfer_stats.data
+        self.assertEqual(stats["prepare_time"], [500.0])
+        self.assertEqual(stats["transfer_time"], [0.0])
+        self.assertEqual(stats["mb_transferred"], [1.0])
+        self.assertEqual(stats["num_failed_transfers"], [])
+
     def test_pull_kv_returns_none_when_pull_raises(self):
         worker, load_meta = self._make_consumer_for_pull()
         conn = MagicMock()
