@@ -86,4 +86,11 @@ YAML
     exit 1
 else
     echo "All relevant TPU tests passed (or were skipped)."
+    # Failed steps can be retried by hand and pass, followed by a retry of this
+    # step. Remove the annotation an earlier run of this step posted, so a green
+    # build does not keep a red banner listing steps that now pass. Best-effort,
+    # like posting it: there is usually no annotation to remove.
+    if command -v buildkite-agent >/dev/null 2>&1; then
+        buildkite-agent annotation remove --context "${ANNOTATION_CONTEXT}" 2>/dev/null || true
+    fi
 fi
