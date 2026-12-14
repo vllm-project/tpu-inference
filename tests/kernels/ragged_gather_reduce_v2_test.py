@@ -218,7 +218,11 @@ class ScatterTest(jtu.JaxTestCase):
 
     def test_sparsecore_kernels_request_o3_opt_level(self):
         """Ensure SparseCore MoE kernels explicitly request O3 backend optimization."""
-        if pltpu.get_tpu_info().sparse_core is None:
+        try:
+            sc_info = pltpu.get_tpu_info().sparse_core
+        except ValueError:
+            sc_info = None
+        if sc_info is None:
             self.skipTest("Requires a TPU with SparseCore.")
         n_tokens, topk, hidden = 2048, 8, 4096
         n_rows = n_tokens * topk
@@ -245,7 +249,8 @@ class ScatterTest(jtu.JaxTestCase):
         ):
             with self.subTest(kernel=name):
                 hlo = lowered.as_text()
-                self.assertRegex(hlo, r"backend_opt_level.*O3")
+                self.assertRegex(hlo,
+                                 r'backend_opt_level(?:\\22|["\s:\\])+O3\b')
 
     # The first perf test case approximates the DeepSeekV3, 2k-batch-size, EP=16.
     # The second case approximates the Qwen3-Coder-480B, 2k-batch-size, EP=8.
