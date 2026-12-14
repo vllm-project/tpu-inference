@@ -16,6 +16,12 @@
 # Demo script: start vllm serve, wait for health, run vllm bench serve.
 # Uses --dataset-name random so no dataset file is needed.
 # Customize MODEL, PORT, tensor-parallel-size, and bench params as needed.
+#
+# Also the server and the load of the wheel smoke test
+# (.buildkite/release/smoke_test_wheels.sh), which sets:
+#   RESULT_DIR         Keep the result JSON of vllm bench serve in this directory.
+#   SERVER_LOG         The server's log file (default: /tmp/vllm_serve.log).
+#   STARTUP_TIMEOUT_S  How long to wait for the server (default: 600).
 
 set -e
 
@@ -27,30 +33,52 @@ RANDOM_INPUT_LEN=${RANDOM_INPUT_LEN:-256}
 RANDOM_OUTPUT_LEN=${RANDOM_OUTPUT_LEN:-128}
 NUM_PROMPTS=${NUM_PROMPTS:-20}
 NUM_WARMUPS=${NUM_WARMUPS:-2}
+RESULT_DIR=${RESULT_DIR:-}
+SERVER_LOG=${SERVER_LOG:-/tmp/vllm_serve.log}
+STARTUP_TIMEOUT_S=${STARTUP_TIMEOUT_S:-600}
 
 echo "--- Starting vllm serve in background ---"
 vllm serve "${MODEL}" \
   --port "${PORT}" \
   --tensor-parallel-size "${TENSOR_PARALLEL_SIZE}" \
   --max-model-len "${MAX_MODEL_LEN}" \
-  > /tmp/vllm_serve.log 2>&1 &
+  > "${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
 
+# Stops the server, however this script ends, and waits until it is gone.
+stop_server() {
+  echo "--- Stopping server ---"
+  kill "${SERVER_PID}" 2>/dev/null || return 0
+  local deadline=$((SECONDS + 60))
+  while kill -0 "${SERVER_PID}" 2>/dev/null && [ "${SECONDS}" -lt "${deadline}" ]; do
+    sleep 1
+  done
+  kill -9 "${SERVER_PID}" 2>/dev/null || true
+}
+trap stop_server EXIT
+
 echo "--- Waiting for server to be healthy ---"
-for i in $(seq 1 60); do
-  if curl -sf "http://localhost:${PORT}/health" > /dev/null 2>&1; then
-    echo "Server is healthy after ${i}0s"
-    break
-  fi
+deadline=$((SECONDS + STARTUP_TIMEOUT_S))
+until curl -sf --max-time 5 "http://localhost:${PORT}/health" > /dev/null 2>&1; do
   if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
     echo "Server process died. Logs:"
-    cat /tmp/vllm_serve.log
+    cat "${SERVER_LOG}"
+    exit 1
+  fi
+  if [ "${SECONDS}" -ge "${deadline}" ]; then
+    echo "Server is not healthy after ${STARTUP_TIMEOUT_S}s. Logs:"
+    cat "${SERVER_LOG}"
     exit 1
   fi
   sleep 10
 done
+echo "Server is healthy after ${SECONDS}s"
 
 echo "--- Running vllm bench serve ---"
+save_result_args=()
+if [ -n "${RESULT_DIR}" ]; then
+  save_result_args=(--save-result --result-dir "${RESULT_DIR}")
+fi
 vllm bench serve \
   --model "${MODEL}" \
   --host localhost \
@@ -60,7 +88,5 @@ vllm bench serve \
   --random-output-len "${RANDOM_OUTPUT_LEN}" \
   --num-prompts "${NUM_PROMPTS}" \
   --num-warmups "${NUM_WARMUPS}" \
-  --ignore-eos
-
-echo "--- Stopping server ---"
-kill "${SERVER_PID}" || true
+  --ignore-eos \
+  "${save_result_args[@]}"
