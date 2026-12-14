@@ -298,7 +298,7 @@ def patch_mm_model(
 
         dropped = jitted_module.drop_unconverted_tensors()
         if dropped:
-            logger.debug(
+            logger.info(
                 "Dropped %d unconverted tensor attributes from jitted module %s: %s",
                 len(dropped),
                 module_key,
