@@ -21,11 +21,15 @@ import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
+from jax.experimental.pallas import tpu as pltpu
 
+from tpu_inference.kernels.sparse_core.dense_gather_reduce import \
+    dense_gather_reduce
 from tpu_inference.kernels.sparse_core.ragged_gather_reduce_v2 import \
     ragged_gather_reduce as ragged_gather_reduce_v2
 from tpu_inference.kernels.sparse_core.ragged_gather_reduce_v3 import \
     ragged_gather_reduce as ragged_gather_reduce_v3
+from tpu_inference.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
 from tpu_inference.kernels.sparse_core.ragged_scatter import ragged_scatter
 
 jax.config.parse_flags_with_absl()
@@ -211,6 +215,37 @@ class ScatterTest(jtu.JaxTestCase):
         actual = ragged_gather_reduce_v3(x, indices, w, vm, topk)
         self.assertFalse(bool(jnp.isnan(actual.astype(jnp.float32)).any()))
         np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
+
+    def test_sparsecore_kernels_request_o3_opt_level(self):
+        """Ensure SparseCore MoE kernels explicitly request O3 backend optimization."""
+        if pltpu.get_tpu_info().sparse_core is None:
+            self.skipTest("Requires a TPU with SparseCore.")
+        n_tokens, topk, hidden = 2048, 8, 4096
+        n_rows = n_tokens * topk
+        x = jnp.zeros((n_rows, hidden), dtype=jnp.bfloat16)
+        x_tok = jnp.zeros((n_tokens, hidden), dtype=jnp.bfloat16)
+        idx = jnp.arange(n_rows, dtype=jnp.int32)
+        idx_tok = jnp.arange(n_rows, dtype=jnp.int32) % n_tokens
+        w = jnp.ones((n_rows, ), dtype=jnp.float32)
+        w_2d = jnp.ones((n_tokens, topk), dtype=jnp.bfloat16)
+        mask = jnp.ones((n_rows, ), dtype=bool)
+        start = jnp.array([0], dtype=jnp.int32)
+        end = jnp.array([n_rows], dtype=jnp.int32)
+
+        for name, lowered in (
+            ("ragged_gather_reduce_v3",
+             ragged_gather_reduce_v3.lower(x, idx, w, mask, topk)),
+            ("ragged_gather_reduce_v2",
+             ragged_gather_reduce_v2.lower(x, idx, w, mask, topk)),
+            ("ragged_gather_v2",
+             ragged_gather_v2.lower(x_tok, idx_tok, start, end)),
+            ("ragged_scatter", ragged_scatter.lower(x, idx, start, end)),
+            ("dense_gather_reduce",
+             dense_gather_reduce.lower(x, idx, w_2d, topk)),
+        ):
+            with self.subTest(kernel=name):
+                hlo = lowered.as_text()
+                self.assertRegex(hlo, r"backend_opt_level.*O3")
 
     # The first perf test case approximates the DeepSeekV3, 2k-batch-size, EP=16.
     # The second case approximates the Qwen3-Coder-480B, 2k-batch-size, EP=8.

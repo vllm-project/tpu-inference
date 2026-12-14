@@ -16,6 +16,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import mosaic
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
@@ -439,6 +440,7 @@ def ragged_scatter(x: jax.Array, indices: jax.Array, start: jax.Array,
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
+            opt_level=mosaic.OptLevel.O3,
         ),
         scratch_types=dict(
             total_num_rows_vmem_ref=pltpu.VMEM((num_simd_lanes, ), jnp.int32),

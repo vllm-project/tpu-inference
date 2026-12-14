@@ -23,6 +23,7 @@ import functools
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental import mosaic
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
@@ -177,6 +178,7 @@ def _sc_gather_reduce(
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             needs_layout_passes=True,
+            opt_level=mosaic.OptLevel.O3,
         ),
     )
     def kernel(in_hbm_ref, idx_hbm_ref, weights_hbm_ref, out_hbm_ref):
