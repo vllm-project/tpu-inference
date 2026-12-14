@@ -258,6 +258,7 @@ steps:
           - |
             .buildkite/kubernetes/run.sh bash -c \
               'python3 -m pytest -s -v -x /workspace/tpu_inference/tests/lora/test_bgmv.py && \
+               python3 -m pytest -s -v -x /workspace/tpu_inference/tests/lora/test_punica_tpu.py && \
                python3 -m pytest -s -v -x /workspace/tpu_inference/tests/lora/test_layers.py'
 
       - label: ":kubernetes: ${TPU_VERSION:-tpu6e} Correctness Test | Runai Model Streamer JAX UniProcExecutor"
