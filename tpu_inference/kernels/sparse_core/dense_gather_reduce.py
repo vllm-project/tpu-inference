@@ -178,6 +178,7 @@ def _sc_gather_reduce(
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             needs_layout_passes=True,
+            # libtpu 0.0.51+ defaults SparseCore custom calls to O2.
             opt_level=mosaic.OptLevel.O3,
         ),
     )

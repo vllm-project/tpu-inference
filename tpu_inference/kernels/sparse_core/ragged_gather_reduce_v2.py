@@ -745,6 +745,7 @@ def ragged_gather_reduce(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
             needs_layout_passes=False,
+            # libtpu 0.0.51+ defaults SparseCore custom calls to O2.
             opt_level=mosaic.OptLevel.O3,
         ),
         scratch_types=(_Scratch(

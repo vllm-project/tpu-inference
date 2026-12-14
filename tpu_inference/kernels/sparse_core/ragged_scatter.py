@@ -440,6 +440,7 @@ def ragged_scatter(x: jax.Array, indices: jax.Array, start: jax.Array,
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
+            # libtpu 0.0.51+ defaults SparseCore custom calls to O2.
             opt_level=mosaic.OptLevel.O3,
         ),
         scratch_types=dict(
