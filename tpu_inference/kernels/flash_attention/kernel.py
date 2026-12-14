@@ -76,6 +76,31 @@ class BlockSizes:
         )
 
 
+def _encoder_default_block_sizes(
+    q_len: int,
+    vmem_limit_bytes: int | None = None,
+) -> BlockSizes:
+    """Safe tiled default block sizes for `encoder_only_flash_attention`.
+
+    Avoids the 128x128 tiny-tile cliff on long packed batches (e.g. 8k-16k
+    tokens) while staying well inside VMEM without relying on the single-step
+    heuristic in `flash_attention`.
+    """
+    try:
+        vmem_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes)
+    except Exception:
+        vmem_bytes = 128 * 1024 * 1024
+    if vmem_limit_bytes is not None:
+        vmem_bytes = min(vmem_bytes, vmem_limit_bytes)
+    if q_len >= 1024 and vmem_bytes >= 32 * 1024 * 1024:
+        b = 512
+    elif q_len >= 256:
+        b = 256
+    else:
+        b = 128
+    return BlockSizes(block_q=b, block_k_major=b, block_k=b, block_b=1)
+
+
 @jax.jit(static_argnames=(
     "causal",
     "sm_scale",
@@ -116,13 +141,13 @@ def encoder_only_flash_attention(
         return jnp.pad(t, ((0, 0), (0, size), (0, 0)), constant_values=0)
 
     if block_sizes is None:
-        block_sizes = BlockSizes.get_default(1, num_heads, q_len, k_len,
-                                             head_size)
+        block_sizes = _encoder_default_block_sizes(
+            q_len, vmem_limit_bytes=vmem_limit_bytes)
     block_q = block_sizes.block_q
-    block_kv = block_sizes.block_k
+    block_k_major = block_sizes.block_k_major
 
     padded_len_q = align_to(q_len, block_q)
-    padded_len_kv = align_to(k_len, block_kv)
+    padded_len_kv = align_to(k_len, block_k_major)
 
     q_pad_htd = pad_token(q_htd, padded_len_q - q_len)
     k_pad_htd = pad_token(k_htd, padded_len_kv - k_len)
@@ -132,34 +157,80 @@ def encoder_only_flash_attention(
     k_bhtd = jnp.expand_dims(k_pad_htd, axis=0)
     v_bhtd = jnp.expand_dims(v_pad_htd, axis=0)
 
-    def build_segment_ids() -> SegmentIds:
+    def build_segment_ids_and_bounds() -> tuple[SegmentIds, jax.Array | None]:
         max_num_seqs = seq_lens.shape[0]
+        num_q_blks = padded_len_q // block_q
+        num_kv_blks = padded_len_kv // block_k_major
+        src = (seq_lens.astype(jnp.int32)
+               if seq_lens.dtype.itemsize < 4 else seq_lens)
+        lens = jnp.clip(src, 0, q_len).astype(jnp.int32)
+        if max_num_seqs == 0:
+            q_seg = jnp.full((1, padded_len_q), -1, dtype=jnp.int32)
+            kv_seg = jnp.full((1, padded_len_kv), -2, dtype=jnp.int32)
+            bounds = (jnp.zeros(
+                (2 *
+                 num_q_blks, ), dtype=jnp.int32) if num_kv_blks > 1 else None)
+            return SegmentIds(q=q_seg, kv=kv_seg), bounds
+
         zero_2_max_num_seqs = jnp.arange(max_num_seqs + 1, dtype=jnp.int32)
         seq_lens_concat_zero = jnp.concatenate([
-            seq_lens,
-            jnp.array([0], dtype=seq_lens.dtype),
+            lens,
+            jnp.array([0], dtype=jnp.int32),
         ])
-        qkv_segment_ids = jnp.repeat(
+        raw_seg = jnp.repeat(
             zero_2_max_num_seqs,
             seq_lens_concat_zero,
             total_repeat_length=q_len,
         )
+        # Assign disjoint sentinels to trailing padding so padding rows never
+        # attend to real tokens or to each other (avoiding O(pad^2) work on
+        # sparse buckets).
+        is_pad = raw_seg >= max_num_seqs
+        q_seg = jnp.pad(
+            jnp.where(is_pad, -1, raw_seg),
+            (0, padded_len_q - q_len),
+            constant_values=-1,
+        )[None, :]
+        kv_seg = jnp.pad(
+            jnp.where(is_pad, -2, raw_seg),
+            (0, padded_len_kv - k_len),
+            constant_values=-2,
+        )[None, :]
 
-        def build_padded_segment(size: int) -> jax.Array:
-            padding_segment_id = max_num_seqs
-            result = jnp.pad(
-                qkv_segment_ids,
-                (0, size),
-                constant_values=padding_segment_id,
-            )
-            result = jnp.expand_dims(result, axis=0)
-            return result
+        if num_kv_blks <= 1:
+            return SegmentIds(q=q_seg, kv=kv_seg), None
 
-        segment_ids = SegmentIds(
-            q=build_padded_segment(padded_len_q - q_len),
-            kv=build_padded_segment(padded_len_kv - k_len),
+        # Because requests are packed contiguously from token 0, each Q block's
+        # real tokens only ever attend to KV blocks in [kv_lo, kv_hi). Purely-
+        # padding Q blocks get [0, 0) and skip every KV block.
+        cu = jnp.concatenate([
+            jnp.zeros((1, ), dtype=jnp.int32),
+            jnp.minimum(jnp.cumsum(lens, dtype=jnp.int32), q_len),
+        ])
+        total_real = cu[max_num_seqs]
+        q_blk = jnp.arange(num_q_blks, dtype=jnp.int32)
+        r_first = q_blk * block_q
+        has_real = r_first < total_real
+        r_first_safe = jnp.minimum(r_first, jnp.maximum(total_real - 1, 0))
+        r_last_safe = jnp.maximum(
+            jnp.minimum((q_blk + 1) * block_q, total_real) - 1, 0)
+        seg_first = jnp.sum(r_first_safe[:, None] >= cu[None, 1:],
+                            axis=1,
+                            dtype=jnp.int32)
+        seg_last = jnp.sum(r_last_safe[:, None] >= cu[None, 1:],
+                           axis=1,
+                           dtype=jnp.int32)
+        seg_start = cu[jnp.minimum(seg_first, max_num_seqs)]
+        seg_end = cu[jnp.minimum(seg_last + 1, max_num_seqs)]
+        kv_lo = jnp.where(has_real, seg_start // block_k_major, 0)
+        kv_hi = jnp.where(
+            has_real,
+            jnp.minimum((seg_end + block_k_major - 1) // block_k_major,
+                        num_kv_blks),
+            0,
         )
-        return segment_ids
+        bounds = jnp.concatenate([kv_lo, kv_hi], axis=0).astype(jnp.int32)
+        return SegmentIds(q=q_seg, kv=kv_seg), bounds
 
     if sliding_window is not None:
         row_ids = jnp.arange(padded_len_q)[:, None]
@@ -170,6 +241,8 @@ def encoder_only_flash_attention(
         ab = jnp.tile(ab, (1, num_heads, 1, 1))
     else:
         ab = None
+
+    segment_ids, kv_block_bounds = build_segment_ids_and_bounds()
 
     # Symmetric (encoder) ALiBi is NOT materialized as a dense [H, T, T]
     # bias here (that is O(heads * T^2) HBM and OOMs at long context).
@@ -182,8 +255,9 @@ def encoder_only_flash_attention(
         k_bhtd,
         v_bhtd,
         ab,
-        build_segment_ids(),
+        segment_ids,
         alibi_slopes=alibi_slopes,
+        kv_block_bounds=kv_block_bounds,
         causal=causal,
         sm_scale=sm_scale,
         block_sizes=block_sizes,
@@ -274,6 +348,7 @@ def flash_attention(
     ab=None,  # [batch_size, num_heads, q_seq_len, kv_seq_len]
     segment_ids=None,  # q of [batch_size, q_seq_len] and kv of [batch_size, kv_seq_len]
     alibi_slopes=None,  # [num_heads] — symmetric ALiBi, computed in-kernel
+    kv_block_bounds=None,  # Optional [2 * num_q_blocks] int32 (batch_size=1)
     *,
     causal: bool = False,
     sm_scale: float = 1.0,
@@ -354,9 +429,9 @@ def flash_attention(
                                          block_b=block_sizes.block_b,
                                          block_k_major=kv_seq_len,
                                          block_k=kv_seq_len)
-    return _flash_attention(q, k, v, ab, segment_ids, alibi_slopes, False,
-                            causal, sm_scale, block_sizes, vmem_limit_bytes,
-                            debug)
+    return _flash_attention(q, k, v, ab, segment_ids, alibi_slopes,
+                            kv_block_bounds, False, causal, sm_scale,
+                            block_sizes, vmem_limit_bytes, debug)
 
 
 def _flash_attention(
@@ -366,6 +441,7 @@ def _flash_attention(
     ab,
     segment_ids,
     alibi_slopes,
+    kv_block_bounds,
     save_residuals,
     causal,
     sm_scale,
@@ -380,6 +456,7 @@ def _flash_attention(
         ab,
         segment_ids,
         alibi_slopes,
+        kv_block_bounds,
         save_residuals,
         causal,
         sm_scale,
@@ -434,6 +511,8 @@ def _flash_attention_kernel_single_batch(
     block_k,
     kv_seq_len,
     mask_value,
+    kv_bounds_ref=None,
+    num_q_blocks: int | None = None,
 ):
     block_k_major = k_tile_ref.shape[2]
     block_q = q_tile_ref.shape[2]
@@ -456,6 +535,12 @@ def _flash_attention_kernel_single_batch(
                                       block_k_major)
     else:
         should_run = True
+    if kv_bounds_ref is not None:
+        lo = kv_bounds_ref[q_seq_idx]
+        hi = kv_bounds_ref[num_q_blocks + q_seq_idx]
+        in_bounds = (kv_seq_idx >= lo) & (kv_seq_idx < hi)
+        should_run = (in_bounds if should_run is True else
+                      (should_run & in_bounds))
 
     @pl.when(should_run)
     def run():
@@ -702,6 +787,7 @@ def _flash_attention_impl(
     ab,
     segment_ids,
     alibi_slopes,
+    kv_block_bounds,
     save_residuals,
     causal,
     sm_scale,
@@ -723,24 +809,51 @@ def _flash_attention_impl(
     _verify_block("block_k", "kv_seq_len", block_k, kv_seq_len)
     _verify_block("block_b", "batch", block_b, batch_size, should_divide=False)
 
+    num_q_blocks = pl.cdiv(q_seq_len, block_q)
+    if kv_block_bounds is not None:
+        if batch_size != 1:
+            raise ValueError(
+                f"kv_block_bounds requires batch_size == 1, got {batch_size}")
+        if kv_block_bounds.shape != (2 * num_q_blocks, ):
+            raise ValueError(
+                f"kv_block_bounds shape mismatch: expected "
+                f"({2 * num_q_blocks},), got {kv_block_bounds.shape}")
+        if not jnp.issubdtype(kv_block_bounds.dtype, jnp.integer):
+            raise ValueError("kv_block_bounds must have an integer dtype, got "
+                             f"{kv_block_bounds.dtype}")
+        kv_block_bounds = kv_block_bounds.astype(jnp.int32)
+    use_kv_bounds = (kv_block_bounds is not None and block_k != kv_seq_len)
+
     # TODO: Tile over heads as well.
     grid = (
         pl.cdiv(batch_size, block_b),
         num_heads,
-        pl.cdiv(q_seq_len, block_q),
+        num_q_blocks,
         kv_seq_len // block_k_major,
     )
 
-    def q_index_map(batch_index, head_index, q_seq_index, _):
+    def _kv_should_run(q_seq_index, kv_seq_index, bounds_ref):
+        cond = (below_or_on_diag(q_seq_index, block_q, kv_seq_index,
+                                 block_k_major) if causal else jnp.bool_(True))
+        if bounds_ref is not None:
+            lo = bounds_ref[q_seq_index]
+            hi = bounds_ref[num_q_blocks + q_seq_index]
+            cond = cond & (kv_seq_index >= lo) & (kv_seq_index < hi)
+        return cond
+
+    def q_index_map(batch_index, head_index, q_seq_index, _, *scalar_refs):
+        del scalar_refs
         return (batch_index, head_index, q_seq_index, 0)
 
-    def kv_index_map(batch_index, head_index, q_seq_index, kv_seq_index):
-        if causal:
-            # If the kv block is skipped, prefetch the next valid kv block, i.e. the
-            # 0th one to be used for the next block_q rows.
+    def kv_index_map(batch_index, head_index, q_seq_index, kv_seq_index,
+                     *scalar_refs):
+        bounds_ref = scalar_refs[0] if scalar_refs else None
+        if causal or bounds_ref is not None:
+            # If the kv block is skipped, redirect to a constant valid block
+            # (0) so Pallas's pipeline coalesces consecutive identical fetches
+            # and skips redundant HBM DMAs.
             next_kv_index = lax.select(
-                below_or_on_diag(q_seq_index, block_q, kv_seq_index,
-                                 block_k_major),
+                _kv_should_run(q_seq_index, kv_seq_index, bounds_ref),
                 kv_seq_index,
                 0,
             )
@@ -748,18 +861,22 @@ def _flash_attention_impl(
             next_kv_index = kv_seq_index
         return (batch_index, head_index, next_kv_index, 0)
 
-    def ab_index_map(batch_index, head_index, q_seq_index, kv_seq_index):
-        if causal:
-            should_run = below_or_on_diag(q_seq_index, block_q, kv_seq_index,
-                                          block_k_major)
-            # If the ab block is skipped, prefetch the next valid ab block, i.e. the
-            # 0th kv to be used for the next block_q rows.
-            next_q_index = lax.select(
-                should_run,
-                q_seq_index,
-                lax.select(q_seq_index == (q_seq_len // block_q) - 1, 0,
-                           q_seq_index + 1),
-            )
+    def ab_index_map(batch_index, head_index, q_seq_index, kv_seq_index,
+                     *scalar_refs):
+        bounds_ref = scalar_refs[0] if scalar_refs else None
+        if causal or bounds_ref is not None:
+            should_run = _kv_should_run(q_seq_index, kv_seq_index, bounds_ref)
+            if causal and bounds_ref is None:
+                # If the ab block is skipped, prefetch the next valid ab block,
+                # i.e. the 0th kv to be used for the next block_q rows.
+                next_q_index = lax.select(
+                    should_run,
+                    q_seq_index,
+                    lax.select(q_seq_index == (q_seq_len // block_q) - 1, 0,
+                               q_seq_index + 1),
+                )
+            else:
+                next_q_index = q_seq_index
             next_kv_index = lax.select(should_run, kv_seq_index, 0)
         else:
             next_q_index = q_seq_index
@@ -767,13 +884,15 @@ def _flash_attention_impl(
 
         return (batch_index, head_index, next_q_index, next_kv_index)
 
-    def o_index_map(batch_index, head_index, q_seq_index, _):
+    def o_index_map(batch_index, head_index, q_seq_index, _, *scalar_refs):
+        del scalar_refs
         return (batch_index, head_index, q_seq_index, 0)
 
-    def lm_index_map(batch_index, head_index, q_seq_index, _):
+    def lm_index_map(batch_index, head_index, q_seq_index, _, *scalar_refs):
+        del scalar_refs
         return (batch_index, head_index, q_seq_index, 0)
 
-    kernel = functools.partial(
+    base_kernel = functools.partial(
         _flash_attention_kernel,
         causal=causal,
         mask_value=DEFAULT_MASK_VALUE,
@@ -781,6 +900,15 @@ def _flash_attention_impl(
         block_k=block_k,
         kv_seq_len=kv_seq_len,
     )
+    if use_kv_bounds:
+
+        def kernel(kv_bounds_ref, q_tile_ref, *args):
+            return base_kernel(q_tile_ref,
+                               *args,
+                               kv_bounds_ref=kv_bounds_ref,
+                               num_q_blocks=num_q_blocks)
+    else:
+        kernel = base_kernel
     out_shape = jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype)
     out_shape = [out_shape]
     out_specs = [pl.BlockSpec((block_b, 1, block_q, head_dim), o_index_map)]
@@ -830,9 +958,9 @@ def _flash_attention_impl(
             alibi_slopes.astype(jnp.float32)[:, None, None],
             (num_heads, NUM_SUBLANES, NUM_LANES))
 
-        def alibi_index_map(batch_index, head_index, q_seq_index,
-                            kv_seq_index):
-            del batch_index, q_seq_index, kv_seq_index
+        def alibi_index_map(batch_index, head_index, q_seq_index, kv_seq_index,
+                            *scalar_refs):
+            del batch_index, q_seq_index, kv_seq_index, scalar_refs
             return (head_index, 0, 0)
 
         alibi_spec = pl.BlockSpec((1, NUM_SUBLANES, NUM_LANES),
@@ -842,17 +970,18 @@ def _flash_attention_impl(
     q_segment_ids = kv_segment_ids = None
     if segment_ids is not None:
 
-        def q_segment_ids_index_map(batch_index, head_index, q_seq_index, _):
-            del head_index
+        def q_segment_ids_index_map(batch_index, head_index, q_seq_index, _,
+                                    *scalar_refs):
+            del head_index, scalar_refs
             return (batch_index, q_seq_index, 0)
 
         def kv_segment_ids_index_map(batch_index, head_index, q_seq_index,
-                                     kv_seq_index):
+                                     kv_seq_index, *scalar_refs):
             del head_index
-            if causal:
+            bounds_ref = scalar_refs[0] if scalar_refs else None
+            if causal or bounds_ref is not None:
                 next_kv_index = lax.select(
-                    below_or_on_diag(q_seq_index, block_q, kv_seq_index,
-                                     block_k_major),
+                    _kv_should_run(q_seq_index, kv_seq_index, bounds_ref),
                     kv_seq_index,
                     0,
                 )
@@ -892,10 +1021,14 @@ def _flash_attention_impl(
         alibi_spec,
     ]
 
+    call_args = (q, k, v, ab, q_segment_ids, kv_segment_ids, alibi_operand)
+    if use_kv_bounds:
+        call_args = (kv_block_bounds, *call_args)
+
     o, *aux = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
+            num_scalar_prefetch=1 if use_kv_bounds else 0,
             grid=grid,
             in_specs=in_specs,
             out_specs=out_specs,
@@ -924,7 +1057,7 @@ def _flash_attention_impl(
                                  alibi_operand),
             kernel_outputs_specs=out_shape,
         ),
-    )(q, k, v, ab, q_segment_ids, kv_segment_ids, alibi_operand)
+    )(*call_args)
     if save_residuals:
         l, m = (v[..., 0] for v in aux[-2:])
         return (o, l, m)

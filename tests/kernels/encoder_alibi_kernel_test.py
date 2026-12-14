@@ -26,7 +26,8 @@ import numpy as np
 from absl.testing import absltest, parameterized
 
 from tpu_inference.kernels.flash_attention.kernel import (
-    BlockSizes, encoder_only_flash_attention)
+    BlockSizes, SegmentIds, _encoder_default_block_sizes,
+    encoder_only_flash_attention, flash_attention)
 
 jax.config.parse_flags_with_absl()
 
@@ -148,6 +149,199 @@ class EncoderAlibiKernelTest(parameterized.TestCase):
                                            sm_scale=64**-0.5,
                                            block_sizes=block_sizes)
         ref = _reference(q, k, v, (256, ), jnp.zeros((4, )), 64**-0.5)
+        _assert_close(np.asarray(out), np.asarray(ref))
+
+    @parameterized.named_parameters(
+        ("default_blocks_interleaved_zeros", 1024, 8, 64,
+         (200, 0, 300, 0, 180)),
+        ("default_blocks_sparse_2048_in_4096", 4096, 8, 64, (2048, )),
+        ("default_blocks_4x1024", 4096, 8, 64, (1024, 1024, 1024, 1024)),
+        ("default_blocks_sum_exceeds_len", 512, 8, 64, (300, 400)),
+        ("default_blocks_negative_seq_lens", 1024, 8, 64, (-5, 600, -1, 400)),
+        ("default_blocks_non_aligned_q_len", 1500, 8, 64, (700, 600)),
+        ("default_blocks_int32_overflow", 1024, 8, 64, (2**30, 2**30)),
+    )
+    def test_default_blocks_and_smem_bounds(self, total_len, num_heads,
+                                            head_dim, seq_lens):
+        rng = np.random.default_rng(2)
+        q = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
+                        dtype=jnp.float32)
+        k = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
+                        dtype=jnp.float32)
+        v = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
+                        dtype=jnp.float32)
+        slopes = jnp.asarray(_alibi_slopes(num_heads), dtype=jnp.float32)
+        sm_scale = head_dim**-0.5
+
+        out = encoder_only_flash_attention(q,
+                                           k,
+                                           v,
+                                           jnp.asarray(seq_lens,
+                                                       dtype=jnp.int32),
+                                           slopes,
+                                           causal=False,
+                                           sm_scale=sm_scale,
+                                           block_sizes=None)
+        eff = []
+        rem = total_len
+        for n in seq_lens:
+            take = max(0, min(n, rem))
+            eff.append(take)
+            rem -= take
+        ref = _reference(q, k, v, tuple(eff), slopes, sm_scale)
+        num_real = sum(eff)
+        self.assertTrue(np.all(np.isfinite(np.asarray(out))))
+        _assert_close(np.asarray(out[:num_real]), np.asarray(ref[:num_real]))
+
+    def test_empty_warmup_step_is_finite_zero(self):
+        rng = np.random.default_rng(3)
+        q = jnp.asarray(rng.standard_normal((2048, 8, 64)), dtype=jnp.float32)
+        k = jnp.asarray(rng.standard_normal((2048, 8, 64)), dtype=jnp.float32)
+        v = jnp.asarray(rng.standard_normal((2048, 8, 64)), dtype=jnp.float32)
+        slopes = jnp.asarray(_alibi_slopes(8), dtype=jnp.float32)
+        for seq_lens in (jnp.zeros(
+            (8, ), dtype=jnp.int32), jnp.zeros((0, ), dtype=jnp.int32)):
+            out = encoder_only_flash_attention(q,
+                                               k,
+                                               v,
+                                               seq_lens,
+                                               slopes,
+                                               causal=False,
+                                               sm_scale=64**-0.5,
+                                               block_sizes=None)
+            out_np = np.asarray(out)
+            self.assertTrue(np.all(np.isfinite(out_np)))
+            np.testing.assert_array_equal(out_np, 0.0)
+
+    def test_sliding_window_and_causal_with_smem_bounds(self):
+        rng = np.random.default_rng(5)
+        total_len, num_heads, head_dim = 1024, 4, 64
+        q = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
+                        dtype=jnp.float32)
+        k = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
+                        dtype=jnp.float32)
+        v = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
+                        dtype=jnp.float32)
+        seq_lens = jnp.asarray([512, 384], dtype=jnp.int32)
+        sm_scale = head_dim**-0.5
+        block_sizes = BlockSizes(block_q=256,
+                                 block_k_major=256,
+                                 block_k=256,
+                                 block_b=1)
+        out_sw = encoder_only_flash_attention(q,
+                                              k,
+                                              v,
+                                              seq_lens,
+                                              None,
+                                              causal=False,
+                                              sm_scale=sm_scale,
+                                              sliding_window=128,
+                                              block_sizes=block_sizes)
+        out_causal = encoder_only_flash_attention(q,
+                                                  k,
+                                                  v,
+                                                  seq_lens,
+                                                  None,
+                                                  causal=True,
+                                                  sm_scale=sm_scale,
+                                                  block_sizes=block_sizes)
+        # Compare against dense references per sequence.
+        off = 0
+        for n in (512, 384):
+            qs = q[off:off + n].swapaxes(0, 1)
+            ks = k[off:off + n].swapaxes(0, 1)
+            vs = v[off:off + n].swapaxes(0, 1)
+            logits = jnp.einsum(
+                "hqd,hkd->hqk", qs, ks,
+                precision=jax.lax.Precision.HIGHEST) * sm_scale
+            pos = jnp.arange(n)
+            dist = jnp.abs(pos[:, None] - pos[None, :])
+            sw_logits = logits + jnp.where(dist <= 128, 0.0, -1e4)[None]
+            ref_sw = jnp.einsum("hqk,hkd->hqd",
+                                jax.nn.softmax(sw_logits, axis=-1),
+                                vs,
+                                precision=jax.lax.Precision.HIGHEST).swapaxes(
+                                    0, 1)
+            _assert_close(np.asarray(out_sw[off:off + n]), np.asarray(ref_sw))
+            causal_mask = pos[:, None] >= pos[None, :]
+            c_logits = jnp.where(causal_mask[None], logits,
+                                 jnp.finfo(jnp.float32).min)
+            ref_c = jnp.einsum("hqk,hkd->hqd",
+                               jax.nn.softmax(c_logits, axis=-1),
+                               vs,
+                               precision=jax.lax.Precision.HIGHEST).swapaxes(
+                                   0, 1)
+            _assert_close(np.asarray(out_causal[off:off + n]),
+                          np.asarray(ref_c))
+            off += n
+
+    def test_kv_block_bounds_validation_and_vmem_cap(self):
+        self.assertEqual(
+            _encoder_default_block_sizes(2048,
+                                         vmem_limit_bytes=16 * 1024 *
+                                         1024).block_q,
+            256,
+        )
+        q = jnp.zeros((2, 4, 256, 64), jnp.float32)
+        k = jnp.zeros((2, 4, 256, 64), jnp.float32)
+        v = jnp.zeros((2, 4, 256, 64), jnp.float32)
+        bs = BlockSizes(block_q=128, block_k_major=128, block_k=128, block_b=1)
+        with self.assertRaisesRegex(ValueError, "batch_size == 1"):
+            flash_attention(q,
+                            k,
+                            v,
+                            kv_block_bounds=jnp.zeros((4, ), jnp.int32),
+                            block_sizes=bs)
+        with self.assertRaisesRegex(ValueError, "shape mismatch"):
+            flash_attention(q[:1],
+                            k[:1],
+                            v[:1],
+                            kv_block_bounds=jnp.zeros((2, ), jnp.int32),
+                            block_sizes=bs)
+        with self.assertRaisesRegex(ValueError, "integer dtype"):
+            flash_attention(q[:1],
+                            k[:1],
+                            v[:1],
+                            kv_block_bounds=jnp.zeros((4, ), jnp.float32),
+                            block_sizes=bs)
+
+    def test_non_monotonic_segment_ids_in_shared_flash_attention(self):
+        # Vision models (e.g. Qwen2.5-VL) pass non-monotonic segment_ids such
+        # as [1..K, 0, 0] to shared `flash_attention` without kv_block_bounds.
+        rng = np.random.default_rng(4)
+        t_len, num_heads, head_dim = 512, 4, 64
+        q = jnp.asarray(rng.standard_normal((1, num_heads, t_len, head_dim)),
+                        dtype=jnp.float32)
+        k = jnp.asarray(rng.standard_normal((1, num_heads, t_len, head_dim)),
+                        dtype=jnp.float32)
+        v = jnp.asarray(rng.standard_normal((1, num_heads, t_len, head_dim)),
+                        dtype=jnp.float32)
+        seg_arr = np.array([1] * 160 + [2] * 200 + [0] * 152, dtype=np.int32)
+        seg = SegmentIds(q=jnp.asarray(seg_arr[None, :]),
+                         kv=jnp.asarray(seg_arr[None, :]))
+        block_sizes = BlockSizes(block_q=128,
+                                 block_k_major=128,
+                                 block_k=128,
+                                 block_b=1)
+        out = flash_attention(q,
+                              k,
+                              v,
+                              segment_ids=seg,
+                              causal=False,
+                              sm_scale=head_dim**-0.5,
+                              block_sizes=block_sizes)
+        # Dense reference over the exact same non-monotonic segment IDs.
+        logits = jnp.einsum(
+            "bhqd,bhkd->bhqk", q, k,
+            precision=jax.lax.Precision.HIGHEST).astype(
+                jnp.float32) * (head_dim**-0.5)
+        mask = (seg_arr[:, None] == seg_arr[None, :])[None, None]
+        logits = jnp.where(mask, logits, jnp.finfo(jnp.float32).min)
+        probs = jax.nn.softmax(logits, axis=-1)
+        ref = jnp.einsum("bhqk,bhkd->bhqd",
+                         probs,
+                         v,
+                         precision=jax.lax.Precision.HIGHEST)
         _assert_close(np.asarray(out), np.asarray(ref))
 
 
