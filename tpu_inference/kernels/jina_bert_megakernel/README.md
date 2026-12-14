@@ -6,11 +6,12 @@ symmetric ALiBi) run as one Pallas TPU kernel: one launch per step for the
 whole encoder. `JinaBertEncoder` in `tpu_inference/models/jax/jina_bert.py`
 uses it by default; embeddings and mean pooling stay outside the kernel.
 
-| Environment variable             | Default   | Meaning                        |
-| -------------------------------- | --------- | ------------------------------ |
-| `USE_JINA_BERT_MEGAKERNEL`       | `1`       | `0` selects the per-layer path |
-| `JINA_BERT_MEGAKERNEL_PRECISION` | `default` | matmul precision, see below    |
-| `JINA_BERT_MEGAKERNEL_VERSION`   | `v2`      | `v1` selects the first kernel  |
+| Environment variable             | Default   | Meaning                                        |
+| -------------------------------- | --------- | ---------------------------------------------- |
+| `USE_JINA_BERT_MEGAKERNEL`       | `1`       | `0` selects the per-layer path                 |
+| `JINA_BERT_MEGAKERNEL_PRECISION` | `default` | matmul precision, see below                    |
+| `JINA_BERT_MEGAKERNEL_VERSION`   | `v2`      | `v1` selects the first kernel                  |
+| `JINA_BERT_MEGAKERNEL_CHUNKING`  | `1`       | `0` disables chunked megakernel steps (`>2048`) |
 
 The per-layer path (XLA matmuls and the encoder flash-attention kernel) is
 kept unchanged. The model also falls back to it, with a warning, where the
@@ -130,12 +131,36 @@ or 20 MiB in v1; v2 adds 30 MiB of float32 ALiBi bias tables (8 heads x 15
 tile offsets x 256 x 256). The kernel asks Mosaic for
 `min(need + 32 MiB, 85% of VMEM)`, which is within v6e's 128 MiB.
 
+## Chunked steps (`chunked.py`)
+
+A single megakernel call holds the residual stream (and, in v2, the ALiBi bias
+tables) in VMEM, capping each call at `MAX_TOKENS_PER_CALL = 2048` tokens.
+Because encoder requests never attend across request boundaries, steps longer
+than 2048 tokens whose individual requests are each at most 2048 tokens run
+through `jina_bert_encoder_megakernel_chunked`:
+
+- **Next-Fit contiguous packing (`plan_next_fit_chunks`).** A 2-scalar
+  `lax.scan` greedily groups arrival-order requests into chunks of at most
+  `chunk_size` tokens without reordering requests.
+- **Zero scatter/gather.** Because each chunk stays contiguous in `x`,
+  `lax.fori_loop` iterates only over `0 .. n_chunks - 1` (skipping inactive
+  padding), reading each chunk via `lax.dynamic_slice` from a
+  `[T + chunk_size, D]` padded buffer and writing outputs via
+  `lax.dynamic_update_slice`.
+- **Constant VMEM.** Every loop iteration launches the unchanged single-call
+  megakernel on `[chunk_size, D]`, keeping VMEM constant while lifting
+  `--max-num-batched-tokens` to whatever fits in HBM (validated up to 32,768
+  tokens on v6e-1).
+
 ## Known limits
 
-- **At most 2048 tokens per step.** The kernel raises `ValueError` at trace
-  time for longer steps; `JinaBertEncoder` runs those steps on the per-layer
-  path instead (the step size is static per compiled token bucket), so the
-  server needs no `--max-num-batched-tokens` cap.
+- **At most 2048 tokens per megakernel call (and per request).** A single
+  `jina_bert_encoder_megakernel` call raises `ValueError` at trace time above
+  2048 tokens. For longer multi-request steps with `JINA_BERT_MEGAKERNEL_CHUNKING=1`,
+  `JinaBertEncoder` runs `jina_bert_encoder_megakernel_chunked` whenever every
+  request in the step is at most 2048 tokens, and falls back to the per-layer
+  XLA path for steps containing a request over 2048 tokens (or when chunking
+  is disabled).
 - **Where the model falls back to the per-layer path**, with a warning:
   - a mesh with more than one device (the kernel is single-chip, TP=1);
   - a model dtype other than float32;

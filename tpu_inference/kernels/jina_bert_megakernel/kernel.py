@@ -66,9 +66,12 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
-# Hard upper bound on tokens per step (per the serving config:
-# --max-num-batched-tokens 2048). Longer inputs raise instead of degrading.
-MAX_TOKENS = 2048
+# Hard upper bound on tokens per single megakernel call (and per prompt,
+# since a request is never split across calls). Larger multi-request steps
+# whose prompts are each <= MAX_TOKENS_PER_CALL run via
+# `jina_bert_encoder_megakernel_chunked`.
+MAX_TOKENS_PER_CALL = 2048
+MAX_TOKENS = MAX_TOKENS_PER_CALL
 
 PRECISIONS = ("default", "highest")
 
@@ -233,7 +236,9 @@ def build_tile_metadata(seq_lens: jax.Array, num_tokens: int,
     """
     n_tiles = padded_tokens // tile
     num_seqs = seq_lens.shape[0]
-    lens = jnp.maximum(seq_lens.astype(jnp.int32), 0)
+    src = seq_lens.astype(
+        jnp.int32) if seq_lens.dtype.itemsize < 4 else seq_lens
+    lens = jnp.clip(src, 0, num_tokens).astype(jnp.int32)
     cu = jnp.concatenate([jnp.zeros((1, ), jnp.int32), jnp.cumsum(lens)])
     cu = jnp.minimum(cu, num_tokens)  # Never let a request cover padding.
     total = cu[num_seqs]
@@ -595,7 +600,8 @@ def _check_inputs(x,
                   alibi_slopes,
                   precision,
                   tile,
-                  version=None):
+                  version=None,
+                  max_tokens: int | None = MAX_TOKENS):
     if precision not in PRECISIONS:
         raise ValueError(f"Unknown megakernel precision {precision!r}; "
                          f"expected one of {PRECISIONS}.")
@@ -605,9 +611,9 @@ def _check_inputs(x,
     if x.ndim != 2:
         raise ValueError(f"x must be [num_tokens, hidden], got {x.shape}.")
     num_tokens, d = x.shape
-    if num_tokens > MAX_TOKENS:
+    if max_tokens is not None and num_tokens > max_tokens:
         raise ValueError(
-            f"The JinaBert encoder megakernel supports at most {MAX_TOKENS} "
+            f"The JinaBert encoder megakernel supports at most {max_tokens} "
             f"tokens per step, got {num_tokens}. Run longer steps on the "
             "per-layer XLA path (JinaBertEncoder does this automatically).")
     if num_tokens < 1:
@@ -677,7 +683,8 @@ def _encoder_megakernel(x, seq_lens, weights: JinaBertPackedWeights, *,
                     intermediate_size=ffn,
                     num_layers=num_layers,
                     precision=precision,
-                    tile=tile)
+                    tile=tile,
+                    version="v1")
     reason = unsupported_vmem_reason(num_tokens, **geometry)
     if reason is not None:
         raise ValueError(
@@ -728,6 +735,27 @@ def _encoder_megakernel(x, seq_lens, weights: JinaBertPackedWeights, *,
     return out.reshape(padded, d)[:num_tokens]
 
 
+def _single_call_impl(*, num_tokens: int, alibi_slopes: tuple[float, ...],
+                      eps: float, precision: str, tile: int | None,
+                      interpret: Any, version: str | None):
+    """Returns the un-sharded single-call megakernel callable."""
+    tile_size = tile or default_tile_size(num_tokens)
+    if resolve_kernel_version(version, tile_size) == "v2":
+        from tpu_inference.kernels.jina_bert_megakernel import kernel_v2
+        return functools.partial(kernel_v2.encoder_megakernel_v2,
+                                 alibi_slopes=alibi_slopes,
+                                 eps=float(eps),
+                                 precision=precision,
+                                 tile=tile_size,
+                                 interpret=interpret)
+    return functools.partial(_encoder_megakernel,
+                             alibi_slopes=alibi_slopes,
+                             eps=float(eps),
+                             precision=precision,
+                             tile=tile,
+                             interpret=interpret)
+
+
 def jina_bert_encoder_megakernel(x: jax.Array,
                                  seq_lens: jax.Array,
                                  weights: JinaBertPackedWeights,
@@ -772,22 +800,13 @@ def jina_bert_encoder_megakernel(x: jax.Array,
     _check_inputs(x, seq_lens, weights, alibi_slopes, precision, tile, version)
     if interpret is True:
         interpret = pltpu.InterpretParams()
-    tile_size = tile or default_tile_size(x.shape[0])
-    if resolve_kernel_version(version, tile_size) == "v2":
-        from tpu_inference.kernels.jina_bert_megakernel import kernel_v2
-        impl = functools.partial(kernel_v2.encoder_megakernel_v2,
-                                 alibi_slopes=alibi_slopes,
-                                 eps=float(eps),
-                                 precision=precision,
-                                 tile=tile_size,
-                                 interpret=interpret)
-    else:
-        impl = functools.partial(_encoder_megakernel,
-                                 alibi_slopes=alibi_slopes,
-                                 eps=float(eps),
-                                 precision=precision,
-                                 tile=tile,
-                                 interpret=interpret)
+    impl = _single_call_impl(num_tokens=x.shape[0],
+                             alibi_slopes=alibi_slopes,
+                             eps=eps,
+                             precision=precision,
+                             tile=tile,
+                             interpret=interpret,
+                             version=version)
     if mesh is None:
         return impl(x, seq_lens, weights)
     if mesh.size != 1:

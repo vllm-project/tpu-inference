@@ -28,6 +28,7 @@ encoder flash attention.
 import contextlib
 import copy
 import types
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -245,9 +246,9 @@ def test_megakernel_matches_xla_path(loaded_model, name, seq_lens, num_tokens,
 
 
 def test_steps_over_max_tokens_use_xla_path(loaded_model):
-    # Steps above the megakernel's limit (e.g. with an 8192-token budget for
-    # the full context) run the per-layer XLA path instead of raising. The
-    # kernel itself still rejects them (tests/kernels/jina_bert_megakernel_test).
+    # Steps containing a single request longer than MAX_TOKENS (e.g. with an
+    # 8192-token context) run the per-layer XLA path instead of raising. The
+    # single-chunk kernel itself still rejects them.
     hf_config = loaded_model.vllm_config.model_config.hf_config
     seq_lens = [MAX_TOKENS + 1, 600]
     input_ids, metadata = _make_step(seq_lens, None, hf_config.vocab_size)
@@ -259,14 +260,95 @@ def test_steps_over_max_tokens_use_xla_path(loaded_model):
     np.testing.assert_array_equal(got, want)
 
 
+@pytest.mark.parametrize(
+    "seq_lens,num_tokens",
+    [
+        ([MAX_TOKENS, MAX_TOKENS], 2 * MAX_TOKENS),
+        ([1025] * 5, 8192),
+        ([MAX_TOKENS] * 4, 4 * MAX_TOKENS),
+    ],
+    ids=["2x2048", "5x1025_in_8k", "4x2048"],
+)
+def test_chunked_steps_over_max_tokens_match_xla(loaded_model, seq_lens,
+                                                 num_tokens):
+    # Steps > MAX_TOKENS whose individual requests are each <= MAX_TOKENS run
+    # through the Next-Fit chunked megakernel and agree with the XLA path.
+    import tpu_inference.models.jax.jina_bert as jina_bert_mod
+
+    hf_config = loaded_model.vllm_config.model_config.hf_config
+    input_ids, metadata = _make_step(seq_lens, num_tokens,
+                                     hf_config.vocab_size)
+    with mock.patch.object(
+            jina_bert_mod,
+            "jina_bert_encoder_megakernel_chunked",
+            wraps=jina_bert_mod.jina_bert_encoder_megakernel_chunked,
+    ) as spy:
+        got = _hidden(loaded_model, input_ids, metadata)
+        assert spy.call_count == 1
+    with _xla_path(loaded_model):
+        want = _hidden(loaded_model, input_ids, metadata)
+    assert np.isfinite(got[:sum(seq_lens)]).all()
+    _, token_cos, pooled_cos = _compare(got, want, seq_lens)
+    assert token_cos > MIN_TOKEN_COS
+    assert pooled_cos > MIN_POOLED_COS
+
+
+def test_jit_dynamic_lax_cond_routes_both_branches(loaded_model):
+    # Under jax.jit with max_model_len > MAX_TOKENS, one compiled lax.cond
+    # executable handles both chunked megakernel steps (all reqs <= 2048) and
+    # XLA fallback steps (a req > 2048).
+    hf_config = loaded_model.vllm_config.model_config.hf_config
+    jit_hidden = jax.jit(lambda ids, meta: loaded_model(
+        kv_caches=[], input_ids=ids, attention_metadata=meta)[1])
+    for seq_lens in ([MAX_TOKENS, MAX_TOKENS], [MAX_TOKENS + 1, 600]):
+        input_ids, metadata = _make_step(seq_lens, 2 * MAX_TOKENS,
+                                         hf_config.vocab_size)
+        got = np.asarray(jit_hidden(input_ids, metadata))
+        with _xla_path(loaded_model):
+            want = _hidden(loaded_model, input_ids, metadata)
+        assert np.isfinite(got[:sum(seq_lens)]).all()
+        _, token_cos, pooled_cos = _compare(got, want, seq_lens)
+        assert token_cos > MIN_TOKEN_COS
+        assert pooled_cos > MIN_POOLED_COS
+
+
 def test_large_token_budget_keeps_megakernel(jina_vllm_config, jina_mesh):
     # A token budget above MAX_TOKENS no longer needs USE_JINA_BERT_MEGAKERNEL=0:
-    # the megakernel stays on for the steps that fit.
+    # the megakernel stays on for single-chunk and chunked steps.
     vllm_config = copy.copy(jina_vllm_config)
+    vllm_config.scheduler_config = types.SimpleNamespace(
+        max_num_batched_tokens=8 * MAX_TOKENS)
+    model = _build_model(vllm_config, jina_mesh, use_megakernel=True)
+    assert model.model.encoder.use_megakernel
+
+
+def test_max_model_len_static_chunked_path(jina_vllm_config, jina_mesh):
+    # When max_model_len <= MAX_TOKENS, JinaBertEncoder takes the static
+    # chunked megakernel path without tracing the XLA fallback.
+    vllm_config = copy.copy(jina_vllm_config)
+    vllm_config.model_config = copy.copy(jina_vllm_config.model_config)
+    vllm_config.model_config.max_model_len = MAX_TOKENS
     vllm_config.scheduler_config = types.SimpleNamespace(
         max_num_batched_tokens=4 * MAX_TOKENS)
     model = _build_model(vllm_config, jina_mesh, use_megakernel=True)
+    assert model.model.encoder.max_model_len == MAX_TOKENS
     assert model.model.encoder.use_megakernel
+    seq_lens = [1500, 1500]
+    input_ids, metadata = _make_step(
+        seq_lens, 4096, vllm_config.model_config.hf_config.vocab_size)
+    jit_hidden = jax.jit(lambda ids, meta: model(
+        kv_caches=[], input_ids=ids, attention_metadata=meta)[1])
+    with mock.patch.object(
+            type(model.model.encoder.layer[0]),
+            "__call__",
+            side_effect=AssertionError("XLA path must not be traced"),
+    ):
+        got = np.asarray(jit_hidden(input_ids, metadata))
+    with _xla_path(model):
+        want = _hidden(model, input_ids, metadata)
+    _, token_cos, pooled_cos = _compare(got, want, seq_lens)
+    assert token_cos > MIN_TOKEN_COS
+    assert pooled_cos > MIN_POOLED_COS
 
 
 def test_unpacked_weights_fallback(jina_vllm_config, jina_mesh):
@@ -283,6 +365,26 @@ def test_unpacked_weights_fallback(jina_vllm_config, jina_mesh):
     _, token_cos, pooled_cos = _compare(got, want, seq_lens)
     assert token_cos > MIN_TOKEN_COS
     assert pooled_cos > MIN_POOLED_COS
+
+
+def test_chunking_switch_off_uses_xla_for_large_steps(jina_vllm_config,
+                                                      jina_mesh):
+    # Setting JINA_BERT_MEGAKERNEL_CHUNKING=0 keeps the single-call megakernel
+    # on <= MAX_TOKENS steps while routing > MAX_TOKENS steps to XLA.
+    with pytest.MonkeyPatch.context() as mp, jax.set_mesh(jina_mesh):
+        mp.setenv("USE_JINA_BERT_MEGAKERNEL", "1")
+        mp.setenv("JINA_BERT_MEGAKERNEL_CHUNKING", "0")
+        model = JinaBertForMaskedLM(jina_vllm_config, jax.random.PRNGKey(0),
+                                    jina_mesh)
+    assert model.model.encoder.use_megakernel
+    assert not model.model.encoder.megakernel_chunking
+    seq_lens = [1500, 1500]
+    input_ids, metadata = _make_step(
+        seq_lens, 4096, jina_vllm_config.model_config.hf_config.vocab_size)
+    got = _hidden(model, input_ids, metadata)
+    with _xla_path(model):
+        want = _hidden(model, input_ids, metadata)
+    np.testing.assert_array_equal(got, want)
 
 
 def test_switch_off_selects_xla_path(jina_vllm_config, jina_mesh):

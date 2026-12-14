@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     USE_JINA_BERT_MEGAKERNEL: bool = True
     JINA_BERT_MEGAKERNEL_PRECISION: str = "default"
     JINA_BERT_MEGAKERNEL_VERSION: str = "v2"
+    JINA_BERT_MEGAKERNEL_CHUNKING: bool = True
     JINA_BERT_DEVICE_POOLING: bool = True
     JINA_BERT_FUSED_POOLING: bool = True
     TPU_POOLING_FAST_PATH: bool = True
@@ -766,6 +767,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # megakernel, unchanged. v2 falls back to v1 where it does not fit.
     "JINA_BERT_MEGAKERNEL_VERSION":
     env_with_choices("JINA_BERT_MEGAKERNEL_VERSION", "v2", ["v1", "v2"]),
+    # Chunked JinaBert megakernel execution for steps > MAX_TOKENS (2048)
+    # when every request in the step is at most MAX_TOKENS tokens. Set to 0 to
+    # run steps > 2048 on the per-layer XLA path instead.
+    "JINA_BERT_MEGAKERNEL_CHUNKING":
+    env_bool("JINA_BERT_MEGAKERNEL_CHUNKING", default=True),
     # JinaBert mean pooling on the TPU: per-request mean (and L2
     # normalization) on the device, then only [num_reqs, hidden] (instead of
     # [num_tokens, hidden]) is copied to the host. Set to 0 to run pooling
