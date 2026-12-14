@@ -84,7 +84,9 @@ _FAKE_BUILD = """
 echo "version=$1 vllm=${VLLM_REF_OVERRIDE:-pin}" >> "${STUB_DIR}/build.log"
 """
 # A uv whose `venv` makes a venv with a python that looks in the venv first and
-# then in $STUB_DIR/image, where the CI image's own copies of the packages are.
+# then in $STUB_DIR/image, where the CI image's own copies of the packages are,
+# and nowhere else (-S): the Python that runs the tests may have tpu-inference
+# installed, as the CI image's has.
 # Its `pip install` puts in the venv what $STUB_INSTALL names: the two packages
 # and their metadata ("full"), without tpu_inference ("no-core"), without its
 # metadata ("no-metadata"), with another version of it ("old-core"), or without
@@ -95,7 +97,7 @@ case "$1" in
   venv)
     venv="${!#}"
     mkdir -p "${venv}/bin" "${venv}/site"
-    printf '#!/bin/bash\\nPYTHONPATH="%s/site:%s/image" exec "%s" "$@"\\n' \\
+    printf '#!/bin/bash\\nPYTHONPATH="%s/site:%s/image" exec "%s" -S "$@"\\n' \\
       "${venv}" "${STUB_DIR}" "${STUB_PYTHON}" > "${venv}/bin/python"
     chmod +x "${venv}/bin/python"
     ;;
@@ -509,9 +511,13 @@ def test_smoke_test_fails_unless_every_request_completes(lane):
         ({
             "STUB_RESULT": '{"completed": 19, "num_prompts": 20}'
         }, "result.json: not every request completed"),
+            # No request was sent, and a result without the two counts.
         ({
-            "STUB_RESULT": '{"completed": 20}'
-        }, "not every request completed"),
+            "STUB_RESULT": '{"completed": 0, "num_prompts": 0}'
+        }, "result.json: not every request completed"),
+        ({
+            "STUB_RESULT": "{}"
+        }, "result.json: not every request completed"),
         ({}, "no result file"),
     ):
         failed = lane.smoke(**env)
@@ -532,7 +538,7 @@ def test_smoke_test_serves_nothing_unless_the_venv_has_the_wheels(lane):
             # The only tpu_inference is the image's.
         ("no-core", "tpu_inference is not installed in the venv "
          f"({(lane.stub / 'image').resolve()}/"),
-        ("no-metadata", f", not {_TEST_VERSION}."),
+        ("no-metadata", f"tpu-inference is None, not {_TEST_VERSION}."),
         ("old-core",
          f"tpu-inference is 0.0.0+gffffffffffff, not {_TEST_VERSION}."),
     ):
@@ -640,7 +646,9 @@ def test_smoke_step_fits_the_files_around_it(lane):
     assert startup < run_limit < smoke["timeout_in_minutes"] * 60
 
 
-_KUBE = {"CI_FLEET": "kube"}
+# Buildkite sets BUILDKITE_PULL_REQUEST to "false" on a build that is not a
+# pull request's.
+_KUBE = {"CI_FLEET": "kube", "BUILDKITE_PULL_REQUEST": "false"}
 _MAIN = {**_KUBE, "BUILDKITE_BRANCH": "main"}
 _RELEASE = {**_KUBE, "BUILDKITE_BRANCH": "releases/v0.35.0"}
 _PULL_REQUEST = {"BUILDKITE_PULL_REQUEST": "42"}
@@ -698,6 +706,12 @@ _INTEGRATION = {
                  id="integration pipeline on bare metal"),
     pytest.param(
         {"BUILDKITE_BRANCH": "main"}, False, id="main, fleet not chosen"),
+    pytest.param({
+        "CI_FLEET": "kube",
+        "BUILDKITE_BRANCH": "main"
+    },
+                 True,
+                 id="main, outside Buildkite"),
 ])
 def test_smoke_test_runs_only_where_a_release_is_checked(lane, env, runs):
     rule = lane.bash("-c", 'source "$1" && runs_wheel_smoke_test', "_",

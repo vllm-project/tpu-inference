@@ -49,15 +49,16 @@
 # Usage:
 #   ./build_vllm_tpu_wheel.sh <version>
 #
-#   <version>    tpu-inference version to pin, built in the same release (the
-#                release pipeline checks the two resolve together before
-#                publishing either); also used as the vllm-tpu version. A
+#   <version>    tpu-inference version to pin, built in the same release or
+#                CI build (check_wheels.sh checks that the two resolve
+#                together); also used as the vllm-tpu version. A
 #                release version, or the wheel steps' test wheel version
 #                (0.0.0+g<commit>, release/set_test_wheel_version.sh).
 #
 # Examples:
 #   ./build_vllm_tpu_wheel.sh 0.31.0
 #   ./build_vllm_tpu_wheel.sh 0.31.0rc1
+#   ./build_vllm_tpu_wheel.sh 0.0.0+g0123456789ab
 #
 # Requirements (checked up front):
 #   - Linux (vLLM forces a CPU build on macOS). No TPU needed.
@@ -67,7 +68,8 @@
 #     derives the manylinux tag from them and cannot tag a pure-Python
 #     wheel. The script stops with a clear error if there are none.
 #   Build dependencies go into a private temp venv, so the caller's packages
-#   (e.g. TPU jax on a TPU VM) are never touched.
+#   (e.g. TPU jax on a TPU VM) are never touched. cmake and ninja are among
+#   them, so the host needs neither.
 #
 # Building a wheel from the sdist later needs the same VLLM_TARGET_DEVICE=tpu
 # and VLLM_VERSION_OVERRIDE as below; otherwise vLLM builds its CUDA target.
@@ -145,6 +147,7 @@ usage() {
     echo ""
     echo "Examples: $0 0.31.0"
     echo "          $0 0.31.0rc1"
+    echo "          $0 0.0.0+g0123456789ab"
 }
 
 require_cmd() {
@@ -330,6 +333,9 @@ echo "Installing build dependencies from ${BUILD_REQUIREMENTS_FILE}..."
 rm -f "${OUTPUT_DIR}"/vllm_tpu-*.whl "${OUTPUT_DIR}"/vllm_tpu-*.tar.gz
 
 echo "Building vllm-tpu sdist and wheel into ${OUTPUT_DIR}..."
+# vLLM's setup.py runs cmake and ninja by name, so the venv they were just
+# installed into comes first on PATH.
+PATH="${WORK_DIR}/venv/bin:${PATH}" \
 VLLM_TARGET_DEVICE=tpu \
 VLLM_VERSION_OVERRIDE="${WHEEL_VERSION}" \
 SETUPTOOLS_SCM_PRETEND_VERSION="${WHEEL_VERSION}" \
