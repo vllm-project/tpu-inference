@@ -651,11 +651,9 @@ def test_smoke_step_fits_the_files_around_it(lane):
 _KUBE = {"CI_FLEET": "kube", "BUILDKITE_PULL_REQUEST": "false"}
 _MAIN = {**_KUBE, "BUILDKITE_BRANCH": "main"}
 _RELEASE = {**_KUBE, "BUILDKITE_BRANCH": "releases/v0.35.0"}
+_FEATURE = {**_KUBE, "BUILDKITE_BRANCH": "feature"}
 _PULL_REQUEST = {"BUILDKITE_PULL_REQUEST": "42"}
-_INTEGRATION = {
-    **_KUBE, "BUILDKITE_BRANCH": "feature",
-    "BUILDKITE_PIPELINE_SLUG": "tpu-vllm-integration"
-}
+_INTEGRATION = {**_FEATURE, "BUILDKITE_PIPELINE_SLUG": "tpu-vllm-integration"}
 
 
 @pytest.mark.parametrize("env, runs", [
@@ -663,11 +661,9 @@ _INTEGRATION = {
     pytest.param(_RELEASE, True, id="release branch"),
     pytest.param(_INTEGRATION, True, id="integration pipeline, any branch"),
     pytest.param({
-        **_KUBE, "BUILDKITE_BRANCH": "feature",
+        **_FEATURE,
         **_PULL_REQUEST
-    },
-                 False,
-                 id="pull request"),
+    }, False, id="pull request"),
     pytest.param({
         **_MAIN,
         **_PULL_REQUEST
@@ -680,12 +676,23 @@ _INTEGRATION = {
     },
                  False,
                  id="pull request from a release branch"),
+    pytest.param(
+        {
+            **_FEATURE, "NIGHTLY": "1"
+        }, True, id="another branch with NIGHTLY=1"),
     pytest.param({
-        **_KUBE, "BUILDKITE_BRANCH": "feature",
-        "NIGHTLY": "1"
+        **_FEATURE,
+        **_PULL_REQUEST, "NIGHTLY": "1"
+    },
+                 True,
+                 id="pull request with NIGHTLY=1"),
+    pytest.param({
+        **_FEATURE, "NIGHTLY": "1",
+        "CI_FLEET": "bare"
     },
                  False,
-                 id="another branch, also with NIGHTLY=1"),
+                 id="another branch with NIGHTLY=1 on bare metal"),
+    pytest.param(_FEATURE, False, id="another branch"),
     pytest.param({
         **_KUBE, "BUILDKITE_BRANCH": "releases/v0.35.0-test"
     },

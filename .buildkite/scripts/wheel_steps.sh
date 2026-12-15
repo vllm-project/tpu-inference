@@ -24,12 +24,15 @@ source "$(dirname "${BASH_SOURCE[0]}")/../release/lib.sh"
 # Whether the build runs the smoke test of the wheels on a TPU. The step holds
 # a v7x chip of the kube fleet, so no bare-metal build runs it. It checks the
 # wheels ahead of a release, so on kube it runs where a release is checked: on
-# a build of main or of a release branch that is not a pull request build. A
-# kube build of the tpu-vllm-integration pipeline runs it too, on the wheels
-# built at vLLM HEAD.
+# a NIGHTLY=1 build, whatever its branch, and on a build of main or of a
+# release branch that is not a pull request build. A kube build of the
+# tpu-vllm-integration pipeline runs it too, on the wheels built at vLLM HEAD.
 runs_wheel_smoke_test() {
   [[ "${CI_FLEET:-bare}" == "kube" ]] || return 1
   if [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "tpu-vllm-integration" ]]; then
+    return 0
+  fi
+  if [[ "${NIGHTLY:-0}" == "1" ]]; then
     return 0
   fi
   [[ "${BUILDKITE_PULL_REQUEST:-false}" == "false" ]] || return 1
