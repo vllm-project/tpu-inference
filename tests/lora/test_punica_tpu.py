@@ -18,7 +18,8 @@ import torch
 import torchax
 from vllm.lora.layers import LoRAMapping
 
-from tpu_inference.lora.torch_punica_tpu import PunicaWrapperTPU
+from tpu_inference.lora.torch_punica_tpu import (
+    _CONVERT_MAPPING_TAKES_VOCAB_SIZE, PunicaWrapperTPU)
 
 tpu_available = False
 try:
@@ -129,6 +130,7 @@ def test_add_lora_logits():
 @torch.inference_mode()
 def test_update_metadata():
     max_loras = 4
+    vocab_size = 512
     with torchax.default_env(), jax.default_device(jax.devices("tpu")[0]):
         wrapper = PunicaWrapperTPU(max_num_batched_tokens=32,
                                    max_batches=16,
@@ -141,13 +143,17 @@ def test_update_metadata():
         wrapper.update_metadata(mapping,
                                 lora_index_to_id,
                                 max_loras,
-                                vocab_size=512)
+                                vocab_size=vocab_size)
 
         assert wrapper.indices_len == [4, 8, 8, 4]
         assert wrapper._token_lora_indices[:4].to("cpu").tolist() == [
             2, -1, 1, 2
         ]
-        assert wrapper._embeddings_indices[:4].to("cpu").tolist() == [
-            2, 0, 1, 2
-        ]
+        # Before vllm-project/vllm#73078, convert_mapping scales
+        # embeddings_indices by vocab_size.
+        expected_embeddings = ([
+            2 * vocab_size, 0, vocab_size, 2 * vocab_size
+        ] if _CONVERT_MAPPING_TAKES_VOCAB_SIZE else [2, 0, 1, 2])
+        assert wrapper._embeddings_indices[:4].to("cpu").tolist() == (
+            expected_embeddings)
         assert wrapper._sampler_indices[:3].to("cpu").tolist() == [2, -1, 1]
