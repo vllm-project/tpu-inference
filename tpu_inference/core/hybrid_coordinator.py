@@ -376,7 +376,6 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         max_in_flight_tokens = bound.arguments["max_in_flight_tokens"]
         enable_caching = bound.arguments["enable_caching"]
         dcp_world_size = bound.arguments["dcp_world_size"]
-        pcp_world_size = bound.arguments["pcp_world_size"]
 
         # Base __init__ initialized self.block_pool with kv_cache_config.num_blocks (Attention pool)
         self.attention_block_pool = self.block_pool
@@ -461,7 +460,6 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
-                pcp_world_size=pcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
                 needs_kv_cache_zeroing=self.kv_cache_config.
                 needs_kv_cache_zeroing,
@@ -573,8 +571,12 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
     ) -> int:
         """Returns attention blocks needed. Used by scheduler for in-flight prefill reservation."""
+        # num_prompt_tokens is passed by the upstream scheduler since
+        # vllm-project/vllm#70994; only mamba groups use it, and they are
+        # skipped here.
         num_blocks_to_allocate = 0
         if self.retention_interval != 0:
             prefill_end = 0

@@ -733,7 +733,7 @@ class TPUConnectorWorker:
 
                 # We execute device_array here so JAX sees the exact same sequence
                 # of local_block_ids across all TPU nodes simultaneously.
-                # TODO(xiang): pad block_ids to avoid recompilation
+                # TODO: pad block_ids to avoid recompilation
                 conn = self._maybe_build_kv_connection(req_meta)
                 if req_id not in self.reqs_pulling:
                     self.reqs_pulling[req_id] = [
@@ -785,7 +785,7 @@ class TPUConnectorWorker:
 
     def _prepare_kv_and_wait(self, req_id: str, req_meta: SendMeta):
         local_block_ids = req_meta.local_block_ids
-        # TODO(xiang): pad block_ids to avoid recompilation
+        # TODO: pad block_ids to avoid recompilation
         indices = device_array(self.mesh, np.array(local_block_ids))
         kv = select_from_kv_caches(self.runner.kv_caches, indices)
         if dist_utils.get_enable_d2h_transfer() and not self.multi_host:

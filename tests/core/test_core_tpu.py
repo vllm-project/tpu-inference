@@ -61,7 +61,7 @@ class TestDisaggEngineCore(unittest.TestCase):
         engine = DisaggEngineCore(
             vllm_config=self.mock_vllm_config,
             executor_class=MagicMock(spec=Executor),
-            log_stats=False,
+            collect_stats=False,
         )
 
         self.mock_orchestrator.assert_called_once()
@@ -79,7 +79,7 @@ class TestDisaggEngineCore(unittest.TestCase):
         engine = DisaggEngineCore(
             vllm_config=self.mock_vllm_config,
             executor_class=MagicMock(spec=Executor),
-            log_stats=False,
+            collect_stats=False,
         )
 
         mock_request = MagicMock(spec=Request)
@@ -103,7 +103,7 @@ class TestDisaggEngineCore(unittest.TestCase):
         engine = DisaggEngineCore(
             vllm_config=self.mock_vllm_config,
             executor_class=MagicMock(spec=Executor),
-            log_stats=False,
+            collect_stats=False,
         )
 
         engine.shutdown()
@@ -189,6 +189,9 @@ class TestDisaggEngineCoreProc(unittest.TestCase):
         self.mock_vllm_config.cache_config.enable_prefix_caching = False
         self.mock_vllm_config.cache_config.resolved_gpu_memory_utilization = 0.9
         self.mock_vllm_config.num_hash_lookahead_tokens = 0
+        # Object-delivered aux outputs are off: a MagicMock prefix would make
+        # preprocess_add_request validate the request as an object request.
+        self.mock_vllm_config.aux_output_config.object_key_prefix = None
         self.mock_vllm_config.__post_init__ = MagicMock()
 
     def test_initialization(self):
@@ -198,7 +201,7 @@ class TestDisaggEngineCoreProc(unittest.TestCase):
             local_client=True,
             handshake_address="dummy_addr",
             executor_class=MagicMock(spec=Executor),
-            log_stats=False,
+            collect_stats=False,
         )
 
         self.mock_orchestrator.assert_called_once()
@@ -218,7 +221,7 @@ class TestDisaggEngineCoreProc(unittest.TestCase):
             local_client=True,
             handshake_address="dummy_addr",
             executor_class=MagicMock(spec=Executor),
-            log_stats=False,
+            collect_stats=False,
         )
 
         mock_request = MagicMock(spec=EngineCoreRequest)
@@ -250,7 +253,7 @@ class TestDisaggEngineCoreProc(unittest.TestCase):
             local_client=True,
             handshake_address="dummy_addr",
             executor_class=MagicMock(spec=Executor),
-            log_stats=False,
+            collect_stats=False,
         )
 
         proc.shutdown()
@@ -264,7 +267,7 @@ class TestDisaggEngineCoreProc(unittest.TestCase):
             local_client=True,
             handshake_address="dummy_addr",
             executor_class=MagicMock(spec=Executor),
-            log_stats=False,
+            collect_stats=False,
         )
         mock_request = MagicMock(spec=EngineCoreRequest)
         mock_request.request_id = "test_req"
@@ -287,7 +290,7 @@ class TestDisaggEngineCoreProc(unittest.TestCase):
             local_client=True,
             handshake_address="dummy_addr",
             executor_class=MagicMock(spec=Executor),
-            log_stats=False,
+            collect_stats=False,
         )
 
         # This is currently a no-op, so we just check that it doesn't crash
@@ -300,7 +303,7 @@ class TestDisaggEngineCoreProc(unittest.TestCase):
             local_client=True,
             handshake_address="dummy_addr",
             executor_class=MagicMock(spec=Executor),
-            log_stats=False,
+            collect_stats=False,
         )
         # Mock a method on the prefill engine instance
         proc._prefill_engines = [MagicMock()]

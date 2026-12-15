@@ -42,7 +42,7 @@ def compute_batched_seq_metadata(
 
     # NOTE: Only supports use case where query_lens[i] <= cfg.window_size where
     # i < end_seq. This must be guaranteed by the function caller.
-    # TODO(kyuyeunk): Add error handling when above condition is not met.
+    # TODO: Add error handling when above condition is not met.
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
     is_valid_seqs = jnp.where(all_seqs < end_seq, True, False)
     has_initial_state = (seq_lens - query_lens) > 0

@@ -92,7 +92,7 @@ class StructuredSpmmTest(parameterized.TestCase):
         lhs_dtype,
         rhs_dtype,
     ):
-        # TODO(jevinjiang): support mix int/int matmtul in Mosaic.
+        # TODO: support mix int/int matmtul in Mosaic.
         if lhs_dtype == rhs_dtype == jnp.int8:
             return
         _, y = sparsity

@@ -111,15 +111,19 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
         prefix: str,
         cache_config,
         backend_cls=None,
+        bounded_replay: bool = False,
     ):
         # vLLM #47808 added ``backend_cls`` to DeepseekV4SWACache and the base
         # attention ctor always passes it; None keeps the default SWA backend.
+        # vLLM #63002 made the base attention ctor pass ``bounded_replay`` too.
+        # The base class stores it, and ``get_kv_cache_config`` below reads it.
         super().__init__(head_dim,
                          window_size,
                          dtype,
                          prefix,
                          cache_config,
-                         backend_cls=backend_cls)
+                         backend_cls=backend_cls,
+                         bounded_replay=bounded_replay)
         compressed_kv_cache_bz = cache_config.block_size
         # We would like to overlay the SWA cache with CSA's main NOPE cache
         # on the same KV-Tensor, whose shape is [num_pages, page_size, 4, 128]

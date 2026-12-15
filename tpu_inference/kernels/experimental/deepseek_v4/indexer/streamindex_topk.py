@@ -778,9 +778,9 @@ def streamindex_topk(
         )
 
     # TODO: Re-evaluate replacing this with the sparsecore_topk kernel
-    # once SparseCore supports direct VMEM access (e.g., on TPU v8).
-    # Currently, jax.lax.approx_max_k wins due to the HBM read/write tax, but
-    # direct VMEM streaming will allow SC to beat TensorCore performance.
+    # if SparseCore memory overhead decreases on future hardware or compiler
+    # releases. Currently, jax.lax.approx_max_k wins due to the HBM read/write
+    # tax.
 
     # jax.lax.approx_max_k(recall_target=1.0) is equivalent to jax.lax.top_k
     # but faster.

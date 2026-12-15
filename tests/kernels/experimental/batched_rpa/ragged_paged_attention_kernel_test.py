@@ -578,7 +578,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             kv_layout=kv_layout,
         )
 
-    # TODO: b/000000000 - Support integer (int8, int4) and fp4 kv cache
+    # TODO: Support integer (int8, int4) and fp4 kv cache
     @parameterized.product(
         q_dtype=[jnp.bfloat16],
         kv_dtype=[jnp.float8_e5m2, jnp.float8_e4m3fn],

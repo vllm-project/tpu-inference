@@ -1,12 +1,10 @@
 Feature,CorrectnessTest,PerformanceTest
 "Chunked Prefill",✅ Passing,✅ Passing
-"DCN-based P/D disaggregation",❓ Untested,❓ Untested
-"Group sampling prefix cache",❓ Untested,❓ Untested
+"DCN-based P/D disaggregation",✅ Passing,✅ Passing
 "KV Cache Offload",✅ Passing,✅ Passing
 "LoRA_Torch",✅ Passing,✅ Passing
 "Multimodal Inputs",✅ Passing,✅ Passing
-"Out-of-tree model support",✅ Passing,❌ Failing
-"PP",❓ Untested,❓ Untested
+"Out-of-tree model support",✅ Passing,✅ Passing
 "Prefix Caching",✅ Passing,✅ Passing
 "Single Program Multi Data",✅ Passing,✅ Passing
 "Speculative Decoding: DFlash",✅ Passing,✅ Passing
@@ -14,7 +12,7 @@ Feature,CorrectnessTest,PerformanceTest
 "Speculative Decoding: Ngram",✅ Passing,✅ Passing
 "Step Pooling (Embedding)",✅ Passing,❓ Untested
 "async scheduler",✅ Passing,✅ Passing
-"hybrid kv cache",❓ Untested,❓ Untested
+"hybrid kv cache",✅ Passing,❓ Untested
 "multi-host",✅ Passing,❓ Untested
 "runai_model_streamer_loader",✅ Passing,❓ Untested
 "sampling_params",✅ Passing,❓ Untested

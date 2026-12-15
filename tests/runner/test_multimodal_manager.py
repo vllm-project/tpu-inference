@@ -472,7 +472,7 @@ class TestMultiModalManager:
         np.testing.assert_array_equal(self.runner.mrope_positions_cpu[:, 5:10],
                                       expected_completion)
 
-    # The test is slow on v6e, causing timeouts in presubmit. See b/513860288.
+    # The test is slow on v6e, causing timeouts in presubmit.
     @pytest.mark.skipif(not jtu.is_device_tpu_at_least(version=7),
                         reason="Expect TPUv7+")
     def test_gather_mm_embeddings_dp_aware(self):
@@ -565,7 +565,7 @@ class TestMultiModalManager:
         # because rank 0's True bits precede rank 1's.
         assert is_mm_embed.shape == (target_pad_len, )
 
-    # The test is slow on v6e, causing timeouts in presubmit. See b/513860288.
+    # The test is slow on v6e, causing timeouts in presubmit.
     @pytest.mark.skipif(not jtu.is_device_tpu_at_least(version=7),
                         reason="Expect TPUv7+")
     def test_calc_mrope_positions_dp_aware(self):

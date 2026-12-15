@@ -89,7 +89,7 @@ from tpu_inference.layers.common.attention_backend import (
 from tpu_inference.layers.common.sharding import ShardingConfigManager
 from tpu_inference.logger import init_logger
 
-# TODO(weiyulin): These dummy ops bypass vLLM's eager CUDA-specific imports during
+# TODO: These dummy ops bypass vLLM's eager CUDA-specific imports during
 # Sequence Parallelism initialization. Our TPU SP implementation (see
 # vllmQuantLinearConfig) is independent of upstream compilation logic.
 # Revisit to see if these imports can be guarded or disabled for TPU.

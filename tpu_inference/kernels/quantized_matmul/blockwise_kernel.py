@@ -102,7 +102,7 @@ def quantized_matmul_kernel(
     # used per batch.
     save_x_q = quantize_activation and n_in == 1 and n_out > 1
 
-    # TODO(amandaliang): Make this configurable.
+    # TODO: Make this configurable.
     acc_dtype = jnp.bfloat16
     if (quantize_activation and jnp.issubdtype(w_q.dtype, jnp.integer)
             # Mixed precision matmuls like int4xfp8 accumulate as float.
@@ -130,7 +130,7 @@ def quantized_matmul_kernel(
     steps_k = in_block_size // block_size
     # n_lane_multiplier > 1 could improve perf by reducing loop overhead and increasing instruction-level parallelism,
     # allowing the compiler to overlap output fusion and packing overhead with MXU computation
-    # TODO(amandaliang): use pltpu.get_tpu_info().mxu_column_size when JAX version is newer
+    # TODO: use pltpu.get_tpu_info().mxu_column_size when JAX version is newer
     compute_tile_n = MXU_SIZE * n_lane_multiplier
     steps_n = max(1, out_block_size // compute_tile_n)
 

@@ -79,7 +79,7 @@ class BenchmarkDataset(ABC):
         Raises:
             NotImplementedError: If a subclass does not implement this method.
         """
-        # TODO (jenniferzhao): add support for downloading data
+        # TODO: add support for downloading data
         raise NotImplementedError(
             "load_data must be implemented in subclasses.")
 

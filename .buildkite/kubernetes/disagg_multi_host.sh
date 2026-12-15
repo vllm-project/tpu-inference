@@ -60,6 +60,11 @@ fi
 # workers holding them come up with no HBM.
 TENSOR_PARALLEL_SIZE=$(( NUM_HOSTS_PER_INSTANCE * CORES_PER_CHIP ))
 
+# Newer Ray turns token authentication on by default and `ray start --head`
+# refuses to run without a token; these clusters never leave the pod, so keep
+# the pre-token behaviour. Older Ray ignores the variable.
+export RAY_AUTH_MODE=disabled
+
 PREFILL_RAY_PORT=8100
 # Per-process Ray agent/metrics ports start here (see start_instance).
 RAY_AGENT_PORT_BASE=30000

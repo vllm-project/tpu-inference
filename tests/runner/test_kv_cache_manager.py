@@ -763,7 +763,7 @@ class TestKVCacheManager:
         max_group_len = max(len(g.layer_names) for g in groups)
         num_blocks = 8
         kv_cache_config = get_kv_cache_config_from_groups(
-            vllm_config, groups, num_blocks * max_group_len * padded_page)
+            vllm_config, groups, num_blocks)
         assert kv_cache_config.num_blocks == num_blocks
         reserved = max(t.size for t in kv_cache_config.kv_cache_tensors)
 
@@ -814,12 +814,9 @@ class TestKVCacheManager:
             self._make_layers_from_layout(layout)
         layer_configs = self.runner.get_kv_cache_layer_configs()
         groups = get_kv_cache_groups(vllm_config, layer_configs)
-        padded_page = \
-            self.runner.kv_cache_manager._hybrid_uniform_page_size_bytes
         num_blocks = 8
         kv_cache_config = get_kv_cache_config_from_groups(
-            vllm_config, groups,
-            num_blocks * max(len(g.layer_names) for g in groups) * padded_page)
+            vllm_config, groups, num_blocks)
 
         # Simulate the allocator using one byte more per page than the specs
         # report.
@@ -1679,7 +1676,9 @@ class TestKVCacheManager:
         }
         set_mamba_prefix_caching(self.runner.vllm_config.cache_config, True)
         self.runner.vllm_config.speculative_config = SimpleNamespace(
-            method="ngram", num_speculative_tokens=3)
+            method="ngram",
+            num_speculative_tokens=3,
+            prefill_skip_draft_verification=False)
 
         with patch(
                 'tpu_inference.runner.kv_cache_manager.get_layers_from_vllm_config',
@@ -2329,7 +2328,9 @@ class TestKVCacheManager:
         while non-align spec decode preserves it (matching the torchax path)."""
         self._register_jax_model(monkeypatch, self._jax_hybrid_model_cls())
         self.runner.vllm_config.speculative_config = SimpleNamespace(
-            method="ngram", num_speculative_tokens=3)
+            method="ngram",
+            num_speculative_tokens=3,
+            prefill_skip_draft_verification=False)
 
         set_mamba_prefix_caching(self.runner.cache_config, True)
         self.runner.cache_config.mamba_block_size = (
@@ -2811,7 +2812,9 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
         self.runner.vllm_config.speculative_config = SimpleNamespace(
-            method="ngram", num_speculative_tokens=num_spec)
+            method="ngram",
+            num_speculative_tokens=num_spec,
+            prefill_skip_draft_verification=False)
 
         with patch(
                 "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",

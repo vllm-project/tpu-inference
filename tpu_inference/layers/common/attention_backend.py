@@ -16,7 +16,7 @@
 An AttentionBackend runs the kernel of the attention layers and lays out their
 KV cache. A LinearAttentionBackend runs the kernel of the GDN linear attention
 layers of hybrid models. By default the layers run RPAAttentionBackend (RPA v3)
-and GDNLinearAttentionBackend (GDN v3); register_attention_backend adds
+and GDNLinearAttentionBackend (tokamax GDN); register_attention_backend adds
 another pair under a name.
 """
 
@@ -25,7 +25,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import jax.numpy as jnp
 import numpy as np
+from tokamax._src.ops.causal_conv1d_gated_delta_rule import \
+    wrapper as tokamax_gdn
 from vllm import envs as vllm_envs
 from vllm.ray.lazy_utils import is_in_ray_actor
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -34,7 +37,6 @@ from tpu_inference import envs
 
 if TYPE_CHECKING:
     import jax
-    import jax.numpy as jnp
     from jax.sharding import Mesh, NamedSharding
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheGroup
@@ -194,14 +196,43 @@ class LinearAttentionBackend(abc.ABC):
         """The fused conv1d + GDN kernel run_jax_gdn_attention shard-maps."""
 
 
+def _tokamax_fused_conv1d_gdn(
+    qkv,
+    b,
+    a,
+    conv_state,
+    recurrent_state,
+    *args,
+    **kwargs,
+):
+    """Invoke tokamax fused_conv1d_gdn with the Conv1dGDNKernel signature.
+
+    tokamax's fused_conv1d_gdn takes a `(conv_state, recurrent_state)` tuple
+    and requires float32 `conv_state`, whereas `run_jax_gdn_attention` passes
+    them separately and models such as Qwen3.5 allocate bfloat16 `conv_state`.
+    Upcasting here matches GDN v3 semantics.
+    """
+    conv_dtype = conv_state.dtype
+    conv_state_in = (conv_state.astype(jnp.float32)
+                     if conv_dtype != jnp.float32 else conv_state)
+    (new_cs, new_rs), out = tokamax_gdn.fused_conv1d_gdn(
+        qkv,
+        b,
+        a,
+        (conv_state_in, recurrent_state),
+        *args,
+        **kwargs,
+    )
+    if conv_dtype != jnp.float32:
+        new_cs = new_cs.astype(conv_dtype)
+    return (new_cs, new_rs), out
+
+
 class GDNLinearAttentionBackend(LinearAttentionBackend):
-    """The default linear attention backend: the GDN v3 kernel."""
+    """The default linear attention backend (tokamax fused conv1d + GDN)."""
 
     def conv1d_gdn_kernel(self) -> Conv1dGDNKernel:
-        # Note: imported here so that the platform, which imports this module,
-        # does not load the Pallas kernels.
-        from tpu_inference.kernels.gdn.v3 import wrapper
-        return wrapper.fused_conv1d_gdn
+        return _tokamax_fused_conv1d_gdn
 
 
 @dataclass(frozen=True)

@@ -196,7 +196,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 "heads in the layer")
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
-        #TODO (kyuyeunk): Shard the sinks along num_heads dim
+        #TODO: Shard the sinks along num_heads dim
         if self.sinks is not None:
             sinks = t2j(self.sinks, use_dlpack=False)
             sinks = torch_view(sinks.astype(jnp.float32))

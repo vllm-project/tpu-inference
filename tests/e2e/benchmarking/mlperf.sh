@@ -35,7 +35,7 @@ export READY_MESSAGE="Application startup complete."
 export TIMEOUT_SECONDS=1800
 
 # The minimum ROUGE1 and throughput scores we expect
-# TODO (jacobplatin): these are very low, so we'll want to boost them eventually
+# TODO: these are very low, so we'll want to boost them eventually
 # We need to support different targets for different models.
 TARGET_ROUGE1="40"
 TARGET_THROUGHPUT="1500"
@@ -190,11 +190,11 @@ fi
 
 if [ "$USE_V6E8_QUEUE" == "True" ] || [ "$USE_V7X8_QUEUE" == "True" ]; then
     # Set to 8 if job is in 8 chips queue.
-    # TODO (Qiliang Cui) Rename USE_V6E8_QUEUE to USE_8_CHIPS_QUEUE
+    # TODO: Rename USE_V6E8_QUEUE to USE_8_CHIPS_QUEUE
     DEVICE_COUNT=8
 elif [ "$TPU_VERSION" == "tpu7x" ]; then
     # Set the default value to 2 for tpu v7x
-    # TODO (Qiliang Cui) Investigate why tensor-parallel-size=1 breaks in tpu7x
+    # TODO: Investigate why tensor-parallel-size=1 breaks in tpu7x
     DEVICE_COUNT=2
 else
     DEVICE_COUNT=1
@@ -212,8 +212,10 @@ cd "$root_dir"/vllm || exit
 echo "Current working directory: $(pwd)"
 echo "Using vLLM hash: $(git rev-parse HEAD)"
 
-# Overwrite a few of the vLLM benchmarking scripts with the TPU Inference ones
-cp -r "$root_dir"/tpu_inference/scripts/vllm/benchmarking/*.py "$root_dir"/vllm/benchmarks/
+# The benchmark client is TPU Inference's own copy, run from where it lives.
+# Run from vllm/benchmarks/ instead, that directory leads sys.path and its
+# kernels/ package shadows the HF `kernels` package transformers imports.
+BENCHMARK_SERVING="$root_dir"/tpu_inference/scripts/vllm/benchmarking/benchmark_serving.py
 echo "Using TPU Inference hash: $(git -C "$root_dir"/tpu_inference rev-parse HEAD)"
 
 checkThroughputAndRouge() {
@@ -310,7 +312,7 @@ for model_name in $model_list; do
         continue
     fi
 
-    # TODO (jacobplatin): remove when Qwen2.5 uses new model implementation
+    # TODO: remove when Qwen2.5 uses new model implementation
     if [ "$QUANTIZATION" = "True" ] && { [ "$model_name" == "Qwen/Qwen2.5-1.5B-Instruct" ] || [ "$model_name" == "Qwen/Qwen2.5-0.5B-Instruct" ];}; then
        echo "Skipping $model_name for QUANTIZATION: True"
         continue
@@ -353,7 +355,7 @@ for model_name in $model_list; do
 
     echo "Starting the benchmark for $served_name..."
     echo "Current working directory: $(pwd)"
-    python benchmarks/benchmark_serving.py \
+    python "$BENCHMARK_SERVING" \
     --backend vllm \
     --model "$served_name" \
     --dataset-name "$dataset_name" \
@@ -362,7 +364,7 @@ for model_name in $model_list; do
     --trust-remote-code \
     --run-eval 2>&1 | tee -a "$BENCHMARK_LOG_FILE"
 
-        # TODO (jacobplatin): probably want to add an option to skip this in the future
+        # TODO: probably want to add an option to skip this in the future
         if [ "$dataset_name" == "mlperf" ]; then
             checkThroughputAndRouge
             if [ "$exit_code" -ne 0 ]; then
