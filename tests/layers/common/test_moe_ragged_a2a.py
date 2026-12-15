@@ -204,8 +204,7 @@ def _run(mesh,
                                               keep_token_sharding=keep_sp,
                                               scatter_results=scatter)
     tok = NamedSharding(mesh, P(rank or None))
-    ep_axes = tuple(a for a in ShardingAxisName.EXPERT
-                    if a in mesh.axis_names)
+    ep_axes = tuple(a for a in ShardingAxisName.EXPERT if a in mesh.axis_names)
     ep = NamedSharding(mesh, P(ep_axes))
     fn = jax.jit(lambda *a: fused_moe_ragged_a2a.fused_moe_ragged_a2a(
         *a,
@@ -215,6 +214,7 @@ def _run(mesh,
         activation="silu",
         scoring_fn="softmax",
         **kwargs))
+
     def _put(a, sh):
         return None if a is None else jax.device_put(a, sh)
 
@@ -244,14 +244,17 @@ def test_slice_plan_is_expert_major_and_clamps_overflow():
     np.testing.assert_array_equal(s3[0], [[0, 4], [0, 0]])
 
 
-@pytest.mark.parametrize("t, shards, topk, local, factor, distinct, want", [
-    (64, 64, 10, 8, 0.0, True, 64 * 64 * 8),
-    (64, 64, 10, 8, 0.0, False, 64 * 64 * 10),
-    (64, 64, 10, 8, 2.0, True, 1280),
-    (1, 8, 2, 4, 0.0, True, 16),
-    (1, 2, 2, 2, 1.5, True, 16),  # ceil(3.0) = 3 -> clamped up to _ROW_ALIGN
-    (5, 4, 3, 4, 1.5, True, 32),  # ceil(22.5) = 23 -> aligned to 32
-])
+@pytest.mark.parametrize(
+    "t, shards, topk, local, factor, distinct, want",
+    [
+        (64, 64, 10, 8, 0.0, True, 64 * 64 * 8),
+        (64, 64, 10, 8, 0.0, False, 64 * 64 * 10),
+        (64, 64, 10, 8, 2.0, True, 1280),
+        (1, 8, 2, 4, 0.0, True, 16),
+        (1, 2, 2, 2, 1.5, True,
+         16),  # ceil(3.0) = 3 -> clamped up to _ROW_ALIGN
+        (5, 4, 3, 4, 1.5, True, 32),  # ceil(22.5) = 23 -> aligned to 32
+    ])
 def test_receive_capacity(t, shards, topk, local, factor, distinct, want):
     assert fused_moe_ragged_a2a.receive_capacity(
         t, shards, topk, local, factor, distinct_experts=distinct) == want
@@ -367,7 +370,7 @@ def test_fused_moe_func_dispatch(enabled):
     ],
 )
 def test_fused_moe_func_rejects_incompatible_options(env_name, extra_kwargs,
-                                                      match):
+                                                     match):
     mesh = mock.Mock(shape=dict(data=1, attn_dp=2, model=4))
     x = jnp.zeros((4, 8), jnp.bfloat16)
     gating = jnp.zeros((4, 8), jnp.float32)
@@ -376,8 +379,8 @@ def test_fused_moe_func_rejects_incompatible_options(env_name, extra_kwargs,
     call_kwargs = {"use_ep": True, **extra_kwargs}
 
     with contextlib.ExitStack() as stack:
-        stack.enter_context(mock.patch("tpu_inference.envs.MOE_RAGGED_A2A",
-                                       True))
+        stack.enter_context(
+            mock.patch("tpu_inference.envs.MOE_RAGGED_A2A", True))
         if env_name is not None:
             stack.enter_context(
                 mock.patch(f"tpu_inference.envs.{env_name}", True))

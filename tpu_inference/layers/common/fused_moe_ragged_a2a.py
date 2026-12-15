@@ -219,15 +219,17 @@ def _sort_and_invert(
         return empty, empty
     flat_bits = max(1, (n - 1).bit_length())
     # Max key is `num_experts` (padding sentinel); pack into int32 when small.
-    if n <= _SINGLE_SORT_MAX_ROWS and num_experts.bit_length() + flat_bits < 31:
+    if n <= _SINGLE_SORT_MAX_ROWS and num_experts.bit_length(
+    ) + flat_bits < 31:
         pos = jnp.arange(n, dtype=jnp.int32)
         packed = jax.lax.sort(
             jnp.left_shift(flat_experts.astype(jnp.int32), flat_bits) | pos,
             is_stable=False,
         )
         order = jnp.bitwise_and(packed, (1 << flat_bits) - 1)
-        inv_order = jax.lax.empty(pos.shape, pos.dtype).at[order].set(pos,
-                                                          unique_indices=True)
+        inv_order = jax.lax.empty(pos.shape,
+                                  pos.dtype).at[order].set(pos,
+                                                           unique_indices=True)
         return order, inv_order
     order = jnp.argsort(flat_experts, stable=True)
     return order, jnp.argsort(order)
@@ -407,9 +409,10 @@ def fused_moe_ragged_a2a(
         dropless = capacity_factor <= 0
         # Dropless return writes every valid slot; capacity_factor > 0 leaves
         # dropped slots unwritten so the buffer must be zero initialized.
-        return_buf = (jax.lax.empty((t * topk, y_wire.shape[1]), y_wire.dtype)
-                      if dropless else jnp.zeros(
-                          (t * topk, y_wire.shape[1]), y_wire.dtype))
+        return_buf = (jax.lax.empty(
+            (t * topk,
+             y_wire.shape[1]), y_wire.dtype) if dropless else jnp.zeros(
+                 (t * topk, y_wire.shape[1]), y_wire.dtype))
         back_wire = jax.lax.ragged_all_to_all(
             y_wire,
             return_buf,
