@@ -1465,16 +1465,23 @@ class DPScheduler(SchedulerInterface):
         self,
         rank_stats_list: List[Optional[SchedulerStats]],
     ) -> Optional[PerfStats]:
-        """Combine per-rank PerfStats across DP ranks.
+        """Combine per-rank PerfStats for Pure Model DP (`dp_size == model_dp_size`).
 
-        Each rank's ModelMetrics divides by parallel_config.tensor_parallel_size,
-        which under Attention DP stays at the full per-replica chip count (while
-        data_parallel_size is reset to 1). We therefore sum across all ranks and
-        divide by `self.model_dp_size` (data_parallelism) rather than
-        `self.dp_size` (total_dp_size) so Attention DP does not double-divide by
-        `attn_dp * attn_dp_expert`. Ranks with `perf_stats is None` (e.g. idle
-        ranks) contribute 0 to the replica average, matching `avg_kv_cache_usage`.
+        Under Pure Model DP (`attn_dp == 1`), each rank owns distinct `tp_size`
+        chips reading its own weights, so `sum(ranks) // self.dp_size` is exact
+        for both FLOPs and weight/KV read/write bytes (idle ranks with
+        `perf_stats=None` contribute 0, matching `avg_kv_cache_usage`).
+
+        Under Attention DP (`self.dp_size != self.model_dp_size`, i.e.,
+        `attn_dp > 1`), ranks share the same weights across the same chips, and
+        vLLM's `ModelMetrics` includes constant model-weight read bytes
+        (`W / tp_size`) in every rank's `num_read_bytes_per_gpu`. Summing across
+        Attention DP ranks would overcount HBM weight reads by `attn_dp`x, while
+        dividing by `total_dp_size` would undercount FLOPs by `attn_dp`x. Return
+        `None` so downstream MFU/MBU metrics stay absent rather than misleading.
         """
+        if self.dp_size <= 0 or self.dp_size != self.model_dp_size:
+            return None
         total_flops_per_gpu = 0
         total_read_bytes_per_gpu = 0
         total_write_bytes_per_gpu = 0
@@ -1487,14 +1494,12 @@ class DPScheduler(SchedulerInterface):
                 total_write_bytes_per_gpu += (
                     rank_stats.perf_stats.num_write_bytes_per_gpu)
                 has_perf_stats = True
-        if not has_perf_stats or self.model_dp_size <= 0:
+        if not has_perf_stats:
             return None
         return PerfStats(
-            num_flops_per_gpu=total_flops_per_gpu // self.model_dp_size,
-            num_read_bytes_per_gpu=(total_read_bytes_per_gpu //
-                                    self.model_dp_size),
-            num_write_bytes_per_gpu=(total_write_bytes_per_gpu //
-                                     self.model_dp_size),
+            num_flops_per_gpu=total_flops_per_gpu // self.dp_size,
+            num_read_bytes_per_gpu=total_read_bytes_per_gpu // self.dp_size,
+            num_write_bytes_per_gpu=total_write_bytes_per_gpu // self.dp_size,
         )
 
     def _combine_scheduler_stats(

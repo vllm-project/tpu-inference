@@ -1637,8 +1637,9 @@ class TestDPScheduler:
         assert combined_none.perf_stats is None
 
         # Attention DP (data_parallelism=1, attn_dp=2, total_dp_size=2):
-        # each rank already divides by full chip count, so sum without
-        # double-dividing by attn_dp.
+        # per-rank ModelMetrics includes constant model-weight read bytes, so
+        # _combine_perf_stats() omits perf_stats (returns None) rather than
+        # overcounting HBM weight reads by attn_dp.
         mock_vllm_config.sharding_config.total_dp_size = 2
         mock_vllm_config.sharding_config.model_dp_size = 1
         attn_dp_scheduler = self._create_scheduler(
@@ -1646,13 +1647,15 @@ class TestDPScheduler:
             mock_kv_cache_config,
             mock_structured_output_manager,
             collect_stats=True)
+        assert attn_dp_scheduler._combine_perf_stats([stats_0,
+                                                      stats_1]) is None
         combined_attn_dp = attn_dp_scheduler._combine_scheduler_stats(
             [stats_0, stats_1])
-        assert combined_attn_dp.perf_stats == PerfStats(
-            num_flops_per_gpu=1000,
-            num_read_bytes_per_gpu=120,
-            num_write_bytes_per_gpu=60,
-        )
+        assert combined_attn_dp.perf_stats is None
+        attn_dp_scheduler._send_command = MagicMock()
+        attn_dp_scheduler._get_result = MagicMock(
+            side_effect=[stats_0, stats_1])
+        assert attn_dp_scheduler.make_stats().perf_stats is None
 
     def test_combine_scheduler_stats_preemptions_and_iteration_records(
             self, mock_vllm_config, mock_kv_cache_config,
