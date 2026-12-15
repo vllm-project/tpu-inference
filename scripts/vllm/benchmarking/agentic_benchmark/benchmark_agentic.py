@@ -188,6 +188,54 @@ def load_trace(path: str) -> list[list[dict[str, Any]]]:
     return [groups[k] for k in sorted(groups)]
 
 
+def extract_cached_tokens(usage: dict[str, Any] | None) -> int | None:
+    """Extracts validated cached prompt tokens from a server usage payload."""
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("prompt_tokens_details")
+    if not isinstance(details, dict):
+        return None
+    cached = details.get("cached_tokens")
+    if isinstance(cached, bool) or not isinstance(cached, int) or cached < 0:
+        return None
+    prompt_tokens = usage.get("prompt_tokens")
+    if (isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool)
+            and cached > prompt_tokens):
+        return None
+    return cached
+
+
+def format_prefix_cache_hit_rate(stats: list[dict[str, Any]]) -> str:
+    """Formats token-weighted prefix cache hit rate from server-reported counts."""
+    if not stats:
+        return "N/A"
+    total_all_prompt = sum(
+        p for s in stats
+        for p in (s.get("input_history_tokens"), )
+        if isinstance(p, int) and not isinstance(p, bool) and p > 0)
+    if total_all_prompt <= 0:
+        return "N/A"
+    valid_turns = [
+        (cached, prompt) for s in stats
+        for cached, prompt in ((s.get("cached_tokens"),
+                                s.get("input_history_tokens")), )
+        if (isinstance(cached, int) and not isinstance(cached, bool)
+            and isinstance(prompt, int) and not isinstance(prompt, bool)
+            and 0 <= cached <= prompt and prompt > 0)
+    ]
+    if not valid_turns:
+        return ("not reported by server "
+                "(start vLLM with --enable-prompt-tokens-details)")
+    total_cached = sum(c for c, _ in valid_turns)
+    total_prompt = sum(p for _, p in valid_turns)
+    ratio = (total_cached / total_prompt) * 100.0
+    if len(valid_turns) < len(stats):
+        return (f"{total_cached:,}/{total_prompt:,} tokens "
+                f"({ratio:.2f}%; measured on {len(valid_turns)}/{len(stats)} "
+                "turns)")
+    return f"{total_cached:,}/{total_prompt:,} tokens ({ratio:.2f}%)"
+
+
 def record_response_turn(stat: dict[str, Any],
                          args: argparse.Namespace) -> None:
     """Saves individual turn responses to a JSONL and text file if requested."""
@@ -207,6 +255,7 @@ def record_response_turn(stat: dict[str, Any],
             "num_turns": stat.get("num_turns"),
             "output_tokens": stat.get("output_tokens"),
             "input_history_tokens": stat.get("input_history_tokens"),
+            "cached_tokens": stat.get("cached_tokens"),
             "success": stat.get("success"),
             "response_text": stat.get("response_text", ""),
         }
@@ -347,6 +396,8 @@ def save_trajectory_metrics(
                     stat.get("output_tokens"),
                     "input_history_tokens":
                     stat.get("input_history_tokens"),
+                    "cached_tokens":
+                    stat.get("cached_tokens"),
                     "success":
                     stat.get("success"),
                 }
@@ -481,6 +532,7 @@ async def run_grpo_stream(
 
             prompt_tokens = usage["prompt_tokens"]
             assistant_tokens = usage["completion_tokens"]
+            cached_tokens = extract_cached_tokens(usage)
 
             if ttft is None:
                 ttft = total_time_ms
@@ -510,6 +562,7 @@ async def run_grpo_stream(
                 "total_time_ms": round(total_time_ms, 2),
                 "output_tokens": assistant_tokens,
                 "input_history_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
                 "success": True,
                 "response_text": assistant_response,
             }
@@ -577,6 +630,8 @@ async def run_grpo_stream(
                 0,
                 "input_history_tokens":
                 0,
+                "cached_tokens":
+                None,
                 "success":
                 False,
                 "error":
@@ -737,11 +792,14 @@ def print_report(
     print(f"Output Tokens / sec:       {output_tokens_per_sec:.2f}")
     print(f"Total Tokens / sec:        {total_tokens_per_sec:.2f}")
 
-    # Divide Turn 1 TTFT into "Prefill/Miss" vs "Cached/Hit" streams
-    turn1_miss_ttft = []
-    turn1_hit_ttft = []
+    # Split Turn 1 TTFT into slowest vs. rest of each group (order-based only;
+    # actual prefix cache hit rates come from server-reported cached_tokens).
+    turn1_slowest_ttft = []
+    turn1_rest_ttft = []
     subsequent_ttft = []
     all_tpot = []
+    turn1_stats: list[dict[str, Any]] = []
+    subsequent_stats: list[dict[str, Any]] = []
 
     groups_turn1: dict[int, list[dict[str, Any]]] = {}
     for stat in all_stats:
@@ -749,20 +807,22 @@ def print_report(
             continue
         all_tpot.append(stat["tpot_ms"])
         if stat["turn"] == 1:
+            turn1_stats.append(stat)
             g_idx = stat["group_idx"]
             if g_idx not in groups_turn1:
                 groups_turn1[g_idx] = []
             groups_turn1[g_idx].append(stat)
         else:
+            subsequent_stats.append(stat)
             subsequent_ttft.append(stat["ttft_ms"])
 
     for g_idx, stats in groups_turn1.items():
         if not stats:
             continue
         sorted_stats = sorted(stats, key=lambda x: x["ttft_ms"], reverse=True)
-        turn1_miss_ttft.append(sorted_stats[0]["ttft_ms"])
+        turn1_slowest_ttft.append(sorted_stats[0]["ttft_ms"])
         for rem in sorted_stats[1:]:
-            turn1_hit_ttft.append(rem["ttft_ms"])
+            turn1_rest_ttft.append(rem["ttft_ms"])
 
     print("-" * 80)
     print("LATENCY METRICS")
@@ -779,26 +839,18 @@ def print_report(
         print(f"{label:<30} Avg: {avg:8.2f}ms | p50: {p50:8.2f}ms | "
               f"p90: {p90:8.2f}ms | p99: {p99:8.2f}ms")
 
-    print_latency_row("Turn 1 - Cache Miss (Prefill)", turn1_miss_ttft)
-    print_latency_row("Turn 1 - Cache Hit (Cached)", turn1_hit_ttft)
+    print_latency_row("Turn 1 - Slowest in Group", turn1_slowest_ttft)
+    print_latency_row("Turn 1 - Rest of Group", turn1_rest_ttft)
     print_latency_row("Turns 2+ - TTFT (Multi-turn)", subsequent_ttft)
     print_latency_row("TPOT (Time per Output Token)", all_tpot)
 
-    # Prefix Cache Hit Ratio Analysis
-    total_turn1 = len(turn1_miss_ttft) + len(turn1_hit_ttft)
-    if total_turn1 > 0:
-        hit_ratio = (len(turn1_hit_ttft) / total_turn1) * 100.0
-        print(
-            f"\nTurn 1 Prefix Cache Hits:  {len(turn1_hit_ttft)}/{total_turn1} ({hit_ratio:.2f}%)"
-        )
-        if turn1_miss_ttft:
-            miss_avg = sum(turn1_miss_ttft) / len(turn1_miss_ttft)
-            hit_avg = sum(turn1_hit_ttft) / len(
-                turn1_hit_ttft) if turn1_hit_ttft else 0
-            speedup = miss_avg / hit_avg if hit_avg > 0 else 1.0
-            print(
-                f"Prefix Cache Speedup:      {speedup:.2f}x faster TTFT on hits!"
-            )
+    # Prefix Cache Hit Ratio Analysis (from usage.prompt_tokens_details)
+    if turn1_stats or subsequent_stats:
+        print(f"\nTurn 1 Prefix Cache Hits:   "
+              f"{format_prefix_cache_hit_rate(turn1_stats)}")
+        if subsequent_stats:
+            print(f"Turns 2+ Prefix Cache Hits: "
+                  f"{format_prefix_cache_hit_rate(subsequent_stats)}")
     print("=" * 80 + "\n")
 
 
