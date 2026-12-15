@@ -36,7 +36,7 @@ from tpu_inference.utils import align_to, get_mesh_shape_product
 
 logger = init_logger(__name__)
 
-# Matches TPU v7/v8 bf16 sublane tiling (16 rows) so gmm_v2 avoids an extra
+# Matches TPU bf16 sublane tiling (16 rows) so gmm_v2 avoids an extra
 # HBM pad copy on the receive buffer.
 _ROW_ALIGN = 16
 # Above 2,048 rows, the inverse permutation scatter costs more than two sorts.
@@ -287,11 +287,11 @@ def fused_moe_ragged_a2a(
 ) -> jax.Array:
     """Expert parallel MoE using `jax.lax.ragged_all_to_all` dispatch/return."""
     num_tokens, hidden = hidden_states.shape
-    num_experts = gating_output.shape[1]
-    if gating_output.shape != (num_tokens, num_experts):
+    if gating_output.ndim != 2 or gating_output.shape[0] != num_tokens:
         raise ValueError(
-            f"gating_output shape {gating_output.shape} does not match "
+            f"gating_output shape {gating_output.shape} must be 2D and match "
             f"hidden_states rows {num_tokens}.")
+    num_experts = gating_output.shape[1]
     if keep_token_sharding and (num_tokens % get_mesh_shape_product(
             mesh, ShardingAxisName.EXPERT_DATA)):
         keep_token_sharding = False
