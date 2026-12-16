@@ -37,7 +37,7 @@ from vllm.v1.core.sched.request_queue import (SchedulingPolicy,
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.metrics.perf import PerfStats
+from vllm.v1.metrics.perf import DebugPerfStats, PerfStats
 from vllm.v1.metrics.stats import (PrefixCacheStats, SchedulerIterationDetails,
                                    SchedulerStats)
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
@@ -195,6 +195,7 @@ class TestDPScheduler:
         config = MagicMock(spec=VllmConfig)
         config.sharding_config = MagicMock()
         config.sharding_config.total_dp_size = 2
+        config.sharding_config.model_dp_size = 2
         config.scheduler_config = MagicMock()
         config.scheduler_config._original_scheduler_cls = Scheduler
         config.scheduler_config.max_num_seqs = 8
@@ -816,6 +817,7 @@ class TestDPScheduler:
             dp_size = rng.choice([2, 3, 4, 8])
             scale = rng.choice([2, 8, 1000])  # small scales tie often
             mock_vllm_config.sharding_config.total_dp_size = dp_size
+            mock_vllm_config.sharding_config.model_dp_size = dp_size
             running, waiting = _random_rank_loads(rng, dp_size, scale)
             stock_ranks = _FakeRanks(copy.deepcopy(running),
                                      copy.deepcopy(waiting))
@@ -855,6 +857,7 @@ class TestDPScheduler:
         the ranks, as when routed one at a time."""
         mock_vllm_config.kv_transfer_config = None
         mock_vllm_config.sharding_config.total_dp_size = 4
+        mock_vllm_config.sharding_config.model_dp_size = 4
         ranks = _FakeRanks([[] for _ in range(4)], [[] for _ in range(4)])
         scheduler = self._create_routing_scheduler(
             mock_vllm_config, mock_kv_cache_config,
@@ -877,6 +880,7 @@ class TestDPScheduler:
         dp_size = 4
         mock_vllm_config.kv_transfer_config = None
         mock_vllm_config.sharding_config.total_dp_size = dp_size
+        mock_vllm_config.sharding_config.model_dp_size = dp_size
         ranks = _FakeRanks([[] for _ in range(dp_size)],
                            [[] for _ in range(dp_size)])
         scheduler = self._create_routing_scheduler(
@@ -1657,6 +1661,75 @@ class TestDPScheduler:
             side_effect=[stats_0, stats_1])
         assert attn_dp_scheduler.make_stats().perf_stats is None
 
+    def test_combine_scheduler_stats_perf_stats_debug_stats_and_logging(
+            self, mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager, monkeypatch):
+        """Test debug_stats aggregation works with PerfMetricsLogging under VLLM_DEBUG_MFU_METRICS=1."""
+        import vllm.envs as vllm_envs
+        from vllm.v1.metrics.perf import PerfMetricsLogging
+
+        mock_vllm_config.sharding_config.total_dp_size = 2
+        mock_vllm_config.sharding_config.model_dp_size = 2
+        mock_vllm_config.parallel_config = MagicMock(pipeline_parallel_size=1)
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager,
+                                           collect_stats=True)
+
+        ds_0 = DebugPerfStats(
+            calc_duration=0.002,
+            num_prefill_requests=1,
+            num_decode_requests=3,
+            context_breakdown={"prefill_num_tokens": 16, "decode_num_tokens": 3},
+            num_flops_per_gpu_breakdown={"attn.qk": 400, "ffn.up": 200},
+            num_read_bytes_per_gpu_breakdown={"attn.kv": 80},
+            num_write_bytes_per_gpu_breakdown={"attn.kv": 40},
+        )
+        ds_1 = DebugPerfStats(
+            calc_duration=0.003,
+            num_prefill_requests=2,
+            num_decode_requests=1,
+            context_breakdown={"prefill_num_tokens": 24, "decode_num_tokens": 1},
+            num_flops_per_gpu_breakdown={"attn.qk": 200, "ffn.up": 200},
+            num_read_bytes_per_gpu_breakdown={"attn.kv": 40},
+            num_write_bytes_per_gpu_breakdown={"attn.kv": 20},
+        )
+        stats_0 = SchedulerStats(
+            num_running_reqs=4,
+            kv_cache_usage=0.4,
+            perf_stats=PerfStats(600, 80, 40, debug_stats=ds_0),
+        )
+        stats_1 = SchedulerStats(
+            num_running_reqs=3,
+            kv_cache_usage=0.2,
+            perf_stats=PerfStats(400, 40, 20, debug_stats=ds_1),
+        )
+        combined = scheduler._combine_scheduler_stats([stats_0, stats_1])
+        assert combined.perf_stats is not None
+        assert combined.perf_stats.debug_stats == DebugPerfStats(
+            calc_duration=pytest.approx(0.005),
+            num_prefill_requests=3,
+            num_decode_requests=4,
+            context_breakdown={"prefill_num_tokens": 40, "decode_num_tokens": 4},
+            num_flops_per_gpu_breakdown={"attn.qk": 300, "ffn.up": 200},
+            num_read_bytes_per_gpu_breakdown={"attn.kv": 60},
+            num_write_bytes_per_gpu_breakdown={"attn.kv": 30},
+        )
+
+        # Must not hit AssertionError in PerfMetricsLogging.observe() when
+        # VLLM_DEBUG_MFU_METRICS=True.
+        monkeypatch.setattr(vllm_envs, "VLLM_DEBUG_MFU_METRICS", True)
+        perf_logger = PerfMetricsLogging(mock_vllm_config)
+        assert perf_logger.debug_logging is not None
+        perf_logger.observe(combined.perf_stats)
+        assert perf_logger.total_num_flops_per_gpu == 500
+        assert perf_logger.debug_logging.total_num_prefill_requests == 3
+        assert perf_logger.debug_logging.total_num_decode_requests == 4
+        assert perf_logger.debug_logging.total_num_flops_per_gpu_breakdown == {
+            "attn.qk": 300,
+            "ffn.up": 200,
+        }
+
     def test_combine_scheduler_stats_preemptions_and_iteration_records(
             self, mock_vllm_config, mock_kv_cache_config,
             mock_structured_output_manager):
@@ -2247,7 +2320,8 @@ class TestDPScheduler:
         moe_layer_names = ["model.layers.0.mlp.experts"]
 
         vllm_config = types.SimpleNamespace(
-            sharding_config=types.SimpleNamespace(total_dp_size=2),
+            sharding_config=types.SimpleNamespace(total_dp_size=2,
+                                                  model_dp_size=2),
             scheduler_config=types.SimpleNamespace(
                 _original_scheduler_cls=Scheduler,
                 max_num_seqs=8,
@@ -2425,7 +2499,8 @@ class TestDPScheduler:
 
         unpicklable_attn = threading.Lock()
         vllm_config = types.SimpleNamespace(
-            sharding_config=types.SimpleNamespace(total_dp_size=2),
+            sharding_config=types.SimpleNamespace(total_dp_size=2,
+                                                  model_dp_size=2),
             scheduler_config=types.SimpleNamespace(
                 _original_scheduler_cls=Scheduler,
                 max_num_seqs=8,

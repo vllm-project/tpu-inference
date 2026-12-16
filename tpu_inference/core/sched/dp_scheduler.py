@@ -43,7 +43,7 @@ from vllm.v1.core.sched.output import (CachedRequestData, GrammarOutput,
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.metrics.perf import PerfStats
+from vllm.v1.metrics.perf import DebugPerfStats, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -595,11 +595,7 @@ class DPScheduler(SchedulerInterface):
 
         # DP state
         self.dp_size = vllm_config.sharding_config.total_dp_size
-        raw_model_dp = getattr(vllm_config.sharding_config, "model_dp_size",
-                               None)
-        self.model_dp_size = (raw_model_dp if isinstance(raw_model_dp, int)
-                              and not isinstance(raw_model_dp, bool) else
-                              self.dp_size)
+        self.model_dp_size = vllm_config.sharding_config.model_dp_size
         self.assigned_dp_rank: Dict[str, int] = {}  # req_id -> dp_rank
         self.cached_schedulers_output = deque()
         self._create_per_rank_configs(kv_cache_config)
@@ -1486,20 +1482,66 @@ class DPScheduler(SchedulerInterface):
         total_read_bytes_per_gpu = 0
         total_write_bytes_per_gpu = 0
         has_perf_stats = False
+        has_debug_stats = False
+        total_calc_duration = 0.0
+        total_prefill_reqs = 0
+        total_decode_reqs = 0
+        total_ctx_breakdown: Dict[str, int] = {}
+        total_flops_breakdown: Dict[str, int] = {}
+        total_read_breakdown: Dict[str, int] = {}
+        total_write_breakdown: Dict[str, int] = {}
         for rank_stats in rank_stats_list:
             if rank_stats is not None and rank_stats.perf_stats is not None:
-                total_flops_per_gpu += rank_stats.perf_stats.num_flops_per_gpu
-                total_read_bytes_per_gpu += (
-                    rank_stats.perf_stats.num_read_bytes_per_gpu)
-                total_write_bytes_per_gpu += (
-                    rank_stats.perf_stats.num_write_bytes_per_gpu)
+                ps = rank_stats.perf_stats
+                total_flops_per_gpu += ps.num_flops_per_gpu
+                total_read_bytes_per_gpu += ps.num_read_bytes_per_gpu
+                total_write_bytes_per_gpu += ps.num_write_bytes_per_gpu
                 has_perf_stats = True
+                if ps.debug_stats is not None:
+                    ds = ps.debug_stats
+                    has_debug_stats = True
+                    total_calc_duration += ds.calc_duration
+                    total_prefill_reqs += ds.num_prefill_requests
+                    total_decode_reqs += ds.num_decode_requests
+                    for dst, src in (
+                        (total_ctx_breakdown, ds.context_breakdown),
+                        (total_flops_breakdown,
+                         ds.num_flops_per_gpu_breakdown),
+                        (total_read_breakdown,
+                         ds.num_read_bytes_per_gpu_breakdown),
+                        (total_write_breakdown,
+                         ds.num_write_bytes_per_gpu_breakdown),
+                    ):
+                        if src:
+                            for k, v in src.items():
+                                dst[k] = dst.get(k, 0) + v
         if not has_perf_stats:
             return None
+        combined_debug_stats: Optional[DebugPerfStats] = None
+        if has_debug_stats:
+            combined_debug_stats = DebugPerfStats(
+                calc_duration=total_calc_duration,
+                num_prefill_requests=total_prefill_reqs,
+                num_decode_requests=total_decode_reqs,
+                context_breakdown=total_ctx_breakdown,
+                num_flops_per_gpu_breakdown={
+                    k: v // self.dp_size
+                    for k, v in total_flops_breakdown.items()
+                },
+                num_read_bytes_per_gpu_breakdown={
+                    k: v // self.dp_size
+                    for k, v in total_read_breakdown.items()
+                },
+                num_write_bytes_per_gpu_breakdown={
+                    k: v // self.dp_size
+                    for k, v in total_write_breakdown.items()
+                },
+            )
         return PerfStats(
             num_flops_per_gpu=total_flops_per_gpu // self.dp_size,
             num_read_bytes_per_gpu=total_read_bytes_per_gpu // self.dp_size,
             num_write_bytes_per_gpu=total_write_bytes_per_gpu // self.dp_size,
+            debug_stats=combined_debug_stats,
         )
 
     def _combine_scheduler_stats(
