@@ -1640,12 +1640,12 @@ class TestDPScheduler:
         combined_none = scheduler._combine_scheduler_stats([idle, idle])
         assert combined_none.perf_stats is None
 
-        # Attention DP (data_parallelism=1, attn_dp=2, total_dp_size=2):
-        # per-rank ModelMetrics includes constant model-weight read bytes, so
-        # _combine_perf_stats() omits perf_stats (returns None) rather than
-        # overcounting HBM weight reads by attn_dp.
+        # Attention DP without per-step rank_outputs (or with MFU disabled):
+        # _combine_perf_stats() returns None rather than overcounting HBM
+        # weight reads across Attention DP ranks.
         mock_vllm_config.sharding_config.total_dp_size = 2
         mock_vllm_config.sharding_config.model_dp_size = 1
+        mock_vllm_config.observability_config.enable_mfu_metrics = False
         attn_dp_scheduler = self._create_scheduler(
             mock_vllm_config,
             mock_kv_cache_config,
@@ -2913,6 +2913,309 @@ class TestMergePackedLogprobs:
             np.testing.assert_array_equal(sliced.logprob_token_ids[:, 0], rows)
             np.testing.assert_allclose(sliced.logprobs[:, 0],
                                        np.array(rows, np.float32) / 10)
+
+
+class TestAttentionDPPerfStats:
+    """Tests exact Attention DP PerfStats in DPScheduler using unmodified vLLM."""
+
+    @staticmethod
+    def _make_config(
+        *,
+        tp_total: int = 4,
+        total_dp_size: int = 2,
+        model_dp_size: int = 1,
+        expert_size: int = 1,
+        attn_dp_expert_size: int = 1,
+        enable_ep: bool = False,
+        num_experts: int = 0,
+        num_experts_per_tok: int = 0,
+    ):
+        from types import SimpleNamespace
+        import torch
+        from transformers import PretrainedConfig
+        from vllm.config import ParallelConfig
+
+        hf_kwargs = dict(
+            architectures=["Qwen3ForCausalLM"],
+            model_type="qwen3",
+            hidden_size=1024,
+            intermediate_size=3072,
+            num_hidden_layers=28,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            head_dim=128,
+            vocab_size=151936,
+            max_position_embeddings=32768,
+        )
+        if num_experts > 0:
+            hf_kwargs.update(
+                num_experts=num_experts,
+                num_experts_per_tok=num_experts_per_tok,
+                moe_intermediate_size=1024,
+                decoder_sparse_step=1,
+            )
+        hf_config = PretrainedConfig(**hf_kwargs)
+        model_config = SimpleNamespace(
+            hf_config=hf_config,
+            hf_text_config=hf_config,
+            dtype=torch.bfloat16,
+            quantization=None,
+            max_model_len=4096,
+            get_head_size=lambda: 128,
+            get_hidden_size=lambda: 1024,
+            get_total_num_kv_heads=lambda: 8,
+            get_vocab_size=lambda: 151936,
+            get_num_experts=lambda: num_experts,
+            get_num_experts_per_tok=lambda: num_experts_per_tok,
+            get_sliding_window=lambda: None,
+            is_deepseek_mla=False,
+        )
+        sharding_config = SimpleNamespace(
+            total_dp_size=total_dp_size,
+            model_dp_size=model_dp_size,
+            attn_dp_size=total_dp_size // max(1, model_dp_size * attn_dp_expert_size),
+            attn_dp_expert_size=attn_dp_expert_size,
+            expert_size=expert_size,
+            tp_size=tp_total // max(1, total_dp_size // model_dp_size),
+        )
+        parallel_config = ParallelConfig(
+            pipeline_parallel_size=1,
+            tensor_parallel_size=tp_total,
+            data_parallel_size=1,
+            enable_expert_parallel=enable_ep,
+        )
+        cfg = MagicMock()
+        cfg.model_config = model_config
+        cfg.cache_config = SimpleNamespace(
+            cache_dtype="auto",
+            block_size=16,
+            enable_prefix_caching=False,
+            prefix_caching_hash_algo="sha256",
+            mamba_num_blocks=None,
+        )
+        cfg.compilation_config = SimpleNamespace(static_forward_context={})
+        cfg.device_config = SimpleNamespace(slice=None)
+        cfg.parallel_config = parallel_config
+        cfg.sharding_config = sharding_config
+        cfg.observability_config = SimpleNamespace(enable_mfu_metrics=True)
+        cfg.scheduler_config = SimpleNamespace(
+            _original_scheduler_cls=Scheduler,
+            max_num_seqs=32,
+            max_num_batched_tokens=2048,
+            async_scheduling=False,
+            is_multimodal_model=False,
+        )
+        cfg.speculative_config = None
+        cfg.quant_config = None
+        return cfg
+
+    @staticmethod
+    def _make_rank_output(
+        *,
+        prefills: list[tuple[str, int, int]] = (),
+        decodes: list[tuple[str, int, int]] = (),
+    ) -> SchedulerOutput:
+        from types import SimpleNamespace
+        new_reqs = [
+            SimpleNamespace(req_id=rid, num_computed_tokens=computed)
+            for rid, _, computed in prefills
+        ]
+        cached_req_ids = [rid for rid, _, _ in decodes]
+        cached_computed = [computed for _, _, computed in decodes]
+        num_scheduled = {rid: ntok for rid, ntok, _ in prefills}
+        for rid, ntok, _ in decodes:
+            num_scheduled[rid] = ntok
+        cached = CachedRequestData(
+            req_ids=cached_req_ids,
+            new_token_ids=[],
+            new_block_ids=[],
+            num_computed_tokens=cached_computed,
+            num_output_tokens=[1] * len(decodes),
+        )
+        return SimpleNamespace(
+            scheduled_new_reqs=new_reqs,
+            scheduled_cached_reqs=cached,
+            num_scheduled_tokens=num_scheduled,
+            total_num_scheduled_tokens=sum(num_scheduled.values()),
+        )
+
+    def _create_scheduler(self, vllm_cfg):
+        kv_cfg = MagicMock(spec=KVCacheConfig)
+        kv_cfg.num_blocks = 100
+        kv_cfg.kv_cache_groups = []
+        mock_ctx = _make_mock_mp_context()
+        with patch("tpu_inference.core.sched.dp_scheduler._scheduler_worker_process"), \
+             patch("multiprocessing.get_context", return_value=mock_ctx), \
+             patch("atexit.register"):
+            return DPScheduler(
+                vllm_config=vllm_cfg,
+                kv_cache_config=kv_cfg,
+                structured_output_manager=MagicMock(),
+                block_size=16,
+                collect_stats=True,
+            )
+
+    def test_dense_attention_dp_exact_vs_naive(self):
+        from vllm.v1.metrics.perf import ExecutionContext, ModelMetrics
+        vllm_cfg = self._make_config(tp_total=4, total_dp_size=2, model_dp_size=1)
+        sched = self._create_scheduler(vllm_cfg)
+        assert sched._attn_dp_perf_metrics is not None
+
+        out0 = self._make_rank_output(
+            decodes=[(f"r0_{i}", 1, 47) for i in range(8)])
+        out1 = self._make_rank_output(
+            decodes=[(f"r1_{i}", 1, 47) for i in range(8)])
+        stats = [SchedulerStats(num_running_reqs=8, kv_cache_usage=0.2)] * 2
+        combined = sched._combine_scheduler_stats(stats,
+                                                  rank_outputs=[out0, out1])
+        assert combined.perf_stats is not None
+
+        # Reference ground truth via unmodified ModelMetrics.
+        mm = ModelMetrics(vllm_cfg)
+        ctx0 = ExecutionContext()
+        ctx1 = ExecutionContext()
+        ctx_merged = ExecutionContext()
+        for _ in range(8):
+            ctx0.add(1, 48, False)
+            ctx1.add(1, 48, False)
+            ctx_merged.add(1, 48, False)
+            ctx_merged.add(1, 48, False)
+        exp_f = exp_r = exp_w = 0
+        for m in mm.metrics:
+            if m.component_type() == "attn":
+                exp_f += m.get_num_flops(ctx0, True) + m.get_num_flops(ctx1, True)
+                exp_r += m.get_read_bytes(ctx0, True) + m.get_read_bytes(ctx1, True)
+                exp_w += m.get_write_bytes(ctx0, True) + m.get_write_bytes(ctx1, True)
+            else:
+                exp_f += m.get_num_flops(ctx_merged, True)
+                exp_r += m.get_read_bytes(ctx_merged, True)
+                exp_w += m.get_write_bytes(ctx_merged, True)
+
+        assert combined.perf_stats == PerfStats(exp_f, exp_r, exp_w)
+        # Strictly avoids naive sum // model_dp weight overcounting.
+        naive_read = mm.get_read_bytes(ctx0, True) + mm.get_read_bytes(ctx1, True)
+        assert combined.perf_stats.num_read_bytes_per_gpu < naive_read
+        # Without rank_outputs (e.g. make_stats()), returns None cleanly.
+        assert sched._combine_perf_stats(stats) is None
+
+    def test_attention_dp_debug_stats_with_perf_logging(self, monkeypatch):
+        import vllm.envs as vllm_envs
+        from vllm.v1.metrics.perf import PerfMetricsLogging
+
+        vllm_cfg = self._make_config(tp_total=4, total_dp_size=2, model_dp_size=1)
+        sched = self._create_scheduler(vllm_cfg)
+        out0 = self._make_rank_output(decodes=[("r0", 1, 47)])
+        out1 = self._make_rank_output(decodes=[("r1", 1, 47)])
+        stats = [SchedulerStats(num_running_reqs=1, kv_cache_usage=0.1)] * 2
+
+        monkeypatch.setattr(vllm_envs, "VLLM_DEBUG_MFU_METRICS", True)
+        combined = sched._combine_scheduler_stats(stats,
+                                                  rank_outputs=[out0, out1])
+        assert combined.perf_stats is not None
+        assert combined.perf_stats.debug_stats is not None
+        perf_logger = PerfMetricsLogging(vllm_cfg)
+        perf_logger.observe(combined.perf_stats)
+        assert perf_logger.debug_logging.total_num_decode_requests == 2
+        assert sum(
+            perf_logger.debug_logging.total_num_flops_per_gpu_breakdown.values()
+        ) == combined.perf_stats.num_flops_per_gpu
+
+    def test_attention_dp_uneven_loads_and_all_idle(self):
+        from vllm.v1.metrics.perf import ExecutionContext, ModelMetrics
+        vllm_cfg = self._make_config(tp_total=4, total_dp_size=2, model_dp_size=1)
+        sched = self._create_scheduler(vllm_cfg)
+
+        mixed_r0 = self._make_rank_output(
+            prefills=[("p0", 16, 0)],
+            decodes=[("d0", 1, 47)],
+        )
+        idle_r1 = self._make_rank_output()
+        stats = [
+            SchedulerStats(num_running_reqs=2, kv_cache_usage=0.2),
+            SchedulerStats(num_running_reqs=0, kv_cache_usage=0.0),
+        ]
+        res = sched._combine_scheduler_stats(stats,
+                                             rank_outputs=[mixed_r0, idle_r1])
+        mm = ModelMetrics(vllm_cfg)
+        ctx0 = ExecutionContext()
+        ctx0.add(16, 16, True)
+        ctx0.add(1, 48, False)
+        empty = ExecutionContext()
+        exp_f = exp_r = exp_w = 0
+        for m in mm.metrics:
+            ctxs = (ctx0, empty) if m.component_type() == "attn" else (ctx0, )
+            for c in ctxs:
+                exp_f += m.get_num_flops(c, True)
+                exp_r += m.get_read_bytes(c, True)
+                exp_w += m.get_write_bytes(c, True)
+        assert res.perf_stats == PerfStats(exp_f, exp_r, exp_w)
+
+        # All ranks idle -> None.
+        res_idle = sched._combine_scheduler_stats(
+            stats, rank_outputs=[idle_r1, idle_r1])
+        assert res_idle.perf_stats is None
+
+    def test_hybrid_model_dp_and_attention_dp(self):
+        # model_dp=2, attn_dp=2 -> total_dp=4 (replica 0: ranks 0-1, replica 1: ranks 2-3).
+        vllm_cfg = self._make_config(tp_total=4, total_dp_size=4, model_dp_size=2)
+        sched = self._create_scheduler(vllm_cfg)
+        assert sched._attn_dp_perf_metrics is not None
+
+        active = self._make_rank_output(decodes=[("d", 1, 31)])
+        idle = self._make_rank_output()
+        stats = [SchedulerStats(num_running_reqs=1, kv_cache_usage=0.1)] * 4
+
+        both_active = sched._combine_scheduler_stats(
+            stats, rank_outputs=[active, active, active, active]).perf_stats
+        one_replica_idle = sched._combine_scheduler_stats(
+            stats, rank_outputs=[active, active, idle, idle]).perf_stats
+        assert both_active is not None
+        assert one_replica_idle is not None
+        assert one_replica_idle.num_flops_per_gpu == both_active.num_flops_per_gpu // 2
+        assert one_replica_idle.num_read_bytes_per_gpu == both_active.num_read_bytes_per_gpu // 2
+        assert one_replica_idle.num_write_bytes_per_gpu == both_active.num_write_bytes_per_gpu // 2
+
+    @pytest.mark.parametrize("ep_kwargs", [
+        dict(expert_size=2),
+        dict(attn_dp_expert_size=2),
+        dict(enable_ep=True),
+    ])
+    def test_attention_dp_moe_ep_guarded_returns_none(self, ep_kwargs):
+        vllm_cfg = self._make_config(
+            tp_total=4,
+            total_dp_size=2,
+            model_dp_size=1,
+            num_experts=8,
+            num_experts_per_tok=2,
+            **ep_kwargs,
+        )
+        sched = self._create_scheduler(vllm_cfg)
+        assert sched._attn_dp_perf_metrics is None
+        out = self._make_rank_output(decodes=[("d", 1, 31)])
+        stats = [SchedulerStats(num_running_reqs=1, kv_cache_usage=0.1)] * 2
+        assert sched._combine_scheduler_stats(
+            stats, rank_outputs=[out, out]).perf_stats is None
+
+    def test_attention_dp_pure_tp_moe_supported(self):
+        vllm_cfg = self._make_config(
+            tp_total=4,
+            total_dp_size=2,
+            model_dp_size=1,
+            expert_size=1,
+            attn_dp_expert_size=1,
+            enable_ep=False,
+            num_experts=8,
+            num_experts_per_tok=2,
+        )
+        sched = self._create_scheduler(vllm_cfg)
+        assert sched._attn_dp_perf_metrics is not None
+        out0 = self._make_rank_output(decodes=[("d0", 1, 31)])
+        out1 = self._make_rank_output(decodes=[("d1", 1, 31)])
+        stats = [SchedulerStats(num_running_reqs=1, kv_cache_usage=0.1)] * 2
+        res = sched._combine_scheduler_stats(stats, rank_outputs=[out0, out1])
+        assert res.perf_stats is not None
+        assert res.perf_stats.num_flops_per_gpu > 0
+        assert res.perf_stats.num_read_bytes_per_gpu > 0
 
 
 if __name__ == "__main__":

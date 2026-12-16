@@ -20,7 +20,7 @@ import multiprocessing.reduction
 import os
 import signal
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import Enum
 from multiprocessing import Process
 from multiprocessing.connection import Connection, wait
@@ -43,7 +43,8 @@ from vllm.v1.core.sched.output import (CachedRequestData, GrammarOutput,
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.metrics.perf import DebugPerfStats, PerfStats
+from vllm.v1.metrics.perf import (DebugPerfStats, ExecutionContext, ModelMetrics,
+                                  PerfStats)
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -543,6 +544,28 @@ def _merge_packed_logprobs(
                          np.concatenate(ranks), starts)
 
 
+def _build_execution_context(
+    scheduler_outputs: List[SchedulerOutput],
+) -> ExecutionContext:
+    """Build a vLLM ExecutionContext from one or more rank SchedulerOutputs."""
+    ctx = ExecutionContext()
+    for out in scheduler_outputs:
+        for new_req in out.scheduled_new_reqs:
+            num_tokens = out.num_scheduled_tokens.get(new_req.req_id, 0)
+            if num_tokens > 0:
+                ctx.add(num_tokens,
+                        new_req.num_computed_tokens + num_tokens,
+                        is_prefill=True)
+        cached_reqs = out.scheduled_cached_reqs
+        for i, req_id in enumerate(cached_reqs.req_ids):
+            num_tokens = out.num_scheduled_tokens.get(req_id, 0)
+            if num_tokens > 0:
+                ctx.add(num_tokens,
+                        cached_reqs.num_computed_tokens[i] + num_tokens,
+                        is_prefill=num_tokens > 1)
+    return ctx
+
+
 class DPScheduler(SchedulerInterface):
     """
     DPScheduler is used when DP size is >=2. Otherwise the default vLLM scheduler is used.
@@ -594,8 +617,22 @@ class DPScheduler(SchedulerInterface):
         self.structured_output_manager = structured_output_manager
 
         # DP state
-        self.dp_size = vllm_config.sharding_config.total_dp_size
-        self.model_dp_size = vllm_config.sharding_config.model_dp_size
+        sc = vllm_config.sharding_config
+        self.dp_size = sc.total_dp_size
+        self.model_dp_size = sc.model_dp_size
+        # Exact Attention DP perf_stats requires pure-TP FFN/unembed per
+        # replica (vLLM's FfnParallelParser does not model TPU hybrid EP).
+        self._attn_dp_perf_metrics: Optional[ModelMetrics] = None
+        if (self.collect_stats
+                and self.dp_size > self.model_dp_size > 0
+                and self.dp_size % self.model_dp_size == 0
+                and vllm_config.observability_config.enable_mfu_metrics
+                and sc.expert_size == 1
+                and sc.attn_dp_expert_size == 1
+                and not vllm_config.parallel_config.enable_expert_parallel):
+            metrics = ModelMetrics(vllm_config)
+            if metrics.is_enabled():
+                self._attn_dp_perf_metrics = metrics
         self.assigned_dp_rank: Dict[str, int] = {}  # req_id -> dp_rank
         self.cached_schedulers_output = deque()
         self._create_per_rank_configs(kv_cache_config)
@@ -1457,27 +1494,105 @@ class DPScheduler(SchedulerInterface):
             kv_str,
         )
 
+    def _combine_attn_dp_perf_stats(
+        self,
+        rank_outputs: Optional[List[SchedulerOutput]],
+    ) -> Optional[PerfStats]:
+        """Compute per-chip PerfStats under Attention DP (pure-TP FFN/unembed).
+
+        Per model-DP replica (`tp_total = tp_attn * attn_dp_size`), `attn` is
+        summed per rank (`ModelMetrics` divides by `tp_total`, giving exact
+        per-chip FLOPs, replicated `W_attn / tp_attn` weights, and KV bytes)
+        while `ffn`/`unembed` are evaluated once on the merged replica context.
+        """
+        if (self._attn_dp_perf_metrics is None or rank_outputs is None
+                or len(rank_outputs) != self.dp_size
+                or all(o.total_num_scheduled_tokens == 0
+                       for o in rank_outputs)):
+            return None
+
+        debug = bool(vllm_envs.VLLM_DEBUG_MFU_METRICS)
+        t0 = time() if debug else 0.0
+        group_size = self.dp_size // self.model_dp_size
+        total_flops = total_read = total_write = 0
+        flops_bd: Dict[str, int] = {}
+        read_bd: Dict[str, int] = {}
+        write_bd: Dict[str, int] = {}
+
+        for replica_idx in range(self.model_dp_size):
+            group = rank_outputs[replica_idx * group_size:
+                                 (replica_idx + 1) * group_size]
+            if all(o.total_num_scheduled_tokens == 0 for o in group):
+                continue
+            rank_ctxs = [_build_execution_context([o]) for o in group]
+            merged_ctx = _build_execution_context(group)
+            for metric in self._attn_dp_perf_metrics.metrics:
+                comp = metric.component_type()
+                ctxs = rank_ctxs if comp == "attn" else (merged_ctx, )
+                for ctx in ctxs:
+                    if not debug:
+                        total_flops += metric.get_num_flops(ctx, True)
+                        total_read += metric.get_read_bytes(ctx, True)
+                        total_write += metric.get_write_bytes(ctx, True)
+                        continue
+                    for dst, src in (
+                        (flops_bd, metric.get_num_flops_breakdown(ctx, True)),
+                        (read_bd, metric.get_read_bytes_breakdown(ctx, True)),
+                        (write_bd, metric.get_write_bytes_breakdown(ctx, True)),
+                    ):
+                        for k, v in src.items():
+                            pk = f"{comp}.{k}"
+                            dst[pk] = dst.get(pk, 0) + v
+
+        debug_stats: Optional[DebugPerfStats] = None
+        if debug:
+            total_flops = sum(flops_bd.values())
+            total_read = sum(read_bd.values())
+            total_write = sum(write_bd.values())
+            all_ctx = _build_execution_context(rank_outputs)
+            div = lambda d: {k: v // self.model_dp_size for k, v in d.items()}
+            debug_stats = DebugPerfStats(
+                calc_duration=time() - t0,
+                num_prefill_requests=all_ctx.num_prefill_requests,
+                num_decode_requests=all_ctx.num_decode_requests,
+                context_breakdown={
+                    f.name: v
+                    for f in fields(all_ctx)
+                    if isinstance((v := getattr(all_ctx, f.name)), int)
+                    and not isinstance(v, bool)
+                },
+                num_flops_per_gpu_breakdown=div(flops_bd),
+                num_read_bytes_per_gpu_breakdown=div(read_bd),
+                num_write_bytes_per_gpu_breakdown=div(write_bd),
+            )
+        return PerfStats(
+            num_flops_per_gpu=total_flops // self.model_dp_size,
+            num_read_bytes_per_gpu=total_read // self.model_dp_size,
+            num_write_bytes_per_gpu=total_write // self.model_dp_size,
+            debug_stats=debug_stats,
+        )
+
     def _combine_perf_stats(
         self,
         rank_stats_list: List[Optional[SchedulerStats]],
+        rank_outputs: Optional[List[SchedulerOutput]] = None,
     ) -> Optional[PerfStats]:
-        """Combine per-rank PerfStats for Pure Model DP (`dp_size == model_dp_size`).
+        """Combine per-rank PerfStats across DP ranks.
 
-        Under Pure Model DP (`attn_dp == 1`), each rank owns distinct `tp_size`
-        chips reading its own weights, so `sum(ranks) // self.dp_size` is exact
-        for both FLOPs and weight/KV read/write bytes (idle ranks with
-        `perf_stats=None` contribute 0, matching `avg_kv_cache_usage`).
+        Under Pure Model DP (`dp_size == model_dp_size`), each rank owns
+        distinct `tp_size` chips reading its own weights, so
+        `sum(ranks) // self.dp_size` is exact (idle ranks with `perf_stats=None`
+        contribute 0, matching `avg_kv_cache_usage`).
 
-        Under Attention DP (`self.dp_size != self.model_dp_size`, i.e.,
-        `attn_dp > 1`), ranks share the same weights across the same chips, and
-        vLLM's `ModelMetrics` includes constant model-weight read bytes
-        (`W / tp_size`) in every rank's `num_read_bytes_per_gpu`. Summing across
-        Attention DP ranks would overcount HBM weight reads by `attn_dp`x, while
-        dividing by `total_dp_size` would undercount FLOPs by `attn_dp`x. Return
-        `None` so downstream MFU/MBU metrics stay absent rather than misleading.
+        Under Attention DP (`dp_size != model_dp_size`), delegates to
+        `_combine_attn_dp_perf_stats()`, which uses `ModelMetrics` component
+        breakdowns for pure-TP FFN/unembed and returns `None` when EP /
+        `attn_dp_expert` is active or per-step `rank_outputs` are unavailable.
         """
-        if self.dp_size <= 0 or self.dp_size != self.model_dp_size:
+        if self.dp_size <= 0:
             return None
+        if self.dp_size != self.model_dp_size:
+            return self._combine_attn_dp_perf_stats(rank_outputs)
         total_flops_per_gpu = 0
         total_read_bytes_per_gpu = 0
         total_write_bytes_per_gpu = 0
@@ -1547,6 +1662,7 @@ class DPScheduler(SchedulerInterface):
     def _combine_scheduler_stats(
         self,
         rank_stats_list: List[Optional[SchedulerStats]],
+        rank_outputs: Optional[List[SchedulerOutput]] = None,
     ) -> Optional[SchedulerStats]:
         """Combine SchedulerStats from all DP rank schedulers.
 
@@ -1646,7 +1762,8 @@ class DPScheduler(SchedulerInterface):
             prefix_cache_stats=combined_prefix_cache_stats,
             connector_prefix_cache_stats=combined_connector_prefix_cache_stats,
             spec_decoding_stats=combined_spec_decoding_stats,
-            perf_stats=self._combine_perf_stats(rank_stats_list),
+            perf_stats=self._combine_perf_stats(rank_stats_list,
+                                                rank_outputs=rank_outputs),
         )
 
     def get_grammar_bitmask(
@@ -1703,7 +1820,7 @@ class DPScheduler(SchedulerInterface):
         # Split model output by DP rank (each rank gets only its req_ids).
         rank_model_outputs = self._split_model_output_by_rank(
             scheduler_output, model_runner_output)
-        self.cached_schedulers_output.popleft()
+        rank_outputs = self.cached_schedulers_output.popleft()
 
         for rank in range(self.dp_size):
             rank_output = rank_model_outputs[rank]
@@ -1725,7 +1842,8 @@ class DPScheduler(SchedulerInterface):
             rank_scheduler_stats.append(rank_stats)
 
         # Combine scheduler stats from all DP ranks
-        combined_stats = self._combine_scheduler_stats(rank_scheduler_stats)
+        combined_stats = self._combine_scheduler_stats(
+            rank_scheduler_stats, rank_outputs=rank_outputs)
 
         # Clean up finished requests from DP tracking
         self._cleanup_finished_requests(scheduler_output.finished_req_ids)
