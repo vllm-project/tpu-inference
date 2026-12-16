@@ -755,13 +755,21 @@ class KVCacheManager:
                    for module in attn_modules):
             return False
 
-        block_size = self.runner.cache_config.block_size
         tp_size = self.runner.mesh.shape["model"]
         shapes = sorted({
             (common_utils.get_padded_num_heads(module.num_kv_heads, tp_size),
              common_utils.get_padded_head_dim(module.head_size))
             for module in attn_modules
         })
+        self._apply_mixed_head_dim_page_padding(shapes)
+        return True
+
+    def _apply_mixed_head_dim_page_padding(
+            self, shapes: list[tuple[int, int]]) -> None:
+        """Set uniform padded attention page size to the sum over all distinct
+        `(num_kv_heads, head_dim)` shapes so each shape gets its own native
+        TPU array within vLLM's block budget (zero reshape / zero HBM copy)."""
+        block_size = self.runner.cache_config.block_size
         page_sizes = {}
         for num_kv_heads, head_size in shapes:
             page_sizes[(num_kv_heads, head_size)] = int(
@@ -780,7 +788,6 @@ class KVCacheManager:
             self._hybrid_uniform_page_size_bytes,
             ", ".join(f"{heads}x{dim}: {size}"
                       for (heads, dim), size in page_sizes.items()))
-        return True
 
     def _jax_hybrid_mamba_layer_configs(
         self,
@@ -927,25 +934,46 @@ class KVCacheManager:
                 head_size = common_utils.get_padded_head_dim(head_size)
                 return num_kv_heads, head_size
 
-            # Only emit per-layer sliding_window on the JAX path for models
-            # whose forward pass supports GroupedAttentionMetadata dicts and
-            # layer_name_to_kvcache_index remapping (e.g. Gemma 4 without MTP;
-            # JAX gpt_oss and Gemma4MultiTokenPredictor still assume a single
-            # AttentionMetadata).
+            num_layers = model_config.get_num_layers(parallel_config)
+            hybrid_mamba_configs = self._jax_hybrid_mamba_layer_configs(
+                num_layers, kv_share_map, jax_layer_kv_shape)
+
+            # Unify JAX sliding-window handling with the vLLM/torchax path:
+            # only emit per-layer sliding_window for models whose forward pass
+            # supports GroupedAttentionMetadata dicts (Gemma 4 without MTP),
+            # and for mixed KV geometries reuse `_apply_mixed_head_dim_page_padding`
+            # gated by `USE_FULL_KVCACHE_FOR_SLIDING_WINDOW` so each shape gets
+            # its own native TPU array with zero XLA layout-copy overhead.
             jax_model_types = {
                 getattr(text_config, "model_type", None),
                 getattr(model_config.hf_config, "model_type", None),
             }
+            attn_indices = [
+                i for i in range(num_layers)
+                if i not in kv_share_map and i not in hybrid_mamba_configs
+            ]
+            has_sliding = (getattr(text_config, "sliding_window", None)
+                           is not None and any(
+                               jax_layer_type(i) == "sliding_attention"
+                               for i in attn_indices))
             enable_jax_sliding_window = (
-                not self.runner.vllm_config.scheduler_config.
+                not self.use_mla and not hybrid_mamba_configs and has_sliding
+                and not self.runner.vllm_config.scheduler_config.
                 disable_hybrid_kv_cache_manager
-                and not (self.runner.speculative_config
-                         and uses_gemma4_mtp(self.runner.speculative_config))
+                and not (self.runner.speculative_config and
+                         (uses_gemma4_mtp(self.runner.speculative_config)
+                          or self.runner.speculative_config.draft_model_config
+                          is not None))
                 and bool(jax_model_types & {"gemma4", "gemma4_text"}))
-
-            num_layers = model_config.get_num_layers(parallel_config)
-            hybrid_mamba_configs = self._jax_hybrid_mamba_layer_configs(
-                num_layers, kv_share_map, jax_layer_kv_shape)
+            if enable_jax_sliding_window:
+                jax_shapes = sorted(
+                    {jax_layer_kv_shape(i)
+                     for i in attn_indices})
+                if len(jax_shapes) > 1:
+                    if tpu_envs.USE_FULL_KVCACHE_FOR_SLIDING_WINDOW:
+                        enable_jax_sliding_window = False
+                    else:
+                        self._apply_mixed_head_dim_page_padding(jax_shapes)
 
             for i in range(num_layers):
                 # If this layer is KV-shared, register the redirect and skip
@@ -1404,34 +1432,21 @@ class KVCacheManager:
                         slot_num_blocks[slot_key] = mamba_num_blocks
                     elif not alloc_per_layer:
                         # Legacy single-cache aliasing for this tensor
-                        if self._mixed_head_dim_page_sizes is not None:
-                            slot_key = (f"tensor_{i}", 0,
-                                        getattr(spec, 'num_kv_heads', None),
-                                        getattr(spec, 'head_size', None),
-                                        getattr(spec, 'dtype', None))
-                        else:
-                            slot_key = (f"tensor_{i}", 0,
-                                        getattr(spec, 'page_size_bytes', None),
-                                        getattr(spec, 'dtype', None))
+                        slot_key = (f"tensor_{i}", 0,
+                                    getattr(spec, 'num_kv_heads', None),
+                                    getattr(spec, 'head_size', None),
+                                    getattr(spec, 'dtype', None))
                         slot_num_blocks[slot_key] = tensor_num_blocks
                     else:
                         stride_val = layer_stride if layer_stride > 0 else tensor_num_blocks * page_size_bytes
                         layer_offset = offset + j * stride_val
-                        if self._mixed_head_dim_page_sizes is not None:
-                            slot_key = (
-                                layer_offset,
-                                block_stride,
-                                getattr(spec, 'num_kv_heads', None),
-                                getattr(spec, 'head_size', None),
-                                getattr(spec, 'dtype', None),
-                            )
-                        else:
-                            slot_key = (
-                                layer_offset,
-                                block_stride,
-                                getattr(spec, 'page_size_bytes', None),
-                                getattr(spec, 'dtype', None),
-                            )
+                        slot_key = (
+                            layer_offset,
+                            block_stride,
+                            getattr(spec, 'num_kv_heads', None),
+                            getattr(spec, 'head_size', None),
+                            getattr(spec, 'dtype', None),
+                        )
                         slot_num_blocks[slot_key] = tensor_num_blocks
 
                     if not isinstance(spec, MambaSpec):
@@ -1450,11 +1465,7 @@ class KVCacheManager:
 
         # Pass 2: Allocate one physical cache per unique slot and map layers
         for slot_key, layer_names in slots.items():
-            first_layer_name = max(
-                layer_names,
-                key=lambda ln: getattr(layer_name_to_spec[ln], 'num_kv_heads',
-                                       0),
-            )
+            first_layer_name = layer_names[0]
             layer_spec = layer_name_to_spec[first_layer_name]
             num_blocks = slot_num_blocks[slot_key]
 

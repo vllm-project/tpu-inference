@@ -1592,9 +1592,9 @@ def get_default_block_sizes(
             raise NotImplementedError(f"Unsupported {tpu_version=}.")
 
     bq_sz = max(1, bq_sz)
-    bkv_sz = align_to(bkv_sz, page_size)
+    bkv_sz = align_to(max(1, bkv_sz), page_size)
     bq_csz = max(1, min(bq_csz, bq_sz))
-    bkv_csz = align_to(min(bkv_csz, bkv_sz), page_size)
+    bkv_csz = align_to(max(1, min(bkv_csz, bkv_sz)), page_size)
     bq_sz = max(bq_csz, (bq_sz // bq_csz) * bq_csz)
     bkv_sz = max(bkv_csz, (bkv_sz // bkv_csz) * bkv_csz)
     return {

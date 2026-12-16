@@ -538,6 +538,68 @@ class TestTPUWorker:
                            match="post-KV-cache XLA compilation headroom"):
             worker.determine_available_memory()
 
+        # TPU_POST_KV_HEADROOM_GB=0 opts out completely, restoring uncapped
+        # gpu_memory_utilization behavior.
+        with patch.dict("os.environ", {"TPU_POST_KV_HEADROOM_GB": "0"}):
+            assert worker._estimate_post_kv_cache_headroom_bytes() == 0
+            assert worker.determine_available_memory() == int(32 * gib * 0.95 -
+                                                              30 * gib)
+
+        # Positive TPU_POST_KV_HEADROOM_GB overrides the per-device headroom.
+        with patch.dict("os.environ", {"TPU_POST_KV_HEADROOM_GB": "1.0"}):
+            assert worker._estimate_post_kv_cache_headroom_bytes() == gib
+
+        # Whitespace-only is treated as unset; negative/non-finite raises.
+        with patch.dict("os.environ", {"TPU_POST_KV_HEADROOM_GB": "   "}):
+            assert worker._estimate_post_kv_cache_headroom_bytes() == headroom
+        for bad_val in ("-1", "nan", "inf"):
+            with patch.dict("os.environ",
+                            {"TPU_POST_KV_HEADROOM_GB": bad_val}):
+                with pytest.raises(ValueError,
+                                   match="TPU_POST_KV_HEADROOM_GB"):
+                    worker._estimate_post_kv_cache_headroom_bytes()
+
+        # When KV offloading adds a staging buffer, shortfall_excess_gb must
+        # include stage_buffer_size_bytes (staying positive, never negative).
+        mock_utils.hbm_usage_bytes.return_value = [(26 * gib, 32 * gib)]
+        mock_vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector="TPUOffloadConnector",
+            kv_connector_module_path=
+            "tpu_inference.offload.tpu_offload_connector",
+        )
+        worker.get_kv_cache_layer_configs = MagicMock(return_value={
+            "layer.0":
+            SimpleNamespace(spec=SimpleNamespace(page_size_bytes=gib))
+        })
+        with patch.dict(
+                "os.environ", {
+                    "TPU_POST_KV_HEADROOM_GB": "3.0",
+                    "TPU_OFFLOAD_NUM_STAGING_BLOCKS": "4",
+                }):
+            with pytest.raises(
+                    ValueError,
+                    match=r"KV offload staging buffer \(4\.0GiB\).*by 1\.0GiB"
+            ):
+                worker.determine_available_memory()
+
+        # MoE layers (e.g. Gemma 4 26B-A4B with parallel dense + MoE FFN)
+        # must include active routed-expert activations in headroom.
+        mock_vllm_config.kv_transfer_config = None
+        mock_vllm_config.parallel_config.tensor_parallel_size = 1
+        mock_vllm_config.model_config.hf_text_config = SimpleNamespace(
+            hidden_size=2816,
+            intermediate_size=2112,
+            moe_intermediate_size=704,
+            num_experts=128,
+            top_k_experts=8,
+            num_attention_heads=16,
+            head_dim=256,
+            global_head_dim=512,
+            is_heterogeneous=False,
+        )
+        moe_headroom = worker._estimate_post_kv_cache_headroom_bytes()
+        assert moe_headroom > int(3.0 * gib)
+
     #
     # --- Core Logic Tests ---
     #

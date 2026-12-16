@@ -849,6 +849,21 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
                     sliding_window=512,
                 )
                 self.assertEqual(bs_prefill["bkv_sz"], 512)
+                bs_tiny = self._k.get_default_block_sizes(
+                    jnp.bfloat16,
+                    jnp.float32,
+                    actual_num_q_heads=8,
+                    actual_num_kv_heads=4,
+                    head_dim=128,
+                    page_size=1,
+                    max_num_tokens=16,
+                    max_num_seqs=1,
+                    pages_per_seq=1,
+                    case=self._k.RpaCase.PREFILL,
+                    sliding_window=1,
+                )
+                self.assertGreaterEqual(bs_tiny["bkv_sz"], 1)
+                self.assertGreaterEqual(bs_tiny["bkv_csz"], 1)
 
 
 if __name__ == "__main__":

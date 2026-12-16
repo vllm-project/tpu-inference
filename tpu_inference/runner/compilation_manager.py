@@ -63,12 +63,6 @@ logger = init_logger(__name__)
 
 # Constants for block bucketing in disaggregated utilities
 BLOCK_BUCKETS = [1, 2, 4, 8, 16, 32, 64]
-# Default upper bound on num_tokens buckets precompiled for the secondary
-# multimodal inputs_embeds backbone and merger (matching the 1024-token cap
-# used for _precompile_gather_logprobs) so large multimodal models do not
-# duplicate multi-GiB PJRT backbone executables across high-token text prefill
-# buckets.
-DEFAULT_MAX_MM_PRECOMPILE_TOKENS = 1024
 
 
 def _describe_signature(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -362,25 +356,47 @@ class CompilationManager:
                 pass
             self._prev_stack_size = None
 
-    def _get_max_mm_precompile_tokens(self) -> int:
-        """Derive the multimodal inputs_embeds precompilation token cap from
-        vision_config, floored at DEFAULT_MAX_MM_PRECOMPILE_TOKENS."""
+    def _get_max_mm_precompile_tokens(self) -> int | None:
+        """Return the opt-in multimodal inputs_embeds precompilation token cap.
+
+        Disabled by default (`envs.MAX_MM_PRECOMPILE_TOKENS == 0`), returning
+        `None` so all `num_tokens_paddings` buckets are precompiled and
+        `VLLM_XLA_CHECK_RECOMPILATION=1` stays safe. When set to a positive
+        integer, floors the cap at the model's per-image token count from
+        `vision_config`.
+        """
+        env_cap = envs.MAX_MM_PRECOMPILE_TOKENS
+        if env_cap <= 0:
+            return None
         hf_conf = getattr(self.runner.vllm_config.model_config, "hf_config",
                           None)
         vision_cfg = getattr(hf_conf, "vision_config", None)
         mm_tokens = 0
-        for attr in ("default_output_length", "mm_tokens_per_image",
-                     "num_image_tokens"):
-            val = getattr(vision_cfg, attr, None)
-            if type(val) is int and val > 0:
-                mm_tokens = val
+        for cfg in (vision_cfg, hf_conf):
+            for attr in ("default_output_length", "mm_tokens_per_image",
+                         "num_image_tokens"):
+                val = getattr(cfg, attr, None)
+                if type(val) is int and val > 0:
+                    mm_tokens = val
+                    break
+            if mm_tokens > 0:
                 break
-        return max(DEFAULT_MAX_MM_PRECOMPILE_TOKENS, mm_tokens)
+        cap = max(env_cap, mm_tokens)
+        paddings = getattr(self.runner, "num_tokens_paddings", None) or ()
+        if paddings:
+            # Ensure the cap covers at least the smallest bucket >= mm_tokens
+            # (or the smallest bucket overall) so a 1-image request does not
+            # miss its power-of-2 padding bucket (e.g. Gemma 4's 280 -> 512).
+            floor_target = mm_tokens if mm_tokens > 0 else min(paddings)
+            covering = [p for p in paddings if p >= floor_target]
+            if covering:
+                cap = max(cap, min(covering))
+        return cap
 
     def _precompile_input_embeddings_merger(self) -> None:
         max_mm_tokens = self._get_max_mm_precompile_tokens()
         for num_tokens in self.runner.num_tokens_paddings:
-            if num_tokens > max_mm_tokens:
+            if max_mm_tokens is not None and num_tokens > max_mm_tokens:
                 continue
             hidden_size = self.runner.vllm_config.model_config.get_hidden_size(
             )
@@ -949,7 +965,7 @@ class CompilationManager:
         max_mm_tokens = self._get_max_mm_precompile_tokens()
         for h_size in hidden_sizes_to_compile:
             for num_tokens in self.runner.num_tokens_paddings:
-                if num_tokens > max_mm_tokens:
+                if max_mm_tokens is not None and num_tokens > max_mm_tokens:
                     continue
                 for num_reqs in self.runner.attn_num_reqs_paddings:
                     sharding = NamedSharding(

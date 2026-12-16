@@ -19,11 +19,7 @@ import pytest
 
 from tpu_inference.kernels.experimental.batched_rpa import configs
 from tpu_inference.kernels.experimental.batched_rpa.tuned_params import (
-    TunableParams,
-    TuningKey,
-    calculate_block_sizes,
-    get_tuned_params,
-)
+    TunableParams, TuningKey, calculate_block_sizes, get_tuned_params)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -175,12 +171,13 @@ def test_tunable_params_ge_le_single_dim_difference():
     assert (bigger_bq <= base) is False  # bigger_bq.bq_sz > base.bq_sz
 
 
-def test_calculate_block_sizes_page_size_and_sliding_window():
+@pytest.mark.parametrize("mxu_col_size", [128, 256])
+def test_calculate_block_sizes_page_size_and_sliding_window(mxu_col_size):
     """Verify bkv_sz is always a multiple of page_size and clamped to sliding_window."""
     mock_info = mock.MagicMock()
     mock_info.num_lanes = 128
     mock_info.num_sublanes = 8
-    mock_info.mxu_column_size = 128
+    mock_info.mxu_column_size = mxu_col_size
     mock_info.generation = 6
     mock_info.chip_version = "v6e"
     mock_info.fp8_ops_per_second = 2
@@ -271,11 +268,11 @@ def test_calculate_block_sizes_page_size_and_sliding_window():
                                              vmem_limit_bytes=vmem_mb * 1024 *
                                              1024)
             assert d_t.bkv_sz % page_sz == 0
-            assert d_t.bkv_sz % 128 == 0
+            assert d_t.bkv_sz % mxu_col_size == 0
             assert p_t.bkv_sz % page_sz == 0
-            assert p_t.bkv_sz % 128 == 0
-            assert p_t.bq_sz % 128 == 0
-            if (vmem_mb, page_sz) == (128, 1024):
+            assert p_t.bkv_sz % mxu_col_size == 0
+            assert p_t.bq_sz % mxu_col_size == 0
+            if (vmem_mb, page_sz) == (128, 1024) and mxu_col_size == 128:
                 assert p_t.batch_size == 2
 
         # 3b. When even the minimum tile exceeds the 80% VMEM estimate, warn
@@ -286,14 +283,14 @@ def test_calculate_block_sizes_page_size_and_sliding_window():
         assert d_oom.batch_size == 1
         assert d_oom.bkv_sz % s_tight.page_size == 0
         assert p_oom.batch_size == 1
-        assert p_oom.bq_sz == 128
+        assert p_oom.bq_sz == mxu_col_size
         assert p_oom.bkv_sz % s_tight.page_size == 0
 
     # 4. SFS (v8i) prefill max_bq_sz=512 cap is preserved even when page_size=1024.
     mock_sfs = mock.MagicMock()
     mock_sfs.num_lanes = 128
     mock_sfs.num_sublanes = 8
-    mock_sfs.mxu_column_size = 128
+    mock_sfs.mxu_column_size = mxu_col_size
     mock_sfs.generation = 8
     mock_sfs.fp8_ops_per_second = 2
     mock_sfs.bf16_ops_per_second = 1

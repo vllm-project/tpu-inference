@@ -111,6 +111,8 @@ if TYPE_CHECKING:
     RAIDEN_H2D_SETTLE: bool = True
     SKIP_MAMBA_SCHEDULER_BLOCKS: bool = False
     USE_FULL_KVCACHE_FOR_SLIDING_WINDOW: bool = True
+    MAX_MM_PRECOMPILE_TOKENS: int = 0
+    TPU_POST_KV_HEADROOM_GB: float | None = None
     TPU_MOE_SINGLE_SORT: bool = False
     TPU_MOE_ROUTER_TOPK: str = "sort"
     TPU_MOE_LOWTOK: bool = False
@@ -717,6 +719,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TpuPlatform.additional_env_vars carries it to Ray workers on other hosts.
     "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW":
     env_bool("USE_FULL_KVCACHE_FOR_SLIDING_WINDOW", default=True),
+    # Optional cap on num_tokens buckets precompiled for secondary multimodal
+    # inputs_embeds merger and backbone subgraphs (0 = disabled / precompile all
+    # buckets, matching default behavior). Set to e.g. 1024 on tight-HBM
+    # single-chip setups to avoid duplicating multi-GiB PJRT backbone buffers
+    # across large text prefill buckets.
+    "MAX_MM_PRECOMPILE_TOKENS":
+    lambda: int(os.getenv("MAX_MM_PRECOMPILE_TOKENS", "0")),
+    # Optional per-device post-KV-cache XLA compilation headroom override in
+    # GiB. Unset (None): use the dynamic activation/executable estimator (with
+    # 2.25 GiB floor). Set to 0 to disable headroom reservation completely so
+    # --gpu-memory-utilization applies uncapped; set to a positive float to
+    # reserve that exact GiB per device.
+    "TPU_POST_KV_HEADROOM_GB":
+    lambda:
+    (float(v)
+     if (v := os.getenv("TPU_POST_KV_HEADROOM_GB", "").strip()) else None),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three.
     "TPU_MOE_SINGLE_SORT":

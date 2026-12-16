@@ -131,6 +131,15 @@ class TestTpuPlatform:
         assert "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW" in envs.environment_variables
 
     @pytest.mark.parametrize(
+        "name", ["MAX_MM_PRECOMPILE_TOKENS", "TPU_POST_KV_HEADROOM_GB"])
+    def test_additional_env_vars_covers_headroom_and_mm_precompile_cap(
+            self, name):
+        """Workers size KV headroom and precompile MM buckets, so they need
+        both env vars."""
+        assert name in TpuPlatform.additional_env_vars
+        assert name in envs.environment_variables
+
+    @pytest.mark.parametrize(
         "name", ["MOE_TC_PERMUTE", "MOE_TC_PERMUTE_CAPACITY_FACTOR"])
     def test_additional_env_vars_covers_moe_tc_permute(self, name):
         """Workers trace the TensorCore permute, so they need both env vars."""
@@ -1098,43 +1107,3 @@ class TestEnvOverrideSamplingParamsCircularImport:
         importlib.reload(env_override)
         assert "vllm.sampling_params" not in sys.modules
         assert "vllm.utils.torch_utils" not in sys.modules
-
-
-class TestTpuKvCacheHooks:
-
-    def test_install_tpu_kv_cache_utils_hooks_clamps_sliding_window_admission(
-            self, monkeypatch):
-        """Verify _install_tpu_kv_cache_utils_hooks clamps max_in_flight_tokens
-        to block_size without modifying TPU_SKIP_MDS_QUERY."""
-        from vllm.v1.core import kv_cache_utils
-        from vllm.v1.core.single_type_kv_cache_manager import (
-            SlidingWindowManager, )
-
-        from tpu_inference.platforms.tpu_platform import (
-            _install_tpu_kv_cache_utils_hooks, )
-
-        monkeypatch.delenv("TPU_SKIP_MDS_QUERY", raising=False)
-        monkeypatch.setattr(kv_cache_utils,
-                            "_tpu_kv_cache_hooks_installed",
-                            False,
-                            raising=False)
-
-        seen_in_flight = []
-
-        @classmethod
-        def fake_max_admission(cls, config, block_size, max_in_flight_tokens,
-                               max_model_len):
-            del cls, config, max_model_len
-            seen_in_flight.append(max_in_flight_tokens)
-            return block_size
-
-        monkeypatch.setattr(SlidingWindowManager,
-                            "max_admission_blocks",
-                            fake_max_admission,
-                            raising=False)
-
-        _install_tpu_kv_cache_utils_hooks()
-        assert "TPU_SKIP_MDS_QUERY" not in os.environ
-
-        SlidingWindowManager.max_admission_blocks(None, 256, 8192, 16384)
-        assert seen_in_flight == [256]

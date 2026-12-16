@@ -563,7 +563,18 @@ class TPUWorker(WorkerBase):
 
     def _estimate_post_kv_cache_headroom_bytes(self) -> int:
         """Estimate minimum per-device HBM headroom required after KV cache
-        allocation for backbone XLA executables and peak prefill activations."""
+        allocation for backbone XLA executables and peak prefill activations.
+
+        Honors `envs.TPU_POST_KV_HEADROOM_GB` when set (`0` disables headroom
+        reservation; a positive value overrides the per-device GiB budget).
+        """
+        override_gb = envs.TPU_POST_KV_HEADROOM_GB
+        if override_gb is not None:
+            if not math.isfinite(override_gb) or override_gb < 0:
+                raise ValueError(
+                    "TPU_POST_KV_HEADROOM_GB must be a finite non-negative "
+                    f"number, got {override_gb!r}.")
+            return int(override_gb * utils.GBYTES)
 
         def _safe_int(val: Any, default: int) -> int:
             return int(val) if type(val) in (int,
@@ -588,12 +599,33 @@ class TPUWorker(WorkerBase):
                        (hf_text_cfg, )) if getattr(
                            hf_text_cfg, "is_heterogeneous", False) is True else
                       (hf_text_cfg, ))
-        inter_size = max(
-            _safe_int(
-                getattr(lc, "intermediate_size", None)
-                or getattr(lc, "moe_intermediate_size", None),
-                hidden_size * 4,
-            ) for lc in layer_cfgs)
+        dtype_bytes = 2  # bfloat16 activations
+        dense_inter_size = max(
+            _safe_int(getattr(lc, "intermediate_size", None), 0)
+            for lc in layer_cfgs)
+        moe_act_bytes = 0
+        for lc in layer_cfgs:
+            moe_inter = _safe_int(getattr(lc, "moe_intermediate_size", None),
+                                  0)
+            top_k = _safe_int(
+                getattr(lc, "top_k_experts", None)
+                or getattr(lc, "num_experts_per_tok", None), 0)
+            num_experts = _safe_int(
+                getattr(lc, "num_experts", None)
+                or getattr(lc, "num_local_experts", None), 0)
+            if moe_inter > 0 and top_k > 0 and num_experts > 1:
+                # Permuted routed hidden input + output (2 * top_k * hidden)
+                # plus TP-sharded Gate+Up+Down intermediates (3 * top_k * moe_inter).
+                moe_act_bytes = max(
+                    moe_act_bytes,
+                    max_tokens * top_k *
+                    (hidden_size * 2 + max(1, (3 * moe_inter) // tp_size)) *
+                    dtype_bytes,
+                )
+        if dense_inter_size == 0 and moe_act_bytes == 0:
+            dense_inter_size = max(
+                _safe_int(getattr(lc, "moe_intermediate_size", None),
+                          hidden_size * 4) for lc in layer_cfgs)
         num_q_heads = max(
             _safe_int(getattr(lc, "num_attention_heads", None),
                       _DEFAULT_NUM_Q_HEADS) for lc in layer_cfgs)
@@ -603,15 +635,15 @@ class TPUWorker(WorkerBase):
                 or getattr(lc, "head_dim", None),
                 hidden_size // max(1, num_q_heads) or _DEFAULT_HEAD_DIM,
             ) for lc in layer_cfgs)
-        dtype_bytes = 2  # bfloat16 activations
         # Gate+Up output (2 * inter_size) + Gelu*Up input to Down (1 * inter_size)
-        mlp_act_bytes = (max_tokens * max(1, (3 * inter_size) // tp_size) *
-                         dtype_bytes)
+        mlp_act_bytes = (max_tokens * max(1,
+                                          (3 * dense_inter_size) // tp_size) *
+                         dtype_bytes if dense_inter_size > 0 else 0)
         attn_act_bytes = (max_tokens * max(1, num_q_heads // tp_size) *
                           head_dim * dtype_bytes * 2)
         residual_bytes = max_tokens * hidden_size * dtype_bytes * 2
-        single_bucket_temp_bytes = (mlp_act_bytes + attn_act_bytes +
-                                    residual_bytes)
+        single_bucket_temp_bytes = (mlp_act_bytes + moe_act_bytes +
+                                    attn_act_bytes + residual_bytes)
         all_buckets_temp_bytes = int(_MULTI_BUCKET_TEMP_MULTIPLIER *
                                      single_bucket_temp_bytes)
         return max(_MIN_POST_KV_HEADROOM_BYTES,
@@ -701,15 +733,22 @@ class TPUWorker(WorkerBase):
                 post_kv_headroom_gb = round(
                     post_kv_headroom_bytes / utils.GBYTES, 2)
                 shortfall_excess_gb = round(
-                    (total_hbm_used + post_kv_headroom_bytes - total_hbm_limit)
-                    / utils.GBYTES, 2)
+                    (total_hbm_used + stage_buffer_size_bytes +
+                     post_kv_headroom_bytes - total_hbm_limit) / utils.GBYTES,
+                    2)
+                stage_msg = (
+                    f" plus KV offload staging buffer "
+                    f"({round(stage_buffer_size_bytes / utils.GBYTES, 2)}GiB)"
+                    if stage_buffer_size_bytes > 0 else "")
                 raise ValueError(
-                    f"{total_hbm_used_gb=}GiB plus post-KV-cache XLA "
-                    f"compilation headroom ({post_kv_headroom_gb}GiB) exceeds "
-                    f"{total_hbm_limit_gb=}GiB by {shortfall_excess_gb}GiB. "
-                    f"Raising --gpu-memory-utilization cannot reclaim this "
-                    f"headroom; consider lowering --max-num-batched-tokens or "
-                    f"increasing tensor parallelism.")
+                    f"{total_hbm_used_gb=}GiB{stage_msg} plus post-KV-cache "
+                    f"XLA compilation headroom ({post_kv_headroom_gb}GiB) "
+                    f"exceeds {total_hbm_limit_gb=}GiB by "
+                    f"{shortfall_excess_gb}GiB. Raising "
+                    f"--gpu-memory-utilization cannot reclaim this headroom; "
+                    f"consider lowering --max-num-batched-tokens, increasing "
+                    f"tensor parallelism, or setting "
+                    f"TPU_POST_KV_HEADROOM_GB=0 to opt out.")
             raise ValueError(f"{total_hbm_used_gb=}GiB exceeds "
                              f"{total_hbm_limit_cap_gb=}GiB by "
                              f"{-total_hbm_avail_gb}GiB. Please consider "
