@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 from types import SimpleNamespace
 from unittest import mock
 
@@ -419,27 +420,29 @@ def test_continue_decode_no_exit_on_eos():
     assert np.array_equal(final_state.active_mask, [False, False])
 
 
-def _lower_decode_core(continue_decode_eos_check_interval):
-    """Lower the fused loop with stub model/sampler fns and return its HLO."""
+_DECODE_CORE_STATIC_ARGNAMES = (
+    "model_fn",
+    "compute_logits_fn",
+    "sample_fn",
+    "mesh",
+    "static_max_decode_steps",
+    "eos_token_id",
+    "padding_token_id",
+    "dp_size",
+    "pad_len",
+    "collect_expert_indices",
+    "layer_name_to_kvcache_index",
+    "is_first_rank",
+    "is_last_rank",
+    "max_logprobs",
+    "logprobs_mode",
+    "continue_decode_eos_check_interval",
+)
+
+
+def _decode_core_kwargs(continue_decode_eos_check_interval):
+    """Arguments of _decode_core_impl for a 2-row loop with stub fns."""
     batch_size = 2
-    static_argnames = (
-        "model_fn",
-        "compute_logits_fn",
-        "sample_fn",
-        "mesh",
-        "static_max_decode_steps",
-        "eos_token_id",
-        "padding_token_id",
-        "dp_size",
-        "pad_len",
-        "collect_expert_indices",
-        "layer_name_to_kvcache_index",
-        "is_first_rank",
-        "is_last_rank",
-        "max_logprobs",
-        "logprobs_mode",
-        "continue_decode_eos_check_interval",
-    )
 
     def mock_model_fn(state, kv_caches, current_tokens, attn_metadata, *args,
                       **kwargs):
@@ -460,11 +463,7 @@ def _lower_decode_core(continue_decode_eos_check_interval):
         return token_table[pos, jnp.arange(batch_size)], None
 
     step_rngs, _ = _split_rngs(jax.random.PRNGKey(0), 5, 5)
-    # jit directly rather than through continue_decode(): its jit carries
-    # compiler_options, which JAX rejects on a nested jit under .lower().
-    lowered = jax.jit(
-        _decode_core_impl, static_argnames=static_argnames
-    ).lower(
+    return dict(
         state={},
         kv_caches=[jnp.zeros((2, 10))],
         step_rngs=step_rngs,
@@ -498,17 +497,120 @@ def _lower_decode_core(continue_decode_eos_check_interval):
         logprobs_mode="raw",
         continue_decode_eos_check_interval=continue_decode_eos_check_interval,
     )
+
+
+def _lower_decode_core(continue_decode_eos_check_interval):
+    """Lower the fused loop with stub model/sampler fns and return its HLO."""
+    # jit directly rather than through continue_decode(): its jit carries
+    # compiler_options, which JAX rejects on a nested jit under .lower().
+    lowered = jax.jit(
+        _decode_core_impl, static_argnames=_DECODE_CORE_STATIC_ARGNAMES).lower(
+            **_decode_core_kwargs(continue_decode_eos_check_interval))
     return lowered.compile().as_text()
 
 
+def _reduce_or_paths(continue_decode_eos_check_interval):
+    """op_name paths of the compiled loop's batch OR-reductions."""
+    paths = []
+    for line in _lower_decode_core(
+            continue_decode_eos_check_interval).splitlines():
+        match = re.search(r'op_name="([^"]*/reduce_or)"', line)
+        if match and " reduce(" in line:
+            paths.append(match.group(1))
+    return paths
+
+
 def test_continue_decode_no_exit_on_eos_drops_eos_reduction():
-    """With the EOS check disabled, the compiled loop body must not reduce
-    the per-request EOS hits: cond_fn never reads the flag, so the carried
-    value is left untouched and the reduction (a cross-DP all-reduce on every
-    decode step in the multi-device program) is dead code.
+    """With the EOS check disabled, the loop body must not reduce the
+    per-request EOS hits on every step (a cross-DP all-reduce on every decode
+    step in the multi-device program). The only batch reduction left is the
+    all-done test, which runs under a lax.cond every _ALL_DONE_CHECK_EVERY
+    steps.
     """
-    assert "reduce_or" in _lower_decode_core(1)
-    assert "reduce_or" not in _lower_decode_core(-1)
+    assert any("/cond/" not in path for path in _reduce_or_paths(1))
+    no_exit_paths = _reduce_or_paths(-1)
+    assert no_exit_paths
+    assert all("/while/body/cond/" in path for path in no_exit_paths)
+
+
+def _run_no_exit_on_eos(eos_positions, max_decode_steps):
+    """continue_decode with the EOS check disabled on two rows that emit
+    100 + position until the step listed in eos_positions (None: never)."""
+    batch_size = len(eos_positions)
+    eos_at = jnp.array([-1 if p is None else p for p in eos_positions],
+                       dtype=jnp.int32)
+    init_state = TpuSamplingState(
+        current_tokens=jnp.full((batch_size, ), 10, dtype=jnp.int32),
+        active_mask=jnp.ones((batch_size, ), dtype=jnp.bool_),
+        attn_metadata=AttentionMetadata(
+            input_positions=jnp.zeros((batch_size, ), dtype=jnp.int32),
+            block_tables=jnp.zeros((batch_size, 16), dtype=jnp.int32),
+            seq_lens=jnp.ones((batch_size, ), dtype=jnp.int32),
+            query_start_loc=jnp.arange(batch_size + 1, dtype=jnp.int32),
+            request_distribution=jnp.array([0, 0], dtype=jnp.int32),
+            mamba=None,
+        ),
+        step_counter=jnp.array(0, dtype=jnp.int32),
+    )
+
+    def mock_model_fn(state, kv_caches, current_tokens, attn_metadata, *args,
+                      **kwargs):
+        hidden_states = attn_metadata.input_positions.astype(jnp.float32)[:,
+                                                                          None,
+                                                                          None]
+        return kv_caches, hidden_states, None, None
+
+    def mock_compute_logits_fn(state, hidden_states, _):
+        logits = jnp.zeros((batch_size, 100))
+        return logits.at[:, 0].set(hidden_states[:, 0, 0])
+
+    def mock_sample_fn(rng, mesh, logits, sampling_metadata, **kwargs):
+        pos = logits[:, 0].astype(jnp.int32)
+        return jnp.where(pos == eos_at, 99, 100 + pos), None
+
+    return continue_decode(
+        state={},
+        model_fn=mock_model_fn,
+        compute_logits_fn=mock_compute_logits_fn,
+        sample_fn=mock_sample_fn,
+        init_state=init_state,
+        kv_caches=[jnp.zeros((2, 10))],
+        max_decode_steps=max_decode_steps,
+        static_max_decode_steps=max_decode_steps,
+        eos_token_id=(99, ),
+        padding_token_id=-1,
+        rng=jax.random.PRNGKey(0),
+        mesh=None,
+        sampling_metadata=None,
+        continue_decode_eos_check_interval=-1,
+    )
+
+
+def test_continue_decode_no_exit_on_eos_stops_once_every_row_is_done():
+    """Both rows hit EOS by step 2: the window stops at the first all-done
+    test (after step _ALL_DONE_CHECK_EVERY - 1) instead of running all 20
+    steps. The skipped steps would only have recorded padding."""
+    token_buffer, _, final_state, _, _, _ = _run_no_exit_on_eos([2, 1], 20)
+
+    steps = int(final_state.step_counter)
+    assert steps == decode_loop_module._ALL_DONE_CHECK_EVERY
+    expected = np.full((20, 2), -1, dtype=np.int32)
+    expected[:3, 0] = [100, 101, 99]
+    expected[:2, 1] = [100, 99]
+    np.testing.assert_array_equal(token_buffer, expected)
+    np.testing.assert_array_equal(final_state.active_mask, [False, False])
+    # Finished rows stop advancing, as they would over the whole window.
+    np.testing.assert_array_equal(final_state.attn_metadata.input_positions,
+                                  [2, 1])
+
+
+def test_continue_decode_no_exit_on_eos_runs_while_a_row_is_active():
+    """A row that never hits EOS keeps the window running to the end."""
+    token_buffer, _, final_state, _, _, _ = _run_no_exit_on_eos([2, None], 20)
+
+    assert int(final_state.step_counter) == 20
+    np.testing.assert_array_equal(token_buffer[:, 1], 100 + np.arange(20))
+    np.testing.assert_array_equal(final_state.active_mask, [False, True])
 
 
 def _primitive_names(jaxpr):

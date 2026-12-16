@@ -15,6 +15,7 @@
 import os
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 from vllm.config import ModelConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -953,6 +954,298 @@ class TestTPUWorker:
             worker.bind_raiden_sync(worker_index=0)
             mock_sync_cls.assert_called_once()
             assert mock_sync_cls.call_args.kwargs["worker_index"] == 3
+            assert "delta_layers" not in mock_sync_cls.call_args.kwargs
+
+    def test_init_weight_transfer_engine_omits_delta_layers_by_default(
+            self, mock_vllm_config):
+        worker = self._weight_update_worker(mock_vllm_config)
+        worker.bind_raiden_sync = MagicMock()
+        worker.init_weight_transfer_engine({
+            "worker_index": 2,
+            "parallelism": 4,
+            "job_name": "rollout",
+        })
+        worker.bind_raiden_sync.assert_called_once_with(
+            worker_index=2,
+            parallelism=4,
+            job_name="rollout",
+        )
+        worker.bind_raiden_sync.reset_mock()
+        worker.init_weight_transfer_engine({"delta_layers": None})
+        assert "delta_layers" not in worker.bind_raiden_sync.call_args.kwargs
+
+    def test_bind_raiden_sync_forwards_delta_layers_and_checks_rebind(
+            self, mock_vllm_config):
+        from types import SimpleNamespace
+
+        from tpu_inference.rl import raiden_worker_sync
+
+        worker = self._weight_update_worker(mock_vllm_config)
+
+        class _FakeDevice:
+            platform = "tpu"
+
+        fake_dev = _FakeDevice()
+        fake_mesh = SimpleNamespace(axis_names=("x", ), shape={"x": 1})
+        fake_sharding = SimpleNamespace(
+            mesh=fake_mesh,
+            spec=("x", ),
+            shard_shape=lambda shape: shape,
+            devices_indices_map=lambda shape: {
+                fake_dev: (slice(0, 4), slice(0, 8)),
+            },
+        )
+        fake_arr = SimpleNamespace(
+            shape=(4, 8),
+            ndim=2,
+            size=32,
+            nbytes=64,
+            dtype=raiden_worker_sync.jnp.dtype(
+                raiden_worker_sync.jnp.bfloat16),
+            devices=lambda: [fake_dev],
+            sharding=fake_sharding,
+            addressable_shards=[
+                SimpleNamespace(device=fake_dev,
+                                data=SimpleNamespace(nbytes=64))
+            ],
+        )
+        state = {"base": {"decoder": {"layers_0": {"wi": fake_arr}}}}
+        worker.get_weights_state = MagicMock(return_value=state)
+
+        raw_key = "['base']['decoder']['layers_0']['wi']"
+        canonical_key = "decoder.layers.0.wi"
+        delta_layers = {
+            raw_key: {
+                "capacity": 64,
+                "trainer_shards": [2, 4],
+            }
+        }
+
+        class FakeNativeSync:
+
+            def __init__(self, arrays, **kwargs):
+                self.arrays = arrays
+                self.kwargs = kwargs
+                self.local_port = 5555
+                self.listener_port = 6666
+                self.num_shards = 1
+                self.rebound = 0
+
+            def bind_weights(self, arrays):
+                self.arrays = arrays
+                self.rebound += 1
+
+            def delta_patch_layers(self):
+                return [{
+                    "patch_layer_idx": 1,
+                    "weight_layer_idx": 0,
+                    "patch_capacity": 64,
+                    "segment_words": 81,
+                    "segments_per_shard": [8],
+                }]
+
+        with patch.object(
+                raiden_worker_sync,
+                "_ws_lib",
+                SimpleNamespace(WeightSynchronizer=FakeNativeSync),
+        ):
+            # Failed initial bind does not cache a broken RaidenWorkerSync.
+            with pytest.raises(RuntimeError, match="not bound"):
+                worker.bind_raiden_sync(
+                    worker_index=1,
+                    parallelism=8,
+                    job_name="replica_0",
+                    delta_layers={
+                        "nonexistent": {
+                            "capacity": 64,
+                            "trainer_shards": [2, 4],
+                        }
+                    },
+                )
+            assert worker._raiden_rl_weight_sync is None
+
+            worker.init_weight_transfer_engine({
+                "worker_index": 1,
+                "parallelism": 8,
+                "job_name": "replica_0",
+                "delta_layers": delta_layers,
+            })
+            sync = worker._raiden_rl_weight_sync
+            assert sync is not None
+            assert sync._sync.kwargs["delta_layers"] == {
+                0: {
+                    "patch_capacity": 64,
+                    "sender_shards": [2, 4],
+                }
+            }
+
+            # Rebind with equivalent canonical key and tuple trainer_shards succeeds.
+            worker.bind_raiden_sync(
+                worker_index=1,
+                parallelism=8,
+                job_name="replica_1",
+                delta_layers={
+                    canonical_key: {
+                        "capacity": 64,
+                        "trainer_shards": (2, 4),
+                    }
+                },
+            )
+            assert sync.job_name == "replica_1"
+            assert sync._sync.rebound == 1
+
+            # Rebind omitting delta_layers preserves existing config.
+            worker.bind_raiden_sync(worker_index=1,
+                                    parallelism=8,
+                                    job_name="replica_2")
+            assert sync.job_name == "replica_2"
+            assert sync._sync.rebound == 2
+
+            # Rebind with different delta_layers fails loudly without mutating state.
+            with pytest.raises(RuntimeError, match="delta_layers"):
+                worker.bind_raiden_sync(worker_index=9,
+                                        parallelism=8,
+                                        job_name="bad_replica",
+                                        delta_layers={})
+            assert sync.job_name == "replica_2"
+            assert sync.worker_index == 1
+            assert sync._sync.rebound == 2
+
+    def test_get_weight_mesh_shapes_is_readonly_and_canonical(
+            self, mock_vllm_config):
+        worker = self._weight_update_worker(mock_vllm_config)
+
+        class _FakeDevice:
+            platform = "tpu"
+
+        class _FakeSharding:
+
+            def __init__(self, mesh_shape):
+                self._mesh_shape = mesh_shape
+
+            def shard_shape(self, global_shape):
+                return tuple(g // m
+                             for g, m in zip(global_shape, self._mesh_shape))
+
+        created_arrays = []
+
+        class _FakeArray:
+
+            def __init__(self, shape, dtype, sharding):
+                self.shape = shape
+                self.dtype = np.dtype(dtype)
+                self.ndim = len(shape)
+                self.sharding = sharding
+                self.block_calls = 0
+                created_arrays.append(self)
+
+            def devices(self):
+                return {_FakeDevice()}
+
+            def block_until_ready(self):
+                self.block_calls += 1
+                return self
+
+        state = {
+            "base": {
+                "decoder": {
+                    "layers_0": {
+                        "moe": {
+                            "routed_experts": {
+                                "wo_scale":
+                                _FakeArray((512, 1, 4096), np.float32,
+                                           _FakeSharding((8, 1, 1))),
+                            },
+                            "shared_expert": {
+                                "wi_0": {
+                                    "kernel":
+                                    _FakeArray((4096, 1024), np.float32,
+                                               _FakeSharding((1, 8))),
+                                },
+                            },
+                        },
+                        "cache": {
+                            "k":
+                            _FakeArray((4, 8), np.float32, _FakeSharding(
+                                (1, 1))),
+                        },
+                    },
+                },
+                "token_embedder": {
+                    "embedding":
+                    _FakeArray((248320, 4096), np.float32, _FakeSharding(
+                        (8, 1))),
+                },
+            }
+        }
+        worker.get_weights_state = MagicMock(return_value=state)
+
+        with patch("tpu_inference.rl.raiden_worker_sync.RaidenWorkerSync"
+                   ) as mock_sync_cls:
+            mesh_shapes = worker.get_weight_mesh_shapes()
+            mock_sync_cls.assert_not_called()
+
+        assert worker._raiden_rl_weight_sync is None
+        assert all(a.block_calls == 0 for a in created_arrays)
+        assert mesh_shapes == {
+            "decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1],
+            "decoder.layers.0.moe.shared_expert.wi.0.kernel": [1, 8],
+            "token_embedder.embedding": [8, 1],
+        }
+
+        # Conflicting canonical keys fail loudly instead of silently overwriting.
+        conflict_state = {
+            "base": {
+                "w": _FakeArray((8, 8), np.float32, _FakeSharding((2, 4)))
+            },
+            "model": {
+                "w": _FakeArray((8, 8), np.float32, _FakeSharding((4, 2)))
+            },
+        }
+        worker.get_weights_state = MagicMock(return_value=conflict_state)
+        with pytest.raises(RuntimeError, match="ambiguous"):
+            worker.get_weight_mesh_shapes()
+
+    def test_raiden_h2d_attaches_round_metrics_without_extra_rpc(
+            self, mock_vllm_config):
+        worker = self._weight_update_worker(mock_vllm_config)
+        fake_sync = MagicMock()
+        fake_sync.round_metrics.return_value = {
+            "h2h_recv_span_ms": 150.0,
+            "h2d_active_ms": 25.0,
+            "h2d_span_ms": 140.0,
+            "h2d_work_ms": 30.0,
+            "h2d_tail_ms": 3.0,
+            "delta_validate_ms": 0.0,
+            "delta_apply_ms": 0.0,
+            "delta_h2d_ms": 0.0,
+        }
+        raw_checksums = {"__grand_total__": 42.0}
+        fake_sync.checksums.return_value = raw_checksums
+        worker._raiden_rl_weight_sync = fake_sync
+
+        with patch("tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
+                   False):
+            res = worker.raiden_h2d(uuid=7)
+        fake_sync.h2d.assert_called_once_with(uuid=7)
+        assert res == {
+            "__raiden_metrics__": fake_sync.round_metrics.return_value
+        }
+
+        with patch("tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
+                   True):
+            res_verify = worker.raiden_h2d(uuid=8)
+        assert res_verify["__grand_total__"] == 42.0
+        assert res_verify[
+            "__raiden_metrics__"] == fake_sync.round_metrics.return_value
+        # checksums() dict is copied rather than mutated in-place.
+        assert "__raiden_metrics__" not in raw_checksums
+
+        # Empty metrics omits "__raiden_metrics__".
+        fake_sync.round_metrics.return_value = {}
+        with patch("tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
+                   False):
+            assert worker.raiden_h2d(uuid=9) == {}
 
     def test_get_mamba_num_blocks_excludes_spec_scratch_in_align_mode(
             self, mock_vllm_config):
