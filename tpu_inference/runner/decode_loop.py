@@ -487,7 +487,8 @@ def _decode_core_impl(
         eos_flag = carry[-1]
         not_done = i < loop_bound
         if continue_decode_eos_check_interval <= 0:
-            # eos_flag carries "every row is done" in this mode (_all_done).
+            # eos_flag carries "every row is done" in this mode (_all_done);
+            # it stays False under fixed_trip_count.
             return jnp.logical_and(not_done, jnp.logical_not(eos_flag))
         should_check_eos = (i % continue_decode_eos_check_interval == 0)
         return jnp.logical_and(
@@ -512,8 +513,13 @@ def _decode_core_impl(
             # No per-step any-EOS exit in this mode, so the compiler can drop
             # the per-step `any_hit_eos` reduction, a cross-DP all-reduce over
             # every device on each decode iteration. The flag carries the
-            # periodic all-done test instead.
-            new_eos_flag = _all_done(i, new_mask)
+            # periodic all-done test instead, except under fixed_trip_count:
+            # its trip count must not depend on the data, so the flag stays
+            # False and the loop runs exactly loop_bound iterations.
+            if fixed_trip_count:
+                new_eos_flag = eos_flag
+            else:
+                new_eos_flag = _all_done(i, new_mask)
         else:
             new_eos_flag = jnp.logical_or(eos_flag, hit)
         return _pack(i + 1, next_ct, new_mask, new_pos, new_sl, kvc, tb, eb,
