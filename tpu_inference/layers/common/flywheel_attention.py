@@ -715,7 +715,7 @@ def attention_group_page_sizes(
     for gid, kv_cache_group in enumerate(kv_cache_groups):
         if any(
                 isinstance(s, AttentionSpec)
-                for s in kv_cache_group.distinct_specs):
+                for s in kv_cache_group.kv_cache_specs.values()):
             page_sizes[gid] = kv_cache_group.block_size
     return page_sizes
 
