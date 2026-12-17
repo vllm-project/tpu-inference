@@ -530,7 +530,8 @@ class TestTPUWorker:
     @patch('tpu_inference.worker.tpu_worker.utils')
     def test_determine_available_memory_multihost_sync_failure(
             self, mock_utils, mock_vllm_config):
-        """If the cross-host gather fails, the per-host budget is kept."""
+        """If the cross-host gather fails, the error propagates (no silent
+        per-host fallback that would let KV shapes diverge)."""
         mock_utils.hbm_usage_bytes.return_value = [
             (100 * 1024**3, 1000 * 1024**3), (200 * 1024**3, 1000 * 1024**3)
         ]
@@ -543,9 +544,8 @@ class TestTPUWorker:
         with patch("jax.process_count", return_value=2), patch(
                 "jax.experimental.multihost_utils.process_allgather",
                 side_effect=RuntimeError("collective failed")):
-            available_mem = worker.determine_available_memory()
-
-        assert available_mem == 1500 * 1024**3
+            with pytest.raises(RuntimeError, match="collective failed"):
+                worker.determine_available_memory()
 
     @patch('tpu_inference.worker.tpu_worker.utils')
     def test_determine_available_memory_single_host_skips_gather(
@@ -567,6 +567,85 @@ class TestTPUWorker:
 
         mock_allgather.assert_not_called()
         assert available_mem == 1500 * 1024**3
+
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    def test_determine_available_memory_pipeline_parallel_skips_gather(
+            self, mock_utils, mock_vllm_config):
+        """PP: EngineCore reconciles the block count across stages, so there
+        is no byte-level min across hosts."""
+        mock_utils.hbm_usage_bytes.return_value = [
+            (100 * 1024**3, 1000 * 1024**3), (200 * 1024**3, 1000 * 1024**3)
+        ]
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=['tpu:0', 'tpu:1'])
+        worker.parallel_config.pipeline_parallel_size = 2
+
+        with patch("jax.process_count", return_value=2), patch(
+                "jax.experimental.multihost_utils.process_allgather"
+        ) as mock_allgather:
+            available_mem = worker.determine_available_memory()
+
+        mock_allgather.assert_not_called()
+        assert available_mem == 1500 * 1024**3
+
+    @patch('tpu_inference.worker.tpu_worker.logger')
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    def test_determine_available_memory_multihost_equal_budgets_not_logged(
+            self, mock_utils, mock_logger, mock_vllm_config):
+        """Hosts that agree on a budget that is not MiB-aligned log no
+        cross-host delta; the budget is floored to whole MiB."""
+        mock_utils.hbm_usage_bytes.return_value = [
+            (100 * 1024**3 + 123, 1000 * 1024**3),
+            (200 * 1024**3, 1000 * 1024**3)
+        ]
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=['tpu:0', 'tpu:1'])
+        local_mib = (1500 * 1024**3 - 123) // 1024**2
+
+        with patch("jax.process_count", return_value=2), patch(
+                "jax.experimental.multihost_utils.process_allgather",
+                return_value=np.array([local_mib, local_mib], dtype=np.int32)):
+            available_mem = worker.determine_available_memory()
+
+        assert available_mem == local_mib * 1024**2
+        assert not any("min-sync" in str(c.args[0])
+                       for c in mock_logger.info.call_args_list)
+
+    @patch('tpu_inference.worker.tpu_worker.utils')
+    def test_determine_available_memory_multihost_local_sub_mib(
+            self, mock_utils, mock_vllm_config):
+        """A host with less than 1 MiB left reports its own shortage, not
+        'Another host has no HBM left', after joining the gather."""
+        # 1800 GiB cap and 512 KiB left on this host.
+        mock_utils.hbm_usage_bytes.return_value = [
+            (900 * 1024**3, 1000 * 1024**3),
+            (900 * 1024**3 - 512 * 1024, 1000 * 1024**3)
+        ]
+        worker = TPUWorker(vllm_config=mock_vllm_config,
+                           local_rank=0,
+                           rank=0,
+                           distributed_init_method="test_method",
+                           devices=['tpu:0', 'tpu:1'])
+        gathered = []
+
+        def fake_allgather(x):
+            gathered.append(x)
+            return np.array([0, 1500 * 1024], dtype=np.int32)
+
+        with patch("jax.process_count", return_value=2), patch(
+                "jax.experimental.multihost_utils.process_allgather",
+                side_effect=fake_allgather):
+            with pytest.raises(ValueError, match="exceeds"):
+                worker.determine_available_memory()
+
+        assert len(gathered) == 1
+        assert int(gathered[0]) == 0
 
     @patch('tpu_inference.worker.tpu_worker.utils')
     def test_determine_available_memory_multihost_other_host_exhausted(
