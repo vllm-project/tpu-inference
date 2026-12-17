@@ -621,10 +621,11 @@ class TPUWorker(WorkerBase):
             total_hbm_avail = _min_sync_hbm_bytes(total_hbm_avail)
 
         if local_hbm_avail < _MIB:
-            raise ValueError(f"{total_hbm_used_gb=}GiB exceeds "
-                             f"{total_hbm_limit_cap_gb=}GiB by "
-                             f"{-total_hbm_avail_gb}GiB. Please consider "
-                             f"increasing --gpu-memory-utilization from "
+            raise ValueError(f"{total_hbm_used_gb=}GiB leaves "
+                             f"{total_hbm_avail_gb}GiB of "
+                             f"{total_hbm_limit_cap_gb=}GiB for the KV cache "
+                             "on this host (less than 1 MiB). Please consider "
+                             "increasing --gpu-memory-utilization from "
                              f"{gpu_memory_utilization} to a larger value.")
         if total_hbm_avail <= 0:
             min_hbm_avail_gb = round(total_hbm_avail / utils.GBYTES, 2)

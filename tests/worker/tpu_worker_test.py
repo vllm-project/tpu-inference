@@ -496,10 +496,13 @@ class TestTPUWorker:
         expected_mem = int(2000 * 1024**3 * 0.92 - 300 * 1024**3)
         assert available_mem == expected_mem
 
+    @pytest.mark.parametrize("smaller_first", [False, True])
+    @patch('tpu_inference.worker.tpu_worker.logger')
     @patch('tpu_inference.worker.tpu_worker.utils')
     def test_determine_available_memory_multihost_min_sync(
-            self, mock_utils, mock_vllm_config):
-        """Multi-host: every host adopts the smallest per-host budget."""
+            self, mock_utils, mock_logger, smaller_first, mock_vllm_config):
+        """Multi-host: every host adopts the smallest per-host budget, wherever
+        it sits in the gather, and logs the cross-host delta."""
         mock_utils.hbm_usage_bytes.return_value = [
             (100 * 1024**3, 1000 * 1024**3), (200 * 1024**3, 1000 * 1024**3)
         ]
@@ -511,9 +514,13 @@ class TestTPUWorker:
         local_mib = 1500 * 1024  # 1500 GiB free on this host
         gathered = []
 
+        budgets = [local_mib, local_mib - 10]
+        if smaller_first:
+            budgets.reverse()
+
         def fake_allgather(x):
             gathered.append(x)
-            return np.array([local_mib, local_mib - 10], dtype=np.int32)
+            return np.array(budgets, dtype=np.int32)
 
         with patch("jax.process_count", return_value=2), patch(
                 "jax.experimental.multihost_utils.process_allgather",
@@ -526,6 +533,8 @@ class TestTPUWorker:
         assert int(gathered[0]) == local_mib
         # The smallest host budget, scaled back to bytes.
         assert available_mem == (local_mib - 10) * 1024**2
+        assert any("min-sync" in str(c.args[0])
+                   for c in mock_logger.info.call_args_list)
 
     @patch('tpu_inference.worker.tpu_worker.utils')
     def test_determine_available_memory_multihost_sync_failure(
@@ -641,7 +650,8 @@ class TestTPUWorker:
         with patch("jax.process_count", return_value=2), patch(
                 "jax.experimental.multihost_utils.process_allgather",
                 side_effect=fake_allgather):
-            with pytest.raises(ValueError, match="exceeds"):
+            with pytest.raises(ValueError,
+                               match="for the KV cache on this host"):
                 worker.determine_available_memory()
 
         assert len(gathered) == 1
@@ -690,7 +700,8 @@ class TestTPUWorker:
         with patch("jax.process_count", return_value=2), patch(
                 "jax.experimental.multihost_utils.process_allgather",
                 side_effect=fake_allgather):
-            with pytest.raises(ValueError, match="exceeds"):
+            with pytest.raises(ValueError,
+                               match="for the KV cache on this host"):
                 worker.determine_available_memory()
 
         # Joined the collective before raising, so the other hosts are not
