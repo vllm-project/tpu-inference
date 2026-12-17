@@ -715,12 +715,13 @@ class JinaBertForSequenceClassification(JinaBertForMaskedLM):
 
     Serve with `--runner pooling --convert classify` (required: vLLM resolves
     `--convert auto` to "none" for registered pooling architectures):
-    `/classify` returns softmax(classifier(mean_pool(hidden))). The head is
+    `/classify` returns activated scores (sigmoid for 1 label, softmax
+    otherwise) of `classifier(mean_pool(hidden))`. The head is
     `classifier.weight` [num_labels, hidden] / `classifier.bias` [num_labels]
     in the checkpoint, kept in float32 and applied at HIGHEST matmul
     precision whatever the encoder dtype, so scores near a decision threshold
     match the PyTorch reference. With device pooling (default) the mean
-    pooling, head and softmax are computed on the TPU (fused into the model
+    pooling, head and activation are computed on the TPU (fused into the model
     step for <= FUSED_POOLING_MAX_REQS requests), and only
     [num_requests, num_labels] is copied to the host.
     """

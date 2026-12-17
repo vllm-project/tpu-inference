@@ -33,8 +33,10 @@ What is timed (all on the real checkpoint, float32 params, like the server):
   (mean pooling + normalization), i.e. the device and pooling part of the
   engine step, for the pooling paths available at this commit: ``old`` (the
   pooler under torchax's dispatch modes, `TPU_POOLING_FAST_PATH=0`),
-  ``fast`` (plain torch, the default) and ``device`` (mean pooling on the
-  TPU, `JINA_BERT_DEVICE_POOLING=1`).
+  ``fast`` (plain torch, `JINA_BERT_DEVICE_POOLING=0`), ``device`` (separate
+  TPU mean pooling, `JINA_BERT_DEVICE_POOLING=1, JINA_BERT_FUSED_POOLING=0`),
+  and ``fused`` (mean + L2 norm fused into the model forward XLA executable,
+  the default).
 
 Each measurement: `--warmup` untimed runs, then `--runs` (>= 100) timed runs;
 the JSON reports median / p90 / mean / min in milliseconds. `--trace-dir`

@@ -30,7 +30,6 @@ import numpy as np
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
-
 from jax.sharding import Mesh
 
 from tpu_inference.kernels.jina_bert_megakernel import chunked as mk_chunked

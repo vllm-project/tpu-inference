@@ -15,7 +15,10 @@ from jax.experimental.pallas import tpu as pltpu
 
 from tpu_inference.kernels.flash_attention.tuned_params import (
     TuningKey, get_tuned_params)
+from tpu_inference.logger import init_logger
 from tpu_inference.utils import align_to
+
+logger = init_logger(__name__)
 
 DEFAULT_MASK_VALUE = -0.7 * float(jnp.finfo(jnp.dtype("float32")).max)
 NUM_LANES = 128
@@ -88,10 +91,16 @@ def _encoder_default_block_sizes(
     """
     try:
         vmem_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes)
-    except Exception:
+    except (RuntimeError, ValueError, AttributeError, TypeError) as e:
+        logger.debug("Falling back to default VMEM capacity estimate: %s", e)
         vmem_bytes = 128 * 1024 * 1024
     if vmem_limit_bytes is not None:
         vmem_bytes = min(vmem_bytes, vmem_limit_bytes)
+    elif vmem_bytes < 128 * 1024 * 1024:
+        # On smaller-VMEM chips (e.g. v5e = 32 MiB), Mosaic's default scoped
+        # VMEM limit is half of physical VMEM (16 MiB) when vmem_limit_bytes
+        # is unset, which cannot fit 512x512 tiles.
+        vmem_bytes = vmem_bytes // 2
     if q_len >= 1024 and vmem_bytes >= 32 * 1024 * 1024:
         b = 512
     elif q_len >= 256:

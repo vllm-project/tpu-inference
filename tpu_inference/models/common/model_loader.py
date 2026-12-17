@@ -462,6 +462,7 @@ def get_flax_model(
                     fused_max_reqs=FUSED_POOLING_MAX_REQS
                     if envs.JINA_BERT_FUSED_POOLING else 0,
                     calibrated=calibrated,
+                    pooler=pooler,
                 )
                 fuse_classifier = device_mean_pooler is not None
         elif getattr(model_class, "supports_device_mean_pooling", False):
@@ -476,7 +477,8 @@ def get_flax_model(
                     fused_max_reqs=FUSED_POOLING_MAX_REQS
                     if envs.JINA_BERT_FUSED_POOLING else 0,
                 )
-        elif os.getenv("JINA_BERT_DEVICE_POOLING"):
+        elif (os.getenv("JINA_BERT_DEVICE_POOLING")
+              and envs.JINA_BERT_DEVICE_POOLING):
             logger.warning(
                 "JINA_BERT_DEVICE_POOLING is set but %s does not support "
                 "device mean pooling; using vLLM's CPU pooler.",

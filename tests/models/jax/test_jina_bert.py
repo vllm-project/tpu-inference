@@ -31,14 +31,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import torch
 from flax.typing import PRNGKey
 from jax.sharding import Mesh
 from vllm.config import ModelConfig, set_current_vllm_config
 from vllm.model_executor.model_loader import LoadConfig, get_model_loader
 
 from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.models.jax.jina_bert import (JinaBertForMaskedLM,
-                                                get_alibi_slopes)
+from tpu_inference.models.jax.jina_bert import (
+    JinaBertForMaskedLM, JinaBertForSequenceClassification, get_alibi_slopes)
 
 MODEL_ID = "jinaai/jina-embeddings-v2-small-en"
 
@@ -130,6 +131,70 @@ def test_alibi_slopes_reference():
     np.testing.assert_allclose(slopes, expected, rtol=1e-12)
     # Non-power-of-2 head counts follow the interleaving rule.
     assert len(get_alibi_slopes(12)) == 12
+
+
+def test_sequence_classification_load_weights_and_classifier_params(rng, mesh):
+    """JinaBertForSequenceClassification keeps classifier weights in float32
+    even when the encoder dtype is bfloat16, and exposes (hidden, num_labels)
+    and (num_labels,) arrays from classifier_params()."""
+    hidden_size = 32
+    num_labels = 3
+    hf_config = types.SimpleNamespace(
+        vocab_size=64,
+        hidden_size=hidden_size,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=64,
+        type_vocab_size=2,
+        layer_norm_eps=1e-12,
+        num_labels=num_labels,
+    )
+    cfg = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            hf_config=hf_config,
+            dtype=jnp.bfloat16,
+            max_model_len=128,
+        ),
+        scheduler_config=types.SimpleNamespace(max_num_batched_tokens=128),
+        quant_config=None,
+    )
+
+    with jax.set_mesh(mesh):
+        model = JinaBertForSequenceClassification(cfg, rng, mesh)
+
+    assert model.num_labels == num_labels
+    assert model.supports_device_classifier is True
+
+    # Distinct non-symmetric values so transpose or label-swap bugs surface.
+    weight_hf = torch.arange(num_labels * hidden_size, dtype=torch.float32
+                             ).reshape(num_labels, hidden_size) * 0.01 - 0.5
+    bias_hf = torch.tensor([0.15, -0.42, 0.87], dtype=torch.float32)
+
+    loaded = model.load_weights([
+        ("classifier.weight", weight_hf.to(torch.float16)),
+        ("classifier.bias", bias_hf.to(torch.float16)),
+        # Ignored MLM / pooler tensors must be skipped cleanly.
+        ("cls.predictions.bias", torch.zeros(64)),
+        ("pooler.dense.bias", torch.zeros(hidden_size)),
+    ])
+    assert "classifier.weight" in loaded
+    assert "classifier.bias" in loaded
+
+    kernel, bias = model.classifier_params()
+    assert kernel.dtype == jnp.float32
+    assert bias.dtype == jnp.float32
+    assert kernel.shape == (hidden_size, num_labels)
+    assert bias.shape == (num_labels, )
+    # Verify classifier.* bypassed the encoder's bfloat16 cast (float16->float32
+    # preserves exact fp16 precision rather than rounding to bf16's 7-bit mantissa).
+    np.testing.assert_allclose(np.asarray(kernel),
+                               weight_hf.to(torch.float16).float().numpy().T,
+                               rtol=0,
+                               atol=1e-6)
+    np.testing.assert_allclose(np.asarray(bias),
+                               bias_hf.to(torch.float16).float().numpy(),
+                               rtol=0,
+                               atol=1e-6)
 
 
 class TestJinaBert:

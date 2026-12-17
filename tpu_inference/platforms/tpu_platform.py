@@ -239,6 +239,7 @@ class TpuPlatform(Platform):
         "SKIP_MAMBA_SCHEDULER_BLOCKS",
         "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW",
         "TPU_MESH_ATTN_DP_RING",
+        "TPU_POOLING_FAST_PATH",
     ]
 
     @classmethod
@@ -376,6 +377,17 @@ class TpuPlatform(Platform):
                                              and not incompatible else "0")
         logger.info("Resolved TPU_MULTIPROCESS_DP=%s",
                     os.environ["TPU_MULTIPROCESS_DP"])
+
+    @classmethod
+    def pre_register_and_update(cls, parser=None) -> None:
+        """Register TPU-only compat architectures before ModelConfig validation.
+
+        Runs after `vllm.platforms` has finished initializing (avoiding
+        circular imports during `import tpu_inference`) and before
+        `create_model_config` in both API-server and offline engine processes.
+        """
+        from tpu_inference import _register_vllm_compat_archs
+        _register_vllm_compat_archs()
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:

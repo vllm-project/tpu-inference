@@ -3316,7 +3316,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                 else spec_decode_metadata.final_logits_indices)
 
         # Put to device
-        if self.skip_sampling_metadata:
+        if self.skip_sampling_metadata is True:
             # Unused by the pooling branch of _execute_model.
             sampling_metadata = TPUSupportedSamplingMetadata()
         else:

@@ -32,7 +32,7 @@ from jax import lax
 
 
 def segment_ids(seq_lens: jax.Array, num_tokens: int) -> jax.Array:
-    """Segment id per token, as in `encoder_only_flash_attention`."""
+    """Segment id per token (`0..R-1` for real requests, `R` for padding)."""
     num_seqs = seq_lens.shape[0]
     return jnp.repeat(jnp.arange(num_seqs + 1, dtype=jnp.int32),
                       jnp.concatenate([

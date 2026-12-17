@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Device sequence classification (mean pool + linear head + softmax) vs
+"""Device sequence classification (mean pool + linear head + activation) vs
 vLLM's CPU classify pooler. Runs anywhere (CPU is fine)."""
 
 import jax
@@ -37,11 +37,11 @@ HIDDEN = 64
 LABELS = 2
 
 
-def _head(seed=1):
+def _head(seed=1, num_labels=LABELS):
     rng = np.random.default_rng(seed)
-    kernel = rng.standard_normal((HIDDEN, LABELS)).astype(np.float32) * 0.3
-    bias = rng.standard_normal((LABELS, )).astype(np.float32)
-    lin = torch.nn.Linear(HIDDEN, LABELS)
+    kernel = rng.standard_normal((HIDDEN, num_labels)).astype(np.float32) * 0.3
+    bias = rng.standard_normal((num_labels, )).astype(np.float32)
+    lin = torch.nn.Linear(HIDDEN, num_labels)
     with torch.no_grad():
         lin.weight.copy_(torch.from_numpy(kernel.T.copy()))
         lin.bias.copy_(torch.from_numpy(bias))
@@ -139,3 +139,63 @@ def test_calibrated_pooler_config_falls_back(mesh):
                                             mesh,
                                             256,
                                             calibrated=True) is None
+
+
+def test_non_pooler_classify_activation_falls_back(mesh):
+    """Multi-label or regression classify heads (non-PoolerClassify activation)
+    must fall back to vLLM's CPU pooler."""
+    from vllm.model_executor.layers.pooler.activations import PoolerIdentity
+
+    kernel, bias, lin = _head()
+    # Standard PoolerClassify is accepted.
+    assert DeviceSeqClassifier.maybe_create(
+        kernel, bias, mesh, 256, pooler=_cpu_pooler(lin)) is not None
+
+    # Regression / identity activation must fall back to CPU pooler.
+    head = ClassifierPoolerHead(classifier=lin,
+                                head_dtype=torch.float32,
+                                activation=PoolerIdentity())
+    reg_pooler = DispatchPooler({"classify": SequencePooler(MeanPool(), head)})
+    assert DeviceSeqClassifier.maybe_create(kernel,
+                                            bias,
+                                            mesh,
+                                            256,
+                                            pooler=reg_pooler) is None
+
+
+@pytest.mark.parametrize("use_activation", [None, True, False, "mixed"])
+def test_single_label_classifier_uses_sigmoid_matching_cpu_pooler(
+        mesh, use_activation):
+    """num_labels == 1 (cross-encoder/reranker) must apply sigmoid, not softmax."""
+    kernel, bias, lin = _head(seed=7, num_labels=1)
+    lens = [5, 11, 3]
+    num_tokens = 32
+    act = ([i % 2 == 0 for i in range(len(lens))]
+           if use_activation == "mixed" else use_activation)
+    hidden, nst = _step(lens, num_tokens, seed=9)
+    meta = _metadata(lens, act)
+    want = pool_on_host(_cpu_pooler(lin), hidden, meta, nst, nst)
+
+    # Standalone device path.
+    clf = DeviceSeqClassifier.maybe_create(kernel,
+                                           bias,
+                                           mesh,
+                                           256,
+                                           fused_max_reqs=16)
+    got = clf(hidden, meta, nst)
+    assert got is not None and len(got) == len(want)
+    for idx, (g, w) in enumerate(zip(got, want)):
+        assert g.shape == (1, ) and g.dtype == torch.float32
+        torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)
+        is_act = (act[idx] if isinstance(act, list) else act)
+        if is_act is True:
+            # Softmax on a single logit would trivially return 1.0.
+            assert 0.0 < float(g.item()) < 1.0
+
+    # Fused path must match standalone and CPU reference.
+    seq_lens = jnp.asarray(np.pad(nst, (0, 16 - len(nst))))
+    aux = list(classify_from_seq_lens(hidden, seq_lens, kernel, bias, 16))
+    got_fused = clf(hidden, meta, nst, aux_hidden_states=aux)
+    assert got_fused is not None and len(got_fused) == len(want)
+    for g, w in zip(got_fused, want):
+        torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)

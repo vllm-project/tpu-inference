@@ -30,8 +30,8 @@ s -= slope_h * |row_ids - col_ids|          # after s *= sm_scale
 Key properties:
 
 - **No O(T²) memory.** Peak extra HBM is the slope operand:
-  `num_heads × 8 × 128` floats (~4 KB). Warmup temporaries at 8192 drop from
-  ~16.9 GB to well under 1 GB.
+  `num_heads × 8 × 128` floats (~4 KB per head, ~32 KB for 8 heads). Warmup
+  temporaries at 8192 drop from ~16.9 GB to well under 1 GB.
 - **Correct for ragged batches.** The runner concatenates sequences into one
   token stream; cross-sequence pairs are masked by the kernel's segment IDs.
   For pairs within a sequence, global `|i - j|` equals within-sequence

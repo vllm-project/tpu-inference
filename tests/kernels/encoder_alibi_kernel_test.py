@@ -19,6 +19,8 @@ both kernel paths (multi-step kv loop and single-step). Requires TPU.
 """
 
 import math
+from types import SimpleNamespace
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -282,6 +284,36 @@ class EncoderAlibiKernelTest(parameterized.TestCase):
                                          1024).block_q,
             256,
         )
+        # v5e (32 MiB physical VMEM): when vmem_limit_bytes is None, Mosaic
+        # uses a 16 MiB default scoped VMEM limit, so the heuristic halves
+        # physical VMEM (<128 MiB) and selects 256x256 instead of 512x512.
+        with mock.patch(
+                "tpu_inference.kernels.flash_attention.kernel.pltpu.get_tpu_info",
+                return_value=SimpleNamespace(vmem_capacity_bytes=32 * 1024 *
+                                             1024),
+        ):
+            self.assertEqual(
+                _encoder_default_block_sizes(2048,
+                                             vmem_limit_bytes=None).block_q,
+                256,
+            )
+            self.assertEqual(
+                _encoder_default_block_sizes(2048,
+                                             vmem_limit_bytes=32 * 1024 *
+                                             1024).block_q,
+                512,
+            )
+        # v6e (128 MiB physical VMEM) keeps 512x512 with vmem_limit_bytes=None.
+        with mock.patch(
+                "tpu_inference.kernels.flash_attention.kernel.pltpu.get_tpu_info",
+                return_value=SimpleNamespace(vmem_capacity_bytes=128 * 1024 *
+                                             1024),
+        ):
+            self.assertEqual(
+                _encoder_default_block_sizes(2048,
+                                             vmem_limit_bytes=None).block_q,
+                512,
+            )
         q = jnp.zeros((2, 4, 256, 64), jnp.float32)
         k = jnp.zeros((2, 4, 256, 64), jnp.float32)
         v = jnp.zeros((2, 4, 256, 64), jnp.float32)

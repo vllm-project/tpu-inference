@@ -16,9 +16,9 @@
 vLLM resolves architectures like "JinaBertForMaskedLM" through its own
 ModelRegistry at config time (to determine, among other things, that this is
 a pooling model). vLLM upstream has no JinaBert implementation, so we
-register this shim. It is deliberately torch-only (no tpu_inference/JAX
-imports): the registry inspects it — possibly in a subprocess — but never
-instantiates or executes it. The real model is the JAX implementation in
+register this lightweight torch shim (no JAX/model code of its own): the
+registry inspects it — possibly in a subprocess — but never instantiates or
+executes it. The real model is the JAX implementation in
 `tpu_inference.models.jax.jina_bert`, dispatched via tpu-inference's own
 registry.
 """

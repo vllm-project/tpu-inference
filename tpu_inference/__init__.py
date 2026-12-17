@@ -82,34 +82,38 @@ else:
             f"Error occurred while logging TPU info: {e}. Are you running on CPU?"
         )
 
+# JAX-native encoder-only JinaBert architectures; their vLLM-side classes are
+# registry-compatibility shims (see models/vllm/jina_bert_compat.py). Defined
+# here (zero heavy imports) and shared with models/vllm/experimental/__init__.py
+# so API-server and engine processes stay in sync without triggering
+# models/vllm/__init__.py during platform initialization.
+JINA_BERT_COMPAT_ARCHS = {
+    "JinaBertForMaskedLM":
+    "tpu_inference.models.vllm.jina_bert_compat:JinaBertForMaskedLM",
+    "JinaBertModel":
+    "tpu_inference.models.vllm.jina_bert_compat:JinaBertForMaskedLM",
+    "JinaBertForSequenceClassification":
+    "tpu_inference.models.vllm.jina_bert_compat:"
+    "JinaBertForSequenceClassification",
+}
+
 
 def _register_vllm_compat_archs():
     """Register TPU-only architectures with vLLM's ModelRegistry.
 
-    The `vllm.general_plugins` entrypoint (register_layers) fires before
-    engine-config creation in the offline LLM path, but NOT in the API-server
-    process — which still validates ModelConfig against the registry. This
-    module is imported in every vLLM process via platform resolution (before
-    config creation), so registering here covers the API server too. Lazy
-    string references keep the import cost negligible.
+    Called from `TpuPlatform.pre_register_and_update` (before `ModelConfig`
+    creation in both API-server and engine processes) rather than at module
+    import time: `tpu_inference` is imported while `vllm.platforms` is still
+    initializing, and importing `vllm.ModelRegistry` during platform init
+    triggers a circular import through `vllm.utils.torch_utils`.
     """
     try:
         from vllm import ModelRegistry
-        compat_archs = {
-            "JinaBertForMaskedLM":
-            "tpu_inference.models.vllm.jina_bert_compat:JinaBertForMaskedLM",
-            "JinaBertModel":
-            "tpu_inference.models.vllm.jina_bert_compat:JinaBertForMaskedLM",
-            "JinaBertForSequenceClassification":
-            "tpu_inference.models.vllm.jina_bert_compat:"
-            "JinaBertForSequenceClassification",
-        }
         existing = set(ModelRegistry.get_supported_archs())
-        for arch, qualname in compat_archs.items():
+        for arch, qualname in JINA_BERT_COMPAT_ARCHS.items():
             if arch not in existing:
                 ModelRegistry.register_model(arch, qualname)
-    except Exception as e:  # pragma: no cover - best effort, plugin path
+    except ImportError as e:  # pragma: no cover - vllm absent
         logger.debug(f"Skipping vLLM compat arch registration: {e}")
-
-
-_register_vllm_compat_archs()
+    except Exception as e:  # pragma: no cover - best effort, plugin path
+        logger.warning(f"Failed to register vLLM compat archs: {e}")

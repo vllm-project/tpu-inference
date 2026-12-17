@@ -65,15 +65,16 @@ curl localhost:8000/classify -H 'Content-Type: application/json' \
   -d '{"model": "/path/to/jina-classifier", "input": ["How is the weather today?"]}'
 ```
 
-Each result has `probs` (softmax over the labels) and `label`; requests with
-`"use_activation": false` get the raw logits instead.
+Each result has `probs` (sigmoid for 1 label, softmax otherwise) and `label`;
+requests with `"use_activation": false` get the raw logits instead.
 
 The head is kept in float32 and applied at `HIGHEST` matmul precision
-whatever `--dtype` is. Mean pooling, the head and the softmax run on the TPU,
+whatever `--dtype` is. Mean pooling, the head and activation run on the TPU,
 fused into the model step for steps with at most 32 requests, so only
 `[num_requests, num_labels]` is copied to the host. Steps the device path
 does not handle (pooler configs with `logit_mean` / `logit_sigma`
-calibration, other pooling tasks) use vLLM's CPU classify pooler with the
+calibration, non-`PoolerClassify` activations such as multi-label or
+regression, other pooling tasks) use vLLM's CPU classify pooler with the
 same head.
 
 For scores that match a PyTorch float32 reference to about `1e-6` (useful

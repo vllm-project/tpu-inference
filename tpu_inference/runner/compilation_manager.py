@@ -1134,8 +1134,9 @@ class CompilationManager:
         # and apply JIT on the entire computation.
         # See PoolingCursor and AllPool, MeanPool ... in vLLM repo for details.
 
-        # Optional on-device mean pooling (e.g. JINA_BERT_DEVICE_POOLING=1):
-        # one small jitted reduction per (token bucket, request bucket).
+        # On-device pooling/classification (enabled by default unless
+        # JINA_BERT_DEVICE_POOLING=0): one small jitted reduction per
+        # (token bucket, request bucket).
         device_mean_pooler = getattr(self.runner.pooler_fn,
                                      "device_mean_pooler", None)
         if device_mean_pooler is not None:

@@ -30,8 +30,9 @@ vLLM's pooler on CPU. Three optional speed-ups live here:
   turns it off.
 * `DeviceSeqClassifier`: the `classify` counterpart for models that declare
   `supports_device_classifier` (JinaBertForSequenceClassification): mean
-  pooling, the linear head and softmax all run on the TPU and only
-  [num_reqs, num_labels] is copied to the host.
+  pooling, the linear head and activation (sigmoid for 1 label, softmax
+  otherwise) all run on the TPU and only [num_reqs, num_labels] is copied to
+  the host.
 
 Steps the device paths cannot serve (other tasks, partial prefills, more
 requests than they handle) fall back to vLLM's CPU pooler.
@@ -310,18 +311,21 @@ class DeviceMeanPooler:
 def classifier_logits_and_probs(
         means: jax.Array, kernel: jax.Array,
         bias: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """float32 [R, L] logits and softmax probabilities of a linear head.
+    """float32 [R, L] logits and activated scores of a linear head.
 
-    `kernel` is [hidden, L], `bias` [L]. HIGHEST precision keeps the head in
-    true float32 on the MXU so scores near a decision threshold match the
-    PyTorch reference.
+    `kernel` is [hidden, L], `bias` [L]. Applies sigmoid when L == 1
+    (single-label / cross-encoder heads) and softmax otherwise, matching
+    vLLM's `PoolerClassify`. HIGHEST precision keeps the head in true float32
+    on the MXU so scores near a decision threshold match the PyTorch reference.
     """
     logits = lax.dot(means.astype(jnp.float32),
                      kernel.astype(jnp.float32),
                      precision=lax.Precision.HIGHEST,
                      preferred_element_type=jnp.float32)
     logits = logits + bias.astype(jnp.float32)
-    return logits, jax.nn.softmax(logits, axis=-1)
+    probs = (jax.nn.sigmoid(logits)
+             if bias.shape[0] == 1 else jax.nn.softmax(logits, axis=-1))
+    return logits, probs
 
 
 def _segment_classify(hidden: jax.Array, bounds: jax.Array, kernel: jax.Array,
@@ -341,22 +345,22 @@ def classify_from_seq_lens(
     """(logits, probs) [max_reqs, L], fused into the model step's XLA program.
 
     Same role as `mean_pool_from_seq_lens` for the classify task: the mean
-    pooling, head and softmax run in the encoder's XLA launch.
+    pooling, head and activation run in the encoder's XLA launch.
     """
     means, _ = mean_pool_from_seq_lens(hidden, seq_lens, max_reqs)
     return classifier_logits_and_probs(means, kernel, bias)
 
 
 class DeviceSeqClassifier:
-    """Mean pooling + linear head + softmax on the device (`classify` task).
+    """Mean pooling + linear head + activation on the device (`classify` task).
 
     Drop-in for `DeviceMeanPooler` (same `__call__` / `precompile`), selected
     for models with `supports_device_classifier`. Returns, per request, the
-    softmax probabilities (or raw logits when the request sets
-    `use_activation=False`) as float32 [num_labels] CPU tensors, i.e. what
-    vLLM's ClassifierPoolerHead returns. Pooler-config score calibration
-    (`logit_mean` / `logit_sigma`) is not applied here: steps that need it
-    are left to the CPU pooler.
+    activated scores (sigmoid for `num_labels == 1`, softmax otherwise — or
+    raw logits when the request sets `use_activation=False`) as float32
+    [num_labels] CPU tensors, i.e. what vLLM's ClassifierPoolerHead returns.
+    Pooler-config score calibration (`logit_mean` / `logit_sigma`) is not
+    applied here: steps that need it are left to the CPU pooler.
     """
 
     def __init__(self,
@@ -372,14 +376,14 @@ class DeviceSeqClassifier:
         self._classify = jax.jit(_segment_classify)
 
     @classmethod
-    def maybe_create(
-            cls,
-            kernel: jax.Array,
-            bias: jax.Array,
-            mesh: Mesh,
-            max_num_reqs: int,
-            fused_max_reqs: int = 0,
-            calibrated: bool = False) -> Optional["DeviceSeqClassifier"]:
+    def maybe_create(cls,
+                     kernel: jax.Array,
+                     bias: jax.Array,
+                     mesh: Mesh,
+                     max_num_reqs: int,
+                     fused_max_reqs: int = 0,
+                     calibrated: bool = False,
+                     pooler: Any = None) -> Optional["DeviceSeqClassifier"]:
         if mesh.size != 1:
             logger.warning(
                 "Device classification supports a single-device mesh only "
@@ -390,6 +394,25 @@ class DeviceSeqClassifier:
                 "Pooler config sets logit_mean/logit_sigma; using vLLM's CPU "
                 "pooler for classification.")
             return None
+        if pooler is not None:
+            from vllm.model_executor.layers.pooler.activations import \
+                PoolerClassify
+            from vllm.model_executor.layers.pooler.seqwise.methods import \
+                MeanPool
+            from vllm.model_executor.layers.pooler.seqwise.poolers import \
+                SequencePooler
+
+            classify = getattr(pooler, "poolers_by_task", {}).get("classify")
+            activation = getattr(getattr(classify, "head", None), "activation",
+                                 None)
+            if not (isinstance(classify, SequencePooler)
+                    and type(classify.pooling) is MeanPool
+                    and type(activation) is PoolerClassify):
+                logger.warning(
+                    "Device classification requires MeanPool + PoolerClassify "
+                    "(got pooler=%r, activation=%r); using vLLM's CPU pooler.",
+                    classify, activation)
+                return None
         obj = cls(kernel, bias, max_num_reqs, fused_max_reqs=fused_max_reqs)
         logger.info(
             "Mean pooling + classifier head run on the device (up to %d "

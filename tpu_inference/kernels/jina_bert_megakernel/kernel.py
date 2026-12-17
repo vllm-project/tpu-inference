@@ -220,11 +220,11 @@ def build_tile_metadata(seq_lens: jax.Array, num_tokens: int,
                         padded_tokens: int, tile: int):
     """Per-step metadata derived from `seq_lens` (runs in XLA, not in-kernel).
 
-    Mirrors `encoder_only_flash_attention`'s segment ids: request r owns
-    tokens [cu[r], cu[r+1]) with cu = [0, cumsum(seq_lens)]; tokens at or
-    after sum(seq_lens) (including the kernel's own padding up to
-    `padded_tokens`) form one extra "padding" segment. Tokens attend only
-    within their own segment.
+    Request r owns tokens [cu[r], cu[r+1]) with cu = [0, cumsum(seq_lens)];
+    tokens at or after sum(seq_lens) (including the kernel's own padding up to
+    `padded_tokens`) form one trailing padding segment (unlike
+    `encoder_only_flash_attention`, which assigns disjoint -1/-2 padding
+    sentinels). Tokens attend only within their own segment.
 
     Returns:
       meta: int32 [1 + 2 * n_tiles] (SMEM): meta[0] = number of active tiles

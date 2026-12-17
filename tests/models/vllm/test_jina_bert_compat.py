@@ -19,7 +19,6 @@ registry stubs are involved.
 
 import pytest
 
-import tpu_inference
 from tpu_inference.models.vllm import jina_bert_compat
 from tpu_inference.models.vllm.experimental import _TPU_VLLM_MODELS
 
@@ -35,9 +34,12 @@ JINA_ARCHS = {
 def test_archs_are_registered_with_vllm(arch, stub):
     from vllm import ModelRegistry
 
-    # Done on `import tpu_inference` (every vLLM process, incl. the API
-    # server) and by the vllm.general_plugins entry point.
-    tpu_inference._register_vllm_compat_archs()
+    from tpu_inference.platforms.tpu_platform import TpuPlatform
+
+    # Done via TpuPlatform.pre_register_and_update (every vLLM engine and API
+    # server process before ModelConfig validation) and by the
+    # vllm.general_plugins entry point.
+    TpuPlatform.pre_register_and_update()
     assert arch in ModelRegistry.get_supported_archs()
     assert _TPU_VLLM_MODELS[arch] == (
         f"tpu_inference.models.vllm.jina_bert_compat:{stub}")

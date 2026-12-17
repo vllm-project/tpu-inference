@@ -772,16 +772,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # run steps > 2048 on the per-layer XLA path instead.
     "JINA_BERT_MEGAKERNEL_CHUNKING":
     env_bool("JINA_BERT_MEGAKERNEL_CHUNKING", default=True),
-    # JinaBert mean pooling on the TPU: per-request mean (and L2
-    # normalization) on the device, then only [num_reqs, hidden] (instead of
-    # [num_tokens, hidden]) is copied to the host. Set to 0 to run pooling
+    # JinaBert on-device pooling and sequence classification: runs per-request
+    # mean pooling (+ L2 normalization for embeddings, or linear head +
+    # activation for DeviceSeqClassifier) on the TPU so only [num_reqs, hidden]
+    # or [num_reqs, num_labels] is copied to the host. Set to 0 to run pooling
     # entirely in vLLM's CPU pooler.
     "JINA_BERT_DEVICE_POOLING":
     env_bool("JINA_BERT_DEVICE_POOLING", default=True),
-    # Fuse JinaBert on-device mean pooling and L2 normalization into the
-    # primary model forward JIT (`run_model`) so the step executes in a
-    # single TPU dispatch with no separate pooling kernel launch or bounds
-    # H2D transfer. Set to 0 to run device pooling as a separate JIT call.
+    # Fuse JinaBert on-device mean pooling / L2 normalization and
+    # DeviceSeqClassifier into the primary model forward JIT (`run_model`) so
+    # the step executes in a single TPU dispatch with no separate pooling
+    # kernel launch or bounds H2D transfer. Set to 0 to run device pooling as
+    # a separate JIT call.
     "JINA_BERT_FUSED_POOLING":
     env_bool("JINA_BERT_FUSED_POOLING", default=True),
     # Pooling runner host fast path: skip the sampling metadata (unused by
