@@ -365,9 +365,8 @@ def get_flax_model(
                                     None)
             if pooler_config is not None:
                 build_pooler = getattr(model_class, "build_pooler", None)
-                pooler = (build_pooler(vllm_config)
-                          if build_pooler is not None else
-                          DispatchPooler.for_embedding(pooler_config))
+                pooler = (build_pooler(vllm_config) if build_pooler is not None
+                          else DispatchPooler.for_embedding(pooler_config))
 
         jit_model = _get_nnx_model(model_class,
                                    vllm_config,

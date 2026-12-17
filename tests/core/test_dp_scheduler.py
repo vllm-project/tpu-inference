@@ -1680,8 +1680,14 @@ class TestDPScheduler:
             calc_duration=0.002,
             num_prefill_requests=1,
             num_decode_requests=3,
-            context_breakdown={"prefill_num_tokens": 16, "decode_num_tokens": 3},
-            num_flops_per_gpu_breakdown={"attn.qk": 400, "ffn.up": 200},
+            context_breakdown={
+                "prefill_num_tokens": 16,
+                "decode_num_tokens": 3
+            },
+            num_flops_per_gpu_breakdown={
+                "attn.qk": 400,
+                "ffn.up": 200
+            },
             num_read_bytes_per_gpu_breakdown={"attn.kv": 80},
             num_write_bytes_per_gpu_breakdown={"attn.kv": 40},
         )
@@ -1689,8 +1695,14 @@ class TestDPScheduler:
             calc_duration=0.003,
             num_prefill_requests=2,
             num_decode_requests=1,
-            context_breakdown={"prefill_num_tokens": 24, "decode_num_tokens": 1},
-            num_flops_per_gpu_breakdown={"attn.qk": 200, "ffn.up": 200},
+            context_breakdown={
+                "prefill_num_tokens": 24,
+                "decode_num_tokens": 1
+            },
+            num_flops_per_gpu_breakdown={
+                "attn.qk": 200,
+                "ffn.up": 200
+            },
             num_read_bytes_per_gpu_breakdown={"attn.kv": 40},
             num_write_bytes_per_gpu_breakdown={"attn.kv": 20},
         )
@@ -1710,8 +1722,14 @@ class TestDPScheduler:
             calc_duration=pytest.approx(0.005),
             num_prefill_requests=3,
             num_decode_requests=4,
-            context_breakdown={"prefill_num_tokens": 40, "decode_num_tokens": 4},
-            num_flops_per_gpu_breakdown={"attn.qk": 300, "ffn.up": 200},
+            context_breakdown={
+                "prefill_num_tokens": 40,
+                "decode_num_tokens": 4
+            },
+            num_flops_per_gpu_breakdown={
+                "attn.qk": 300,
+                "ffn.up": 200
+            },
             num_read_bytes_per_gpu_breakdown={"attn.kv": 60},
             num_write_bytes_per_gpu_breakdown={"attn.kv": 30},
         )

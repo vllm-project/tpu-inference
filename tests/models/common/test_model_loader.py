@@ -835,16 +835,16 @@ class TestQuantConfigRestoration:
             quant_config=initial_quant_config,
         )
 
-    @pytest.mark.parametrize("initial_quant_config",
-                             [None, MagicMock(name="upstream_quant_config")])
+    @pytest.mark.parametrize(
+        "initial_quant_config",
+        [None, MagicMock(name="upstream_quant_config")])
     def test_get_flax_model_restores_quant_config_and_supports_model_metrics(
-        self, mesh, rng, initial_quant_config
-    ):
+            self, mesh, rng, initial_quant_config):
         from flax import nnx
         from vllm.v1.metrics.perf import ExecutionContext, ModelMetrics
-        from tpu_inference.layers.jax.quantization.unquantized import (
-            UnquantizedConfig,
-        )
+
+        from tpu_inference.layers.jax.quantization.unquantized import \
+            UnquantizedConfig
 
         class _DummyModule(nnx.Module):
 
@@ -898,26 +898,25 @@ class TestQuantConfigRestoration:
                 return_value=MockModelA
         ), patch(
                 "tpu_inference.models.common.model_loader._supports_vllm_config",
-                return_value=True
-        ), patch(
-                "tpu_inference.models.common.model_loader._get_nnx_model",
-                side_effect=RuntimeError("boom")):
+                return_value=True), patch(
+                    "tpu_inference.models.common.model_loader._get_nnx_model",
+                    side_effect=RuntimeError("boom")):
             with pytest.raises(RuntimeError, match="boom"):
                 model_loader.get_flax_model(vllm_cfg, rng, mesh)
 
         assert vllm_cfg.quant_config is sentinel
         assert vllm_cfg.model_config.dtype == torch.bfloat16
 
-    @pytest.mark.parametrize("initial_quant_config",
-                             [None, MagicMock(name="upstream_quant_config")])
+    @pytest.mark.parametrize(
+        "initial_quant_config",
+        [None, MagicMock(name="upstream_quant_config")])
     def test_vllm_model_wrapper_scopes_quant_config_to_load_weights(
-        self, mesh, rng, initial_quant_config
-    ):
+            self, mesh, rng, initial_quant_config):
         from vllm.config import get_current_vllm_config
+
         from tpu_inference.models.vllm import vllm_model_wrapper
-        from tpu_inference.models.vllm.vllm_model_wrapper import (
-            VllmModelWrapper,
-        )
+        from tpu_inference.models.vllm.vllm_model_wrapper import \
+            VllmModelWrapper
 
         vllm_cfg = self._make_offline_vllm_config(initial_quant_config)
         tpu_quant_cfg = MagicMock(name="tpu_vllm_quant_config")
@@ -942,17 +941,17 @@ class TestQuantConfigRestoration:
             ))
             return _FakeTorchModel()
 
-        with patch.object(vllm_model_wrapper,
-                          "vllm_get_model",
-                          side_effect=fake_vllm_get_model), patch.object(
-                              vllm_model_wrapper,
-                              "shard_model_to_tpu",
-                              return_value={}), patch.object(
-                                  vllm_model_wrapper,
-                                  "apply_model_specific_patches"), patch.object(
-                                      vllm_model_wrapper,
-                                      "maybe_create_mm_encoder_jit_manager",
-                                      return_value=None):
+        with patch.object(
+                vllm_model_wrapper,
+                "vllm_get_model",
+                side_effect=fake_vllm_get_model), patch.object(
+                    vllm_model_wrapper, "shard_model_to_tpu",
+                    return_value={}), patch.object(
+                        vllm_model_wrapper,
+                        "apply_model_specific_patches"), patch.object(
+                            vllm_model_wrapper,
+                            "maybe_create_mm_encoder_jit_manager",
+                            return_value=None):
             wrapper.load_weights()
             assert vllm_cfg.quant_config is initial_quant_config
             # Re-calling load_weights (e.g. RL weight reload) still scopes

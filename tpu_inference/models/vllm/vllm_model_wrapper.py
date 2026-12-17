@@ -223,8 +223,9 @@ class VllmModelWrapper:
             use_pathways_dummy = (use_random_weights
                                   and vllm_envs.VLLM_TPU_USING_PATHWAYS)
             if use_pathways_dummy:
-                logger.info("Pathways dummy mode: will generate random weights "
-                            "directly on TPU, skipping CPU allocation.")
+                logger.info(
+                    "Pathways dummy mode: will generate random weights "
+                    "directly on TPU, skipping CPU allocation.")
                 vllm_config_for_load.load_config.load_format = "pathways_dummy"
             elif use_random_weights:
                 logger.info(
@@ -235,14 +236,15 @@ class VllmModelWrapper:
             # without proper setup.  Not needed for pathways_dummy since it skips
             # DummyModelLoader entirely.
             load_context = patch("torch._sync", return_value=None) if (
-                use_random_weights and not use_pathways_dummy) else nullcontext()
+                use_random_weights
+                and not use_pathways_dummy) else nullcontext()
 
             # By default load weights to the CPU device first. If we are running
             # under Pathways, this would cause weights to be loaded on a CPU-only
             # node, so we'll need to remove this context.
             jax_context = jax.default_device(
-                jax.devices("cpu")
-                [0]) if not vllm_envs.VLLM_TPU_USING_PATHWAYS else nullcontext()
+                jax.devices("cpu")[0]
+            ) if not vllm_envs.VLLM_TPU_USING_PATHWAYS else nullcontext()
             # Load the vLLM model and wrap it into a new model whose forward
             # function can calculate the hidden_state and logits.
 
