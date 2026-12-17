@@ -34,7 +34,7 @@ MAX_PAGES_PER_SEQ = 16
 #     - num_queries_per_block
 TUNED_BLOCK_SIZES = {
     'TPU v6': {
-        # go/keep-sorted start
+        # keep-sorted start
         ('bfloat16', 'bfloat16', 12, 2, 128, 128, 1024, 1024): (8, 32),
         ('bfloat16', 'bfloat16', 12, 2, 128, 128, 1024, 1280): (4, 32),
         ('bfloat16', 'bfloat16', 12, 2, 128, 128, 1024, 2048): (16, 32),
@@ -703,10 +703,10 @@ TUNED_BLOCK_SIZES = {
         ('bfloat16', 'bfloat16', 8, 4, 128, 64, 512, 1024): (16, 64),
         ('bfloat16', 'bfloat16', 8, 4, 128, 64, 512, 256): (4, 64),
         ('bfloat16', 'bfloat16', 8, 4, 128, 64, 512, 512): (8, 32),
-        # go/keep-sorted end
+        # keep-sorted end
     },
     'TPU v5': {
-        # go/keep-sorted start
+        # keep-sorted start
         ('bfloat16', 'bfloat16', 12, 2, 128, 128, 1024, 1024): (8, 32),
         ('bfloat16', 'bfloat16', 12, 2, 128, 128, 1024, 1280): (4, 32),
         ('bfloat16', 'bfloat16', 12, 2, 128, 128, 1024, 2048): (16, 32),
@@ -1375,7 +1375,7 @@ TUNED_BLOCK_SIZES = {
         ('bfloat16', 'bfloat16', 8, 4, 128, 64, 512, 1024): (16, 64),
         ('bfloat16', 'bfloat16', 8, 4, 128, 64, 512, 256): (4, 32),
         ('bfloat16', 'bfloat16', 8, 4, 128, 64, 512, 512): (8, 32),
-        # go/keep-sorted end
+        # keep-sorted end
     },
 }
 

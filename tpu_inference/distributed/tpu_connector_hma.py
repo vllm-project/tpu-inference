@@ -545,7 +545,7 @@ def _select_from_kv_caches_per_group(
     return _select_kv_caches_jit(kv_caches, indices_per_layer)
 
 
-# TODO(wyzhang): Evaluate how to leverage `insert_kv_chunks`
+# TODO: Evaluate how to leverage `insert_kv_chunks`
 @functools.partial(jax.jit, donate_argnums=(0, ))
 def _mamba_scatter_set(state: jax.Array, block_ids: jax.Array,
                        new_slice: jax.Array) -> jax.Array:

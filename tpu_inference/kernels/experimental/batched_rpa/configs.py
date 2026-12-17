@@ -191,14 +191,13 @@ class ServingConfigs:
     def prefill_tile_caps(self, tpu_info) -> tuple[int | None, int | None]:
         """Returns (max_bq_sz, max_bkv_sz) for the prefill tile search.
 
-        (None, None) means uncapped. See SFS_PREFILL_MAX_* for where the numbers
-        come from.
+        (None, None) means uncapped. See TPU_8I_PREFILL_MAX_* for details.
         """
-        if not is_sfs(tpu_info):
+        if not is_tpu_8i(tpu_info):
             return None, None
         if self.matmuls_are_8bit:
-            return SFS_PREFILL_MAX_BQ_SZ, SFS_PREFILL_MAX_BKV_SZ_8BIT
-        return SFS_PREFILL_MAX_BQ_SZ, SFS_PREFILL_MAX_BKV_SZ_16BIT
+            return TPU_8I_PREFILL_MAX_BQ_SZ, TPU_8I_PREFILL_MAX_BKV_SZ_8BIT
+        return TPU_8I_PREFILL_MAX_BQ_SZ, TPU_8I_PREFILL_MAX_BKV_SZ_16BIT
 
     @property
     def max_decode_bkv_p_new(self) -> int:
@@ -234,8 +233,8 @@ class ServingConfigs:
         return 0
 
 
-def is_sfs(tpu_info) -> bool:
-    """Returns True on Sunfish (TPU v8i).
+def is_tpu_8i(tpu_info) -> bool:
+    """Returns True on TPU v8i.
 
     Accepts an enum or a string, since the unit tests mock chip_version with a
     plain string and a strict `==` against the enum would never match.
@@ -247,37 +246,14 @@ def is_sfs(tpu_info) -> bool:
     )
 
 
-# Prefill tile caps on SFS. EMPIRICAL, not derived: the VMEM-driven search in
-# wrapper.find_best_block_sizes picks bkv=2304 on SFS, which is well past the
-# measured optimum, because prefill uses only ~6% of HBM bandwidth and a larger
-# tile buys no bandwidth relief while causal-mask waste and the bq_sz * bkv_sz
-# softmax intermediate both grow. The optimum depends on matmul precision.
-# Measured kernel latency, Qwen3.5, TP=8, one 8500-token sequence,
-# page_size=256, fp8 kv cache, prefill batch_size=2:
-#
-#   bkv            512       1024      2048      2304 (uncapped pick)
-#   bf16, c512     366.2 us  414.5 us  480.3 us  536.6 us
-#   fp8,  c512     266.4 us  250.2 us  288.7 us  458.4 us
-#   fp8,  c128     259.2 us  244.1 us  237.1 us
-#
-# (c128 is what the threshold below picks for fp8 on this shape; the c512 rows
-# are from the earlier hand-tuned sweep.) Batch size at a fixed tile is flat:
-# fp8 c128 bkv=1024 gives 240.1 / 244.1 / 240.6 us at batch_size 1 / 2 / 4, and
-# bkv=512 at batch_size 4 (same VMEM as bkv=1024 at 2) is 252.9 us, so more
-# batch is not a substitute for a bigger kv tile.
-#
-# Caps must be multiples of the bkv stride (256 here). Other chips are
-# unmeasured and stay uncapped.
-# TODO(karangoel): the cap is not the optimum at c128: bkv=1536 / 2048 at
-# batch_size=1 measured 225.1 / 229.0 us (-8% / -6% vs this cap), while
-# bkv=2048 at batch_size=4 is 281.2 us and bkv=4096 at 1 is 316.1 us, so the
-# surface has cliffs. Revisit the cap and prefill batch_size together, on
-# multi-sequence prefill and the other models, before moving either; and
-# re-measure when the per-block cost of the kernel changes (b/503493392
-# softmax work).
-SFS_PREFILL_MAX_BQ_SZ = 512
-SFS_PREFILL_MAX_BKV_SZ_8BIT = 1024
-SFS_PREFILL_MAX_BKV_SZ_16BIT = 512
+# Empirical prefill tile caps on TPU v8i. The VMEM-driven search in
+# wrapper.find_best_block_sizes can pick larger bkv tiles than optimal because
+# causal-mask waste and the bq_sz * bkv_sz softmax intermediate grow with tile
+# size. The cap depends on matmul precision and must be a multiple of the bkv
+# stride (256 here). Other chips stay uncapped.
+TPU_8I_PREFILL_MAX_BQ_SZ = 512
+TPU_8I_PREFILL_MAX_BKV_SZ_8BIT = 1024
+TPU_8I_PREFILL_MAX_BKV_SZ_16BIT = 512
 
 
 @dataclasses.dataclass(frozen=True, eq=True)

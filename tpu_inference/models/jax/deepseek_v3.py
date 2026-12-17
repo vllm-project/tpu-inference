@@ -1095,7 +1095,7 @@ class DeepSeekV3Router(JaxEinsum):
         # See: https://github.com/vllm-project/vllm/blob/e89a91d9275cd8ac086fe04476b41675a9ebbd5c/vllm/model_executor/layers/fused_moe/cpu_fused_moe.py#L59
         logits_TE = super().__call__(x_TD).astype(jnp.float32)
 
-        # TODO(gpolovets): add back support for DeepSeek routing.
+        # TODO: add back support for DeepSeek routing.
         if self.moe_backend in MoEBackend.fused_moe_backends():
             return logits_TE
 
@@ -1144,7 +1144,7 @@ class DeepSeekV3(JaxModule):
         self.use_ep = self.num_expert_parallelism > 1 and total_tensor_parallelsim == 1
         self.moe_backend = select_moe_backend(self.use_ep)
 
-        # TODO (jacobplatin): we will resolve this issue in a forthcoming PR that will refactor weight loading
+        # TODO: we will resolve this issue in a forthcoming PR that will refactor weight loading
         if vllm_config.load_config.load_format == "dummy" and self.moe_backend in MoEBackend.fused_moe_backends(
         ):
             raise ValueError(
@@ -1227,7 +1227,7 @@ class DeepSeekV3(JaxModule):
                 rope=self.rope_emb,
                 rope_mscale_all_dim=rope_scaling["mscale_all_dim"],
                 dtype=dtype,
-                # TODO (jacobplatin): we should refactor this to pass a dtype (or config) directly
+                # TODO: we should refactor this to pass a dtype (or config) directly
                 kv_cache_dtype=vllm_config.cache_config.cache_dtype,
                 rngs=rng,
                 quant_config=quant_config,

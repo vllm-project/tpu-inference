@@ -43,7 +43,7 @@ def sampling_config():
     return SamplingParams(temperature=0, max_tokens=10, ignore_eos=True)
 
 
-# TODO(amacaskill): Once we have GKE owned GCS buckets, add a test for VLLM_XLA_CACHE_PATH set to GCS URI.
+# TODO: Once we have GKE owned GCS buckets, add a test for VLLM_XLA_CACHE_PATH set to GCS URI.
 
 
 def test_correctness_jax_uni_proc_executor(
@@ -57,7 +57,7 @@ def test_correctness_jax_uni_proc_executor(
     # and v6e has 32GB of HBM, so it will fit. This test uses the default 
     HTTP GCS RunAI model streamer client.
     '''
-    # TODO(amacaskill): Replace with GKE owned GCS bucket.
+    # TODO: Replace with GKE owned GCS bucket.
     gcs_model_name = "gs://vertex-model-garden-public-us/llama3/llama3-8b-hf"
     hf_model_name = "meta-llama/Meta-Llama-3-8B"
     prompt = "Hello, my name is"
@@ -104,7 +104,7 @@ def test_correctness_torchax_uni_proc_executor(
     and a model loaded from Hugging Face. The outputs should be the same. This test
     uses the GRPC GCS RunAI model streamer client by setting RUNAI_STREAMER_GCS_USE_GRPC.
     """
-    # TODO(amacaskill): Replace with GKE owned GCS bucket.
+    # TODO: Replace with GKE owned GCS bucket.
     gcs_model_name = "gs://vertex-model-garden-public-us/codegemma/codegemma-2b"
     hf_model_name = "google/codegemma-2b"
     prompt = "def fibonacci("
@@ -160,7 +160,7 @@ def test_correctness_torchax_ray_distributed_executor(
     require additional changes to the CI pipeline. This test uses the default 
     HTTP GCS RunAI model streamer client.
     """
-    # TODO(amacaskill): Replace with GKE owned GCS bucket.
+    # TODO: Replace with GKE owned GCS bucket.
     gcs_model_name = "gs://vertex-model-garden-public-us/codegemma/codegemma-2b"
     hf_model_name = "google/codegemma-2b"
     prompt = "def fibonacci("

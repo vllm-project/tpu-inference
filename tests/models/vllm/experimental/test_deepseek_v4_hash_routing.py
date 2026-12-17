@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression tests for b/579355339.
+"""Regression tests for hash-MoE routing table replication.
 
 Upstream vLLM's ``RoutedExperts`` stores the hash-MoE routing table as a plain
 attribute (``object.__setattr__(self, "hash_indices_table", ...)``) because the
@@ -56,8 +56,8 @@ def _table():
 
 def test_assigning_parameter_over_plain_hash_indices_table_raises():
     module = _make_routed_experts_like_upstream(_table(), None)
-    # This is the exact failure mode from b/579355339 and the reason the
-    # replicated copy must live under a different name.
+    # Assigning a Parameter over a plain attribute raises KeyError, which is
+    # why the replicated copy must live under a different name.
     with pytest.raises(KeyError, match="hash_indices_table"):
         module.hash_indices_table = _table()
 

@@ -235,6 +235,39 @@ class TestPrecompileBackboneSharedAttentionMetadata:
         assert warmup_kwargs["shared_attention_metadata"] is lowered
 
 
+class TestPrecompileSamplingTokenLayout:
+    """Warmup compiles `sample` with the token layout the runner serves
+    with, so a step never compiles it again."""
+
+    @pytest.mark.parametrize("shard_sampled_tokens", [True, False])
+    def test_passes_the_runner_token_layout(self, shard_sampled_tokens):
+        devices = np.array(jax.devices()[:1]).reshape(
+            (1, ) * len(MESH_AXIS_NAMES))
+        runner = SimpleNamespace(
+            mesh=Mesh(devices, MESH_AXIS_NAMES),
+            vocab_size=32,
+            num_reqs_paddings=[8],
+            speculative_config=None,
+            model_config=SimpleNamespace(logprobs_mode="raw_logprobs"),
+            rank=0,
+            rng_params_for_sampling=jax.random.key(0),
+            shard_sampled_tokens=shard_sampled_tokens,
+        )
+        manager = CompilationManager.__new__(CompilationManager)
+        manager.runner = runner
+        manager._create_dummy_tensor = (
+            lambda shape, dtype, sharding=None: jnp.zeros(shape, dtype))
+        manager._run_compilation = mock.Mock()
+
+        manager._precompile_sampling()
+
+        calls = manager._run_compilation.call_args_list
+        assert calls
+        for call in calls:
+            assert (call.kwargs["call_kwargs"]["shard_tokens"]
+                    is shard_sampled_tokens)
+
+
 def _decode_only_shapes(*,
                         dp_size=1,
                         token_paddings_per_dp,

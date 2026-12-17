@@ -106,9 +106,9 @@ class Eagle3Proposer:
             raise ValueError(
                 "The implementation of the draft model must be the same as the target model."
             )
-        # TODO(ranlihao): Handles the case where the draft model and target model have different implementations. This may require converting the parameters of the target model to match the draft model's format.
+        # TODO: Handles the case where the draft model and target model have different implementations. This may require converting the parameters of the target model to match the draft model's format.
         # Reuse the target model's embedding if the draft model doesn't have its own or if they are identical, to save memory.
-        # TODO(ranlihao): Unify the weight loading process for jax and torchax path.
+        # TODO: Unify the weight loading process for jax and torchax path.
         if draft_model_impl == "flax_nnx":
             if callable(getattr(self.model, "bind_target_weights", None)):
                 self.refresh_shared_weights(target_model)

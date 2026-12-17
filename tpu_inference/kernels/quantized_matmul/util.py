@@ -145,7 +145,7 @@ def quantize_array(
     dtype_info = jnp.finfo(quant_dtype) if is_float else jnp.iinfo(quant_dtype)
     dtype_max = float(dtype_info.max)
 
-    # TODO(kyuyeunk): Investigate performance gain from non xlu transpose.
+    # TODO: Investigate performance gain from non xlu transpose.
     scale = jnp.transpose(x_abs_max / dtype_max)
     scale_inv = jnp.nan_to_num(1 / scale, dtype_max)
     return (x * scale_inv).astype(quant_dtype), scale.astype(jnp.float32)

@@ -671,7 +671,7 @@ def test_fused_moe_use_kernel(num_devices, num_tokens, intermediate_size,
 
     mesh = test_utils.get_spmd_mesh(num_devices, enable_attn_dp)
 
-    # TODO(Qiliang Cui): Remove when issue is resolved.
+    # TODO: Remove when issue is resolved.
     if not jtu.is_device_tpu_at_least(version=7):
         pytest.skip(allow_module_level=True, reason="Expected TPUv7+")
 

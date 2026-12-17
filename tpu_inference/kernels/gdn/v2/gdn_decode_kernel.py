@@ -143,7 +143,7 @@ def get_default_block_sizes(
         fixed_bits += 2 * H_v * num_lanes * 32  # dt_bias: (H_v, num_lanes) f32
 
     # bt-proportional (in bits):
-    #   state scratch: (2*bt, H_v, K, V) state_dtype (double buffer)
+    #   state scratch: (3*bt, H_v, K, V) state_dtype (triple buffer)
     #   pipeline tiles (×2 for emit_pipeline double buffering):
     #     q(bt,H_qk,K) + k(bt,H_qk,K)           -> 2·H_qk·K·ibits
     #     g(bt,H_v,K) float32                     -> H_v·K·32
@@ -151,8 +151,8 @@ def get_default_block_sizes(
     #     b(bt,H_v,num_lanes)                     -> H_v·num_lanes·ibits
     sbits = state_dtype.itemsize * 8
     per_bt_bits = (
-        # State scratch: 2 (double buffer) * bt * H_v * K * V * sbits bits
-        2 * H_v * K * V * sbits +
+        # State scratch: 3 (triple buffer) * bt * H_v * K * V * sbits bits
+        3 * H_v * K * V * sbits +
         # Pipeline tiles (multiplied by 2 for double buffering in emit_pipeline)
         2 * (
             2 * H_qk * K * ibits  # q and k
@@ -188,7 +188,7 @@ def _decode_kernel_main(
     _state_init_ref,  # [num_states, H_v, K, V] aliased to state_hbm
     o_hbm,  # [T, H_v, V]
     state_hbm,  # [num_states, H_v, K, V]
-    h_bufs,  # [2, bt, H_v, K, V] VMEM scratch
+    h_bufs,  # [3, bt, H_v, K, V] VMEM scratch
     h_load_sems,
     h_store_sems,
     *,
@@ -260,8 +260,8 @@ def _decode_kernel_main(
         block_id = pl.program_id(0)
         t_start = block_id * bt
         block_len = jnp.minimum(bt, decode_end - t_start)
-        buf_idx = block_id % 2
-        next_buf_idx = (block_id + 1) % 2
+        buf_idx = block_id % 3
+        next_buf_idx = (block_id + 1) % 3
 
         if use_gate_in_kernel:
             a_val = jnp.exp(a_log_ref[:, 0].astype(jnp.float32))
@@ -274,6 +274,26 @@ def _decode_kernel_main(
                         axis=-1)
                 else:
                     dt_bias_val = dt_bias_tile
+
+        # ── Step 0: Wait for store from 2 blocks ago on next_buf_idx ──
+        # With 3 ring-buffer slots, (block_id - 2) % 3 == (block_id + 1) % 3 == next_buf_idx.
+        # Drain that slot's outgoing store before prefetching block_id + 1 into it.
+        prev_t_start = jnp.maximum((block_id - 2) * bt, 0)
+        prev_block_len = jnp.where(
+            block_id >= 2,
+            jnp.minimum(bt, decode_end - prev_t_start),
+            0,
+        )
+
+        @pl.when(prev_block_len > 0)
+        def _wait_prev_store():
+            pltpu.make_async_copy(
+                h_bufs_s.at[next_buf_idx,
+                            pl.ds(0, prev_block_len), :, :, :],
+                h_bufs_s.at[next_buf_idx,
+                            pl.ds(0, prev_block_len), :, :, :],
+                h_store_sems_s.at[next_buf_idx],
+            ).wait()
 
         # ── Step 1: Prefetch next bt-block's states ──
         next_t_start = t_start + bt
@@ -385,25 +405,7 @@ def _decode_kernel_main(
                 o_ref[i_t] = o_t.astype(o_ref.dtype)
                 h_bufs_s[buf_idx, i_t] = h_new.astype(h_bufs_s.dtype)
 
-        # ── Step 4: Wait for stores from 2 blocks ago (same buffer set) ──
-        prev_t_start = jnp.maximum((block_id - 2) * bt, 0)
-        prev_block_len = jnp.where(
-            block_id >= 2,
-            jnp.minimum(bt, decode_end - prev_t_start),
-            0,
-        )
-
-        @pl.when(prev_block_len > 0)
-        def _wait_prev_store():
-            pltpu.make_async_copy(
-                h_bufs_s.at[buf_idx,
-                            pl.ds(0, prev_block_len), :, :, :],
-                h_bufs_s.at[buf_idx,
-                            pl.ds(0, prev_block_len), :, :, :],
-                h_store_sems_s.at[buf_idx],
-            ).wait()
-
-        # ── Step 5: Start storing current bt-block's states ──
+        # ── Step 4: Start storing current bt-block's states ──
         for i_t in range(bt):
 
             @pl.when(i_t < block_len)
@@ -441,8 +443,8 @@ def _decode_kernel_main(
     )
 
     # ── Epilogue: drain outstanding stores ──
-    last_buf_idx = (nb_t - 1) % 2
-    other_buf_idx = nb_t % 2
+    last_buf_idx = (nb_t - 1) % 3
+    other_buf_idx = (nb_t + 1) % 3
     last_block_len = jnp.minimum(bt, decode_end - (nb_t - 1) * bt)
     pltpu.make_async_copy(
         h_bufs.at[last_buf_idx,
@@ -589,10 +591,10 @@ def fused_decoding_gdn(
             out_specs=[any_spec, any_spec],
             grid=(grid_dim, ),
             scratch_shapes=[
-                pltpu.VMEM((2, bt, H_v, K, V),
-                           initial_state.dtype),  # h_bufs (double buffer)
-                pltpu.SemaphoreType.DMA((2, )),  # h_load_sems
-                pltpu.SemaphoreType.DMA((2, )),  # h_store_sems
+                pltpu.VMEM((3, bt, H_v, K, V),
+                           initial_state.dtype),  # h_bufs (triple buffer)
+                pltpu.SemaphoreType.DMA((3, )),  # h_load_sems
+                pltpu.SemaphoreType.DMA((3, )),  # h_store_sems
             ],
         ),
         input_output_aliases={

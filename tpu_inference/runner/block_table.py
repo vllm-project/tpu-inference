@@ -9,7 +9,7 @@ from vllm.utils.math_utils import cdiv
 logger = init_logger(__name__)
 
 
-# TODO(xiang): fix device allocation
+# TODO: fix device allocation
 class BlockTable:
 
     def __init__(

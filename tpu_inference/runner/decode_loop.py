@@ -20,11 +20,31 @@ import jax
 import jax.numpy as jnp
 from vllm.v1.outputs import LogprobsTensors
 
+from tpu_inference import envs
 from tpu_inference.layers.common.attention_metadata import (
     AttentionMetadata, GroupedAttentionMetadata, MambaMetadata,
     SharedAttentionMetadata)
 from tpu_inference.models.common.compiler_options import (
     get_sampling_compiler_options, get_step_fn_compiler_options)
+
+# How often the fused decode loop tests whether every row has finished when
+# CONTINUE_DECODE_EOS_CHECK_INTERVAL <= 0 (no per-step any-EOS exit).
+_ALL_DONE_CHECK_EVERY = 8
+
+
+def _all_done(i, new_mask):
+    """On-device bool scalar: no row is active after step i.
+
+    Evaluated after steps _ALL_DONE_CHECK_EVERY - 1, 2 * _ALL_DONE_CHECK_EVERY
+    - 1, ... and False on the other steps. The test reduces over the batch (an
+    all-reduce across DP ranks), so it runs under a lax.cond on the replicated
+    step counter instead of on every step. Stopping there only skips
+    iterations that would record padding: finished rows no longer advance
+    their positions or sequence lengths.
+    """
+    return jax.lax.cond((i + 1) % _ALL_DONE_CHECK_EVERY == 0,
+                        lambda m: jnp.logical_not(jnp.any(m)),
+                        lambda m: jnp.zeros((), dtype=jnp.bool_), new_mask)
 
 
 def _unpack_attn_metadata(
@@ -138,6 +158,58 @@ def _update_loop_state(
     return new_active_mask, next_input_ids, new_positions, new_seq_lens, step_record_tokens, any_hit_eos
 
 
+def finished_rows_can_skip_kv(vllm_config: Any, mesh: Any) -> bool:
+    """Whether the fused decode loop may stop finished rows reading their KV.
+
+    A row that sampled EOS stays in the batch until the window ends, and its
+    attention output is discarded (its later tokens are padding). Giving it
+    seq_lens=1 in the attention metadata skips reading its KV; the pad KV of
+    that step then goes to slot 0 of the row's own first page instead of the
+    slot after its last token. Neither slot is read again, which holds when no
+    page is shared between requests and only the per-sequence attention
+    kernel reads this metadata, so this is False when any of these is on:
+    prefix caching, a KV connector (`kv_transfer_config`, which may save or
+    send the overwritten slot), speculative decoding, prefill or decode
+    context parallelism, the batched RPA kernel, or a hybrid (linear
+    attention) model.
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if getattr(cache_config, "enable_prefix_caching", True) is not False:
+        return False
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        return False
+    if getattr(vllm_config, "speculative_config", None) is not None:
+        return False
+    sharding_config = getattr(vllm_config, "sharding_config", None)
+    if (getattr(sharding_config, "prefill_cp_size", 1) or 1) != 1:
+        return False
+    mesh_shape = dict(getattr(mesh, "shape", None) or {})
+    if mesh_shape.get("pcp", 1) != 1 or mesh_shape.get("dcp", 1) != 1:
+        return False
+    if envs.USE_BATCHED_RPA_KERNEL:
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    return not getattr(model_config, "is_hybrid", False)
+
+
+def _finished_rows_attention_seq_lens(active_mask: jax.Array,
+                                      seq_lens: jax.Array, dp_size: int,
+                                      pad_len: int) -> jax.Array:
+    """seq_lens for the attention metadata: 1 for the rows that finished
+    before this step (and have seq_lens > 0), laid out per DP rank as
+    _update_loop_state lays out its increment. The carried seq_lens are not
+    changed."""
+    finished_2d = jnp.logical_not(active_mask).reshape(dp_size, -1)
+    seq_lens_2d = seq_lens.reshape(dp_size, -1)
+    if pad_len > 0:
+        finished_2d = jnp.pad(finished_2d, ((0, 0), (0, pad_len)))
+    else:
+        finished_2d = finished_2d[:, :seq_lens_2d.shape[1]]
+    finished = finished_2d.ravel()
+    return jnp.where(jnp.logical_and(finished, seq_lens > 0),
+                     jnp.ones_like(seq_lens), seq_lens)
+
+
 @functools.partial(jax.jit, static_argnums=(1, ))
 def _split_rngs(rng, static_size, dynamic_size):
     all_rngs = jax.random.split(rng, static_size + 1)
@@ -183,6 +255,7 @@ def _decode_core_impl(
     continue_decode_eos_check_interval: int = 1,
     padded_num_reqs: int = -1,
     layer_names_per_group: tuple[tuple[str, ...], ...] | None = None,
+    skip_finished_rows_kv: bool = False,
 ):
     has_logprobs = False if sampling_metadata is None else sampling_metadata.logprobs
     from tpu_inference.layers.jax.sample.sampling import (
@@ -275,10 +348,12 @@ def _decode_core_impl(
 
     def _run_one_step(step_idx, ct, am, pos, sl, kvc):
         step_rng = step_rngs[step_idx]
+        attn_sl = (_finished_rows_attention_seq_lens(am, sl, dp_size, pad_len)
+                   if skip_finished_rows_kv else sl)
         attn_metadata = _build_attn_metadata(
             input_positions=pos,
             block_tables=block_tables,
-            seq_lens=sl,
+            seq_lens=attn_sl,
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             mamba_state_indices=mamba_state_indices,
@@ -287,7 +362,7 @@ def _decode_core_impl(
         )
         shared_attn_metadata = SharedAttentionMetadata(
             input_positions=pos,
-            seq_lens=sl,
+            seq_lens=attn_sl,
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             padded_num_reqs=padded_num_reqs,
@@ -401,7 +476,8 @@ def _decode_core_impl(
         eos_flag = carry[-1]
         not_done = i < max_decode_steps
         if continue_decode_eos_check_interval <= 0:
-            return not_done
+            # eos_flag carries "every row is done" in this mode (_all_done).
+            return jnp.logical_and(not_done, jnp.logical_not(eos_flag))
         should_check_eos = (i % continue_decode_eos_check_interval == 0)
         return jnp.logical_and(
             not_done,
@@ -422,11 +498,11 @@ def _decode_core_impl(
             lp_val_buf = lp_val_buf.at[i].set(lp_val_step)
             lp_ranks_buf = lp_ranks_buf.at[i].set(lp_ranks_step)
         if continue_decode_eos_check_interval <= 0:
-            # cond_fn never reads the EOS flag in this mode. Carrying it
-            # unchanged lets the compiler drop the per-step `any_hit_eos`
-            # reduction, which is a cross-DP all-reduce over every device
-            # on each decode iteration.
-            new_eos_flag = eos_flag
+            # No per-step any-EOS exit in this mode, so the compiler can drop
+            # the per-step `any_hit_eos` reduction, a cross-DP all-reduce over
+            # every device on each decode iteration. The flag carries the
+            # periodic all-done test instead.
+            new_eos_flag = _all_done(i, new_mask)
         else:
             new_eos_flag = jnp.logical_or(eos_flag, hit)
         return _pack(i + 1, next_ct, new_mask, new_pos, new_sl, kvc, tb, eb,
@@ -494,6 +570,7 @@ def _get_decode_core():
             "continue_decode_eos_check_interval",
             "padded_num_reqs",
             "layer_names_per_group",
+            "skip_finished_rows_kv",
         ),
         donate_argnames=("kv_caches", ),
         compiler_options={
@@ -501,6 +578,18 @@ def _get_decode_core():
             **get_sampling_compiler_options(),
         },
     )(_decode_core_impl)
+
+
+def _sample_in_loop(*args, **kwargs):
+    """`sample` as the fused loop calls it.
+
+    The loop consumes the sampled tokens itself (the next step's inputs and
+    the token buffer, all inside the same jit), so they can stay sharded over
+    the data axes. A module-level function, so that the `sample_fn` static
+    argument stays the same object across calls.
+    """
+    from tpu_inference.layers.jax.sample.sampling import sample
+    return sample.__wrapped__(*args, shard_tokens=True, **kwargs)
 
 
 def continue_decode(
@@ -529,6 +618,7 @@ def continue_decode(
     max_logprobs: int = 0,
     logprobs_mode: str = "raw",
     continue_decode_eos_check_interval: int = 1,
+    skip_finished_rows_kv: bool = False,
 ) -> tuple[jax.Array, Any, TpuSamplingState, jax.Array, jax.Array | None,
            Optional["LogprobsTensors"]]:
     """Run the TPU decode loop as one fused, kv-cache-donating program.
@@ -541,7 +631,9 @@ def continue_decode(
         (rng, mesh, logits, sampling_metadata, allow_distributed_sampling=...)
         -> (next_tokens, _). Must be a stable object (not a per-call closure)
         so the jit cache persists; per-call sampling data is threaded via
-        `sampling_metadata`.
+        `sampling_metadata`. `sample` itself is swapped for
+        `_sample_in_loop`, which samples with `shard_tokens=True` because
+        the loop consumes the tokens inside its own jit.
       init_state: Initial TpuSamplingState.
       kv_caches: KV caches. Donated into the fused loop and returned updated.
       max_decode_steps: Max steps to run (static loop bound).
@@ -567,6 +659,10 @@ def continue_decode(
       logprobs_mode: Logprobs mode from model config. The processed modes
         (see PROCESSED_LOGPROBS_MODES) read sample()'s transformed logits;
         the raw modes read compute_logits' output.
+      continue_decode_eos_check_interval: How often the loop observes the
+        any-row-hit-EOS early exit (<= 0: never).
+      skip_finished_rows_kv: Rows that already finished read no KV in
+        attention; only valid where finished_rows_can_skip_kv() holds.
 
     Returns:
       Tuple of (generated_tokens, final_kv_caches, final_state, final_rng,
@@ -578,7 +674,7 @@ def continue_decode(
     """
     from tpu_inference.layers.jax.sample.sampling import sample
     if sample_fn is sample:
-        sample_fn = sample.__wrapped__
+        sample_fn = _sample_in_loop
 
     first_attn, block_tables, layer_names_per_group = _unpack_attn_metadata(
         init_state.attn_metadata)
@@ -628,6 +724,7 @@ def continue_decode(
          continue_decode_eos_check_interval=continue_decode_eos_check_interval,
          padded_num_reqs=first_attn.padded_num_reqs,
          layer_names_per_group=layer_names_per_group,
+         skip_finished_rows_kv=skip_finished_rows_kv,
      )
 
     final_state = TpuSamplingState(

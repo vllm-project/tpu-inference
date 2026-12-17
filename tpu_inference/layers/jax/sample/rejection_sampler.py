@@ -513,7 +513,7 @@ def _random_rejection_sample_with_segment(
     return jnp.concatenate([main_tokens, bonus_tokens])
 
 
-# TODO(pooyam): Optimize/Profile this implementation further. Currently, I just want working e2e. There might be overheads with `parse_output` that can be optimized on TPU.
+# TODO: Optimize/Profile this implementation further. Currently, I just want working e2e. There might be overheads with `parse_output` that can be optimized on TPU.
 # I should Benchmark against the following approaches:
 # - Using `jax.lax.segment_xyz`` to work with flattened inputs instead of batched inputs.
 # - Using vectorized implementation using `cumprod` and other masking tricks.

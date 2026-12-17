@@ -58,12 +58,12 @@ result = structured_spmm(
 ```
 
 Further improvements:
-- TODO(jevinjiang): Consider pass Sparsifier object as input.
-- TODO(jevinjiang): Consider use one decompress function
-- TODO(jevinjiang): Support int4 dtype in Mosaic.
-- TODO(jevinjiang): Support subelement mask in Mosaic.
-- TODO(jevinjiang): Emulate pack/unpack for unsupported HW.
-- TODO(jevinjiang): Add int2 dtype in JAX, so let astype do pack/unpack on HW.
+- TODO: Consider pass Sparsifier object as input.
+- TODO: Consider use one decompress function
+- TODO: Support int4 dtype in Mosaic.
+- TODO: Support subelement mask in Mosaic.
+- TODO: Emulate pack/unpack for unsupported HW.
+- TODO: Add int2 dtype in JAX, so let astype do pack/unpack on HW.
 """
 
 import functools
@@ -107,7 +107,7 @@ class Sparsifier:
         self.sparsity = sparsity
         self.stride = stride
         self.sparse_dim = sparse_dim
-        # TODO(jevinjiang) validate inputs.
+        # TODO: validate inputs.
         self.nonzeros, self.metadata = self.encode(data, mask)
 
     def encode(self, data, mask):
@@ -392,7 +392,7 @@ def _verify(
     if not (y > x > 0):
         raise ValueError(f"Invalid sparsity: {sparsity}")
     if y > 16:
-        # TODO(jevinjiang): this requires padding because one compressed row is
+        # TODO: this requires padding because one compressed row is
         # decompressed to < 8 sublanes.
         raise ValueError("Not implemented: when sparsity base is > 16")
     if sparse_dim not in (0, 1):
@@ -584,7 +584,7 @@ def _structured_spmm(
 
         # Decompress the metadata which contains nonzeros' indices.
         nonzeros_idx = _decompress_metadata(md_tile_ref, md_packing)
-        # TODO(jevinjiang): try with large tiling.
+        # TODO: try with large tiling.
         nonzeros = nz_tile_ref[...].astype(acc_dtype)
         decompressed_tile = _decompress_nonzeros(
             sparsity,
@@ -599,7 +599,7 @@ def _structured_spmm(
             lhs_tile, rhs_tile = mat_tile, decompressed_tile
         else:
             lhs_tile, rhs_tile = decompressed_tile, mat_tile
-        # TODO(b/332970531): support arbitrary shape matmul for packed type.
+        # TODO: support arbitrary shape matmul for packed type.
         packing = 4 // lhs_tile.dtype.itemsize
         if packing > 1 and lhs_tile.shape[0] % (8 * packing) != 0:
             lhs_tile = lhs_tile.astype(acc_dtype)
@@ -637,7 +637,7 @@ def _structured_spmm(
     )(nonzeros, metadata, matrix)
 
 
-# TODO(jevinjiang): Deprecate this API.
+# TODO: Deprecate this API.
 @functools.partial(
     jax.jit,
     static_argnames=[
@@ -695,7 +695,7 @@ def structured_spmm(
   Raises:
     ValueError: An error occurred passing invalid input.
   """
-    # TODO(jevinjiang): Deprecate contract_sparse to use sparse_dim directly.
+    # TODO: Deprecate contract_sparse to use sparse_dim directly.
     if rhs_sparse:
         if contract_sparse:
             sparse_dim = 1 if rhs_transpose else 0

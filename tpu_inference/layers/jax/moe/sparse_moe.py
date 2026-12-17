@@ -264,7 +264,7 @@ def sparse_moe_func(weights: UnfusedMoEWeights, x_TD: jax.Array,
                              out_specs=out_specs,
                              check_rep=False)(sparse_moe_distributed_fwd)
 
-    # TODO (jacobplatin): this is needed because of issues with Qwix quantizing the `shard_map` in SpraseMatmul
+    # TODO: this is needed because of issues with Qwix quantizing the `shard_map` in SpraseMatmul
     # Basically, during the abstract pass, we need to manually quantize the weights here for Qwix, but we'll
     # override the actual weight/scale during loading (we just need to make sure Qwix quantizes the weight
     # in the first place).
@@ -290,7 +290,7 @@ def sparse_moe_func(weights: UnfusedMoEWeights, x_TD: jax.Array,
     weights.w1_weight = kernel_gating_EDF
     weights.w2_weight = kernel_up_proj_EDF
     weights.w3_weight = kernel_down_proj_EFD
-    # TODO (jacobplatin): support quantization
+    # TODO: support quantization
     return mapped_moe_fwd(layer, x_TD, weights_TX, indices_TX,
                           weights.w1_weight, weights.w2_weight,
                           weights.w3_weight)
