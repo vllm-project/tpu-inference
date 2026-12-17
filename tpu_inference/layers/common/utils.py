@@ -140,12 +140,8 @@ def general_device_put(tensor: jax.Array,
 
     def _put(t):
         multihost_backend = envs.TPU_MULTIHOST_BACKEND
-        # The multi-host branch below (jax.make_array_from_callback) is pure JAX
-        # SPMD: each process contributes only its locally-addressable shards. It
-        # is correct for any multi-controller deployment -- both "ray" (Ray owns
-        # the hosts) and "spmd" (bare jax.distributed). If we are not in a
-        # multi-host setup, or the tensor is not fully addressable, we can use
-        # jax.device_put directly.
+        # If we are not in a multi-host setup ("ray" or "spmd"), or the tensor
+        # is not fully addressable, we can use jax.device_put directly.
         is_multihost = multihost_backend in ("ray", "spmd")
         if (not is_multihost) or (isinstance(t, jax.Array)
                                   and not t.is_fully_addressable):
@@ -179,13 +175,10 @@ def general_device_put(tensor: jax.Array,
 
 
 def cpu_mesh() -> Mesh:
-    """A one-device mesh on this process's first CPU device.
+    """A one-device mesh on this process's first local CPU device.
 
-    Weights are staged here before being placed on the accelerator mesh, so
-    the device must be addressable by this process. Under a multi-process
-    jax.distributed domain jax.devices("cpu") lists the CPU devices of every
-    process, and its first entry belongs to process 0; use this process's
-    local CPU devices instead. With a single process both lists are the same.
+    Weights are staged here, so the device must belong to this process; under
+    multi-process jax.distributed, jax.devices("cpu")[0] belongs to process 0.
     """
     global _cpu_mesh
     if _cpu_mesh is None:

@@ -257,16 +257,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID":
     lambda: os.getenv("TPU_WORKER_ID", None),
-    # Backend for multi-host communication on TPU.
-    #   "ray"  : vLLM's RayDistributedExecutor owns the TPU hosts (spawns Ray
-    #            actor workers). Best for standalone multi-host serving.
-    #   "spmd" : bare jax.distributed (SPMD / multi-controller). Every host runs
-    #            the same process and owns only its locally-addressable devices;
-    #            no Ray actors are spawned and UniProcExecutor is kept per host.
-    #            Useful when the engine is embedded in an already-initialized
-    #            jax.distributed program (e.g. a colocated RL trainer) that owns
-    #            the devices, so a separate Ray worker group cannot re-acquire
-    #            them. The multi-host device-placement helpers below key off this.
+    # Backend for multi-host communication on TPU: "ray" (Ray actor workers)
+    # or "spmd" (bare jax.distributed with one UniProcExecutor per host, e.g.
+    # when a colocated RL trainer already owns the devices).
     "TPU_MULTIHOST_BACKEND":
     env_with_choices("TPU_MULTIHOST_BACKEND", "", ["ray", "spmd"]),
     # Use vLLM-native multi-process data parallelism (one engine process per

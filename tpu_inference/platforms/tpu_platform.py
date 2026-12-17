@@ -519,15 +519,9 @@ class TpuPlatform(Platform):
             logger.info(
                 "Force using RayDistributedExecutorV2 for JAX on multihost.")
         elif multihost_backend == "spmd":
-            # Bare jax.distributed (SPMD / multi-controller): the surrounding
-            # program has already called jax.distributed.initialize(), so every
-            # host runs this same process and owns only its locally-addressable
-            # devices. We must NOT spawn a Ray worker group (it would try to
-            # re-acquire devices already held by this process, e.g. a colocated
-            # jax.distributed RL trainer). Keep the per-process UniProcExecutor;
-            # the multi-host device-placement helpers (general_device_put,
-            # weight loading) key off TPU_MULTIHOST_BACKEND to fill only the
-            # locally-addressable shards via jax.make_array_from_callback.
+            # Bare jax.distributed: the surrounding program already initialized
+            # it and owns the devices, so keep the per-process UniProcExecutor
+            # instead of spawning Ray workers that would try to re-acquire them.
             logger.info("Using UniProcExecutor for JAX SPMD multi-host "
                         "(bare jax.distributed, no Ray).")
             parallel_config.distributed_executor_backend = "uni"

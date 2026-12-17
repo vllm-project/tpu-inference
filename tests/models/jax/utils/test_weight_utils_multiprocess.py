@@ -13,14 +13,9 @@
 # limitations under the License.
 """Weight staging when several processes share one jax.distributed domain.
 
-Each process runs its own engine on its own local devices (a host-local
-mesh), while the CPU client spans every process. Weights are staged on a CPU
-device before they are placed on the mesh, so that device has to belong to
-the loading process. This test starts two CPU processes in one
-jax.distributed domain and, in each, loads a tiny param through the real
-weight-load path onto a mesh built from that process's local devices. Under
-TPU_MULTIHOST_BACKEND=spmd it also loads one onto a mesh over every
-process's devices, where each process fills only the shards it addresses.
+Starts two CPU processes in one domain and loads a tiny param through the real
+weight-load path onto a process-local mesh and, under
+TPU_MULTIHOST_BACKEND=spmd, onto a mesh over every process's devices.
 """
 
 import argparse
