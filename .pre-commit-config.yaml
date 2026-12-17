@@ -99,6 +99,15 @@ repos:
     language: system
     always_run: true
     pass_filenames: false
+  - id: no-internal-refs
+    name: No internal links, bug numbers or source paths
+    # The repo is public, so internal links, bug and change numbers, internal
+    # job IDs, and internal source paths do not belong in tracked files.
+    # Pattern logic lives in tools/check_internal_refs.py (shared with
+    # .github/workflows/pr-text.yml) and never echoes matched text.
+    entry: tools/check_internal_refs.py
+    language: script
+    types: [text]
   - id: suggestion
     name: Suggestion
     entry: bash -c 'echo "To bypass pre-commit hooks, add --no-verify to git commit."'

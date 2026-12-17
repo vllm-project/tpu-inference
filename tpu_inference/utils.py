@@ -146,7 +146,7 @@ def t2j(t: torch.Tensor, use_dlpack=False):
     # float32. For large tensor, that could be expensive.
     # https://github.com/google/torchax/blob/main/torchax/ops/mappings.py#L55
     # Here, we do a bit cast instead.
-    # TODO(gxd3): upstream this improvement to the torchax library.
+    # TODO: upstream this improvement to the torchax library.
     try:
         if t.dtype in _NUMPY_UNSUPPORTED_DTYPES:
             # This bit cast require t to be continguous and more than 1 dimension.
@@ -237,7 +237,7 @@ def hbm_usage_bytes(devices: Any) -> List[Tuple[int, int]]:
             return estimate
         usage = [e if local else None for e, local in zip(estimate, is_local)]
     sample = next(u for u in usage if u is not None)
-    # TODO(ranlihao): find a proper way to get the memory usage of each device.
+    # TODO: find a proper way to get the memory usage of each device.
     if any(u is None for u in usage):
         logger.info(
             "Memory stats unavailable for %d of %d devices (non-addressable "
@@ -568,7 +568,7 @@ def get_jax_dtype_from_str_dtype(str_dtype: str) -> jnp.dtype:
     Returns:
         jnp.dtype: The JAX dtype.
     """
-    # TODO(kyuyeunk): Replace all reference of this function into TpuDtype.
+    # TODO: Replace all reference of this function into TpuDtype.
     return to_jax_dtype(str_dtype)
 
 

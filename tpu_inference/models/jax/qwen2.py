@@ -204,7 +204,7 @@ class Qwen2Attention(JaxModule):
         # o: (T, N, H)
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
-            # TODO(kyuyeunk/jacobplatin): Enable w8a8 when VREG spill issue is resolved.
+            # TODO: Enable w8a8 when VREG spill issue is resolved.
             # q_scale = self._q_scale
             k_scale = self._k_scale
             v_scale = self._v_scale
@@ -334,7 +334,7 @@ class Qwen2Model(JaxModule):
                 dtype=dtype,
                 rng=rng,
                 mesh=mesh,
-                # TODO (jacobplatin): we should refactor this to pass a dtype (or config) directly
+                # TODO: we should refactor this to pass a dtype (or config) directly
                 kv_cache_dtype=vllm_config.cache_config.cache_dtype,
                 quant_config=vllm_config.quant_config,
                 prefix=f"{prefix}.layers.{layer_index}",

@@ -862,8 +862,8 @@ class PhasedBasedProfiler:
            them into the earliest timestamp dir.
 
         Example multi-host split state before merge:
-          .../plugins/profile/2026_05_06_04_47_36/j-1b8d22de-2250-4697-9dfc-ray-node-1-0.xplane.pb
-          .../plugins/profile/2026_05_06_04_47_38/j-1b8d22de-2250-4697-9dfc-ray-node-0-0.xplane.pb
+          .../plugins/profile/2026_05_06_04_47_36/worker-node-1-0.xplane.pb
+          .../plugins/profile/2026_05_06_04_47_38/worker-node-0-0.xplane.pb
         After merge: both files under 2026_05_06_04_47_36/.
         """
         source_profile_path = os.path.join(self.profile_dir_with_phase_suffix,

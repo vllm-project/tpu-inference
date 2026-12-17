@@ -436,7 +436,7 @@ class Llama4ForCausalLM(nnx.Module):
 
         # Currently the runner will always set a mesh, so the custom default sharding (when
         #  no sharding is set in vllm config) doesn't take effect.
-        # TODO(fhzhang): figure out whether we need to actually enable this.
+        # TODO: figure out whether we need to actually enable this.
         #    strategy_dict = {"tensor_parallelism": 4, "expert_parallelism": 2}
 
         self.vocab_size = model_config.get_vocab_size()
@@ -867,7 +867,7 @@ class JAXLlama4VisionEncoderLayer(nnx.Module):
             dtype=dtype,
             num_attention_heads=num_attention_heads,
             num_key_value_heads=num_key_value_heads,
-            # TODO (jacobplatin): we should refactor this to pass a dtype (or config) directly
+            # TODO: we should refactor this to pass a dtype (or config) directly
             head_dim=cfg.hidden_size // num_attention_heads,
             rope_theta=rope_theta,
             rope_scaling=None,

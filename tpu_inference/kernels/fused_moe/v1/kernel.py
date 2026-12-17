@@ -55,7 +55,7 @@ def apply_scoring_fn(scoring_fn: str, x):
         case "softmax":
             return jax.nn.softmax(x, axis=-1)
         case "sigmoid":
-            # TODO(catswe): use jax.nn.sigmoid once mosaic lowering bug with bf16 input is fixed
+            # TODO: use jax.nn.sigmoid once mosaic lowering bug with bf16 input is fixed
             return 1 / (1 + jnp.exp(-x))
         case _:
             raise NotImplementedError(
@@ -199,7 +199,7 @@ def _fused_ep_moe_kernel(
         tokens_hbm,  # (local_num_tokens, t_packing, hidden_size // t_packing)
         w1_hbm,  # (local_num_experts, 2, hidden_size, intermediate_size)
         w2_hbm,  # (local_num_experts, intermediate_size, hidden_size)
-        # TODO(jevinjiang): We choose F32 scale for easier slicing. The extra
+        # TODO: We choose F32 scale for easier slicing. The extra
         # latency should be hidden in the pipeline overlaping. But is there a better
         # way to do this?
     w1_scale_hbm,  # None | F32(local_num_experts, 2, cdiv(hidden_size, subc_quant_w1_sz), 1, intermediate_size)
@@ -361,7 +361,7 @@ def _fused_ep_moe_kernel(
         top_k_logits_sum = jnp.zeros(padded_k_shape, jnp.float32)
 
         for k_id in range(top_k):
-            # TODO(jevinjiang): return both top_k values and indices in Mosaic
+            # TODO: return both top_k values and indices in Mosaic
             top_k_logits = jnp.broadcast_to(
                 jnp.max(input[:, :num_experts], axis=1, keepdims=True),
                 padded_k_shape,
@@ -369,7 +369,7 @@ def _fused_ep_moe_kernel(
             top_k_logits_lst.append(top_k_logits)
             if renormalize_topk_logits:
                 top_k_logits_sum += top_k_logits
-            # TODO(jevinjiang): support bf16 argmax in Mosaic
+            # TODO: support bf16 argmax in Mosaic
             top_k_indices = jnp.broadcast_to(
                 jnp.argmax(input[:, :num_experts], axis=1, keepdims=True),
                 padded_k_shape,
@@ -403,7 +403,7 @@ def _fused_ep_moe_kernel(
             sizes_vmem,
         ):
             offsets_vmem[...] = jnp.zeros_like(offsets_vmem)
-            # TODO(jevinjiang): check how slow is VMEM -> SMEM.
+            # TODO: check how slow is VMEM -> SMEM.
             offsets_copy = pltpu.async_copy(
                 src_ref=offsets_vmem,
                 dst_ref=expert_offsets_x2_smem.at[bt_sem_id],
@@ -421,7 +421,7 @@ def _fused_ep_moe_kernel(
             d2e_count_vmem[row_id] = sizes
             for i in range(num_devices - 1):
                 sync_barrier()
-                # TODO(jevinjiang): we can use double buffering to improve AR if needed.
+                # TODO: we can use double buffering to improve AR if needed.
                 pltpu.async_remote_copy(
                     src_ref=d2e_count_vmem.at[row_id],
                     dst_ref=d2e_count_vmem.at[row_id],
@@ -449,7 +449,7 @@ def _fused_ep_moe_kernel(
                 sem=send_sem,
             )
 
-            # TODO(jevinjiang): if d2e_count is too big, we can store in HBM and fetch
+            # TODO: if d2e_count is too big, we can store in HBM and fetch
             # to SMEM partially.
             d2e_count_copy = pltpu.async_copy(
                 src_ref=d2e_count_vmem,
@@ -496,7 +496,7 @@ def _fused_ep_moe_kernel(
                                        e_id] = (offset + local_sz + remote_sz)
                 start = expert_starts_x2_smem[bt_sem_id, 0, e_id] + offset
                 t_id = bt * bt_id + bt_t_id
-                # TODO(jevinjiang): compare the perf when using branches.
+                # TODO: compare the perf when using branches.
                 pltpu.make_async_copy(
                     src_ref=tokens_hbm.at[pl.ds(t_id, local_sz)],
                     dst_ref=a2a_s_x2_vmem.at[e_sem_id,
@@ -852,7 +852,7 @@ def _fused_ep_moe_kernel(
                                 pl.ds(0, 1),
                                 pl.ds(bfc_id * bfc, bfc),
                             )
-                            # TODO(jevinjiang): can use mosaic to load with stride 0.
+                            # TODO: can use mosaic to load with stride 0.
                             w1_scale = jnp.broadcast_to(
                                 w1_scale_vmem[*w1_scale_slices], acc1.shape)
                             acc1 *= w1_scale
@@ -984,7 +984,7 @@ def _fused_ep_moe_kernel(
                         assert t_packing == 1
                     res_lst.append(res)
                 res = res_lst[0]
-                # TODO(jevinjiang): use interleaved packing when it is exposed to Pallas
+                # TODO: use interleaved packing when it is exposed to Pallas
                 for i in range(1, t_packing):
                     res |= res_lst[i]
                 sliced_res_vmem = res_b32_vmem.at[
@@ -1150,7 +1150,7 @@ def _fused_ep_moe_kernel(
 
         def run_per_expert(local_e_id, e_sem_id):
             # Prefetch weights for CURRENT active expert.
-            # TODO(jevinjiang): It is hard to prefetch weights in previous iteration
+            # TODO: It is hard to prefetch weights in previous iteration
             # because the expert_ffn keeps overwriting the buffers. Triple buffering
             # could resolve this but it takes more VMEM scratch. Need further
             # experiment on this.
@@ -1272,7 +1272,7 @@ def fused_ep_moe(
     bd2c: int | None = None,
     ep_axis_name: str = "model",
 ):
-    # TODO(jevinjiang): move all these assertions to validation function.
+    # TODO: move all these assertions to validation function.
     if len(mesh.shape) != 2:
         raise NotImplementedError("Only 2D mesh is supported.")
 

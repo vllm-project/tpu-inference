@@ -33,7 +33,7 @@ export READY_MESSAGE="Application startup complete."
 export TIMEOUT_SECONDS=1800
 
 # The minimum accuracy and throughput scores we expect
-# TODO (jacobplatin): these are very low, so we'll want to boost them eventually
+# TODO: these are very low, so we'll want to boost them eventually
 # We need to support different targets for different models.
 TARGET_ACCURACY="0.6"
 TARGET_THROUGHPUT="1500"
@@ -251,7 +251,7 @@ for model_name in $model_list; do
         continue
     fi
 
-    # TODO (jacobplatin): remove when Qwen2.5 uses new model implementation
+    # TODO: remove when Qwen2.5 uses new model implementation
     if [ "$QUANTIZATION" = "True" ] && { [ "$model_name" == "Qwen/Qwen2.5-1.5B-Instruct" ] || [ "$model_name" == "Qwen/Qwen2.5-0.5B-Instruct" ];}; then
        echo "Skipping $model_name for QUANTIZATION: True"
         continue
@@ -263,7 +263,7 @@ for model_name in $model_list; do
     current_device_count=${DEVICE_COUNT}
     if [ -z "$current_device_count" ]; then
         # Set to 8 if job is in 8 chips queue.
-        # TODO (Qiliang Cui) Rename USE_V6E8_QUEUE to USE_8_CHIPS_QUEUE
+        # TODO: Rename USE_V6E8_QUEUE to USE_8_CHIPS_QUEUE
         if [ "$USE_V6E8_QUEUE" == "True" ]; then
             current_device_count=8
         elif [ "$TPU_VERSION" == "tpu7x" ]; then

@@ -455,7 +455,6 @@ def test_merged_column_parallel_linear(monkeypatch, model, bias, num_devices,
 # gmmv2 + 256 block size would trigger the quantized matmul
 # path in gmm_v2, which would need to cast packed f4e2m1 to fp8. This operation
 # would lead to a Mosaic error on v6e
-# https://screenshot-v2.corp.google.com/0o6oukm5252h8
 @pytest.mark.skipif(not jtu.is_device_tpu_at_least(version=7),
                     reason="Expect TPUv7+")
 @pytest.mark.parametrize("bias", [False, True])

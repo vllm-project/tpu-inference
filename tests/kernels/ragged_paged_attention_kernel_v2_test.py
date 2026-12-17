@@ -254,7 +254,7 @@ class PagedAttentionKernelTest(jtu.JaxTestCase):
 
     @parameterized.product(
         num_seqs=[1, 5, 16],
-        # TODO(jevinjiang): Support more num_heads!
+        # TODO: Support more num_heads!
         num_heads=[(32, 8), (32, 16), (12, 2), (4, 4), (8, 1)],
         dtype=[jnp.float32, jnp.bfloat16],
         num_kv_pages_per_block=[4, 8],
@@ -273,7 +273,7 @@ class PagedAttentionKernelTest(jtu.JaxTestCase):
             q_len = random.randint(1, 100)
             kv_len = q_len + random.randint(0, 50)
             seq_lens.append((q_len, kv_len))
-        # TODO(jevinjiang): Support non-128 head_dim!
+        # TODO: Support non-128 head_dim!
         head_dim = 128
         page_size = 16
         num_pages = 1000
@@ -308,7 +308,7 @@ class PagedAttentionKernelTest(jtu.JaxTestCase):
             q_len = random.randint(1, 100)
             kv_len = q_len + random.randint(0, 50)
             seq_lens.append((q_len, kv_len))
-        # TODO(jevinjiang): Support non-128 head_dim!
+        # TODO: Support non-128 head_dim!
         head_dim = 128
         page_size = 16
         num_pages = 1000

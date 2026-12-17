@@ -93,6 +93,8 @@ if TYPE_CHECKING:
     RAGGED_GATHER_TRIM_ROWS: bool = True
     MOE_TC_PERMUTE: bool = False
     MOE_TC_PERMUTE_CAPACITY_FACTOR: float = 2.0
+    MOE_RAGGED_A2A: bool = False
+    MOE_RAGGED_A2A_CAPACITY_FACTOR: float = 2.0
     USE_FUSED_EP_MOE_V2: bool = False
     FUSED_EP_MOE_V2_CAPACITY: int = 128
     FUSED_EP_MOE_V2_SHARDED_PLAN: bool = True
@@ -594,18 +596,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # EP dispatch permute and combine on the TensorCore instead of the
     # SparseCore kernels: each EP shard gathers only its own rows into a
     # compact buffer, runs the GMMs on it and combines with a one-hot matmul
-    # over those rows. For chips where the SparseCore is the bottleneck (TPU8i:
-    # one per chip, shared by both TensorCores). See fused_moe_gmm.py.
+    # over those rows. Useful on chips where the SparseCore is the bottleneck.
+    # See fused_moe_gmm.py.
     "MOE_TC_PERMUTE":
     env_bool("MOE_TC_PERMUTE", default=False),
     # Size of that compact buffer: this many times a shard's average row count,
     # rounded up to a multiple of 128 and at least 512. A shard with more rows
     # loops over them a buffer-full at a time while the other shards wait.
     # Raise it if routing is uneven and many shards loop; lower it to save
-    # memory. At 2.0, Qwen3.8-2.4T (8k/1k requests, 16,384 tokens per step)
-    # overflows in about 1 in 10 MoE layers on each device.
+    # memory.
     "MOE_TC_PERMUTE_CAPACITY_FACTOR":
     lambda: float(os.getenv("MOE_TC_PERMUTE_CAPACITY_FACTOR") or "2.0"),
+    # Route EP MoE tokens with jax.lax.ragged_all_to_all instead of replicating
+    # every token across expert shards. See layers/common/fused_moe_ragged_a2a.py.
+    "MOE_RAGGED_A2A":
+    env_bool("MOE_RAGGED_A2A", default=False),
+    # Receive buffer rows per device as a multiple of balanced load
+    # (tokens_per_device * topk). Only used when MOE_RAGGED_A2A=1; defaults to
+    # 2.0 (drops overflow rows). Set to 0 for dropless worst case sizing.
+    "MOE_RAGGED_A2A_CAPACITY_FACTOR":
+    lambda: float(os.getenv("MOE_RAGGED_A2A_CAPACITY_FACTOR") or "2.0"),
     # Run EP MoE layers with tokamax's fused expert-parallel kernel
     # (MoEBackend.FUSED_EP_MOE_V2) instead of the GMM path. Supports fp8 weights
     # with per-channel scales and bf16 weights; any other layer raises an error.
@@ -619,7 +629,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_EP_MOE_V2_CAPACITY":
     lambda: int(os.getenv("FUSED_EP_MOE_V2_CAPACITY") or "128"),
     # Each device builds only its own slices of the kernel's routing tables,
-    # instead of all of them. Faster at every size measured on Qwen3.8-2.4T.
+    # instead of all of them, avoiding redundant per-device work.
     "FUSED_EP_MOE_V2_SHARDED_PLAN":
     env_bool("FUSED_EP_MOE_V2_SHARDED_PLAN", default=True),
     # Run EP MoE layers with tokamax's routing_moe kernel
@@ -659,7 +669,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # are sharded and transferred to TPU device memory layer-by-layer (or per
     # MoE expert shard), freeing PyTorch CPU storage and trimming glibc malloc
     # arenas after each layer. This prevents host CPU memory exhaustion (OOM)
-    # when initializing large FP8 models on smaller RAM TPUs such as TPU8i.
+    # when initializing large FP8 models on hosts with tighter CPU RAM budgets.
     "VLLM_INCREMENTAL_FP8_LOADING":
     env_bool("VLLM_INCREMENTAL_FP8_LOADING", default=False),
     # RL weight sync: verify tensor checksums after each Raiden H2D transfer.
