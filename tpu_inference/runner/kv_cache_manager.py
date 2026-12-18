@@ -53,7 +53,8 @@ from tpu_inference.core.hybrid_coordinator import (  # noqa: F401
     maybe_install_hybrid_coordinator_hooks, set_mamba_num_blocks,
     uses_gdn_spec_scratch)
 from tpu_inference.core.mamba_prefix_caching import (
-    mamba_manager_params, mamba_prefix_caching_enabled)
+    mamba_manager_params, mamba_prefix_caching_enabled,
+    validate_mamba_prefix_caching_config)
 from tpu_inference.core.runner_slot_mamba import \
     maybe_runner_slot_mamba_layer_config
 from tpu_inference.layers.common.sharding import ShardingAxisName
@@ -527,6 +528,9 @@ class KVCacheManager:
                 leaves too little HBM for even the minimum mamba pool.
         """
         cache_config = self.runner.cache_config
+        if num_mamba_layers > 0 and num_attn_layers > 0:
+            validate_mamba_prefix_caching_config(cache_config,
+                                                 self.runner.model_config)
         is_align_mode = mamba_prefix_caching_enabled(cache_config)
         pinned_attn_blocks = cache_config.num_gpu_blocks_override
 
