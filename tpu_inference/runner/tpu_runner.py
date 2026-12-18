@@ -3141,7 +3141,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             token_offset = padded_num_scheduled_tokens_per_dp_rank * dp_rank
             num_scheduled_tokens_per_req = scheduled_tokens_per_dp_rank[
                 dp_rank]
-            total_num_scheduled_tokens = num_scheduled_tokens_per_dp_rank[
+            dp_rank_num_scheduled_tokens = num_scheduled_tokens_per_dp_rank[
                 dp_rank]
             input_ids_cpu = input_ids_view[
                 token_offset:token_offset +
@@ -3160,7 +3160,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             arange = np.concatenate(
                 [self.arange_cpu[:n] for n in num_scheduled_tokens_per_req])
             # Get positions.
-            positions_np = positions_cpu[:total_num_scheduled_tokens]
+            positions_np = positions_cpu[:dp_rank_num_scheduled_tokens]
             np.add(
                 self.input_batch.num_computed_tokens_cpu[req_indices],
                 arange,
@@ -3176,10 +3176,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             np.take(
                 self.input_batch.token_ids_cpu.ravel(),
                 token_indices,
-                out=input_ids_cpu[:total_num_scheduled_tokens],
+                out=input_ids_cpu[:dp_rank_num_scheduled_tokens],
             )
 
-            input_ids_cpu[total_num_scheduled_tokens:] = 0
+            input_ids_cpu[dp_rank_num_scheduled_tokens:] = 0
 
         # Prepare the attention metadata (query_start_loc_cpu, seq_lens_cpu)
         for dp_rank in range(dp_size):
