@@ -18,6 +18,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import mosaic
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
@@ -744,6 +745,8 @@ def ragged_gather_reduce(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
             needs_layout_passes=False,
+            # libtpu 0.0.51+ defaults SparseCore custom calls to O2.
+            opt_level=mosaic.OptLevel.O3,
         ),
         scratch_types=(_Scratch(
             num_rows_per_row_partition_vmem=pltpu.VMEM((num_simd_lanes, ),

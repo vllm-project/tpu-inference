@@ -63,6 +63,25 @@ class UtilsTest(jtu.JaxTestCase):
         self.assertEqual(result['b'][0].sharding, self.sharding)
         self.assertAllClose(result['a'], t1)
 
+    def test_general_device_put_pytree_is_one_device_put(self):
+        """A host pytree goes to the devices with one jax.device_put call,
+        with the values and sharding of per-leaf puts."""
+        tree = (np.arange(64, dtype=np.float32).reshape(8, 8),
+                np.full((8, 4), 3,
+                        dtype=np.int32), [np.ones((8, 2), dtype=np.float32)])
+
+        with mock.patch.object(envs, 'TPU_MULTIHOST_BACKEND', ''), \
+                mock.patch.object(jax, 'device_put',
+                                  wraps=jax.device_put) as device_put:
+            result = general_device_put(tree, self.sharding)
+
+        device_put.assert_called_once()
+        for got, want in zip(jax.tree_util.tree_leaves(result),
+                             jax.tree_util.tree_leaves(tree)):
+            self.assertEqual(got.sharding, self.sharding)
+            self.assertEqual(got.dtype, want.dtype)
+            np.testing.assert_array_equal(np.asarray(got), want)
+
     def test_general_device_put_multihost_passes_dtype(self):
         # A host that owns no shard never calls the callback, so the dtype
         # must be passed explicitly.
