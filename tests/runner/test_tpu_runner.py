@@ -194,6 +194,57 @@ class TestTPUJaxRunner:
         assert isinstance(attention_metadata, dict)
         assert len(attention_metadata) == 20
 
+    def test_prepare_inputs_skips_sampling_metadata_for_pooling_fast_path(
+            self):
+        """When skip_sampling_metadata is True, _prepare_inputs must not build
+        TPUSupportedSamplingMetadata from the input batch and must return an
+        empty TPUSupportedSamplingMetadata."""
+        from tpu_inference.layers.jax.sample.sampling_metadata import \
+            TPUSupportedSamplingMetadata
+
+        self._create_mock_hybrid_kv_cache_config()
+        self.runner.skip_sampling_metadata = True
+
+        scheduler_output = MagicMock()
+        scheduler_output.total_num_scheduled_tokens = 10
+        scheduler_output.num_scheduled_tokens = {'req1': 10}
+        scheduler_output.scheduled_spec_decode_tokens = {}
+        scheduler_output.grammar_bitmask = None
+
+        self.runner.input_batch = MagicMock()
+        self.runner.input_batch.max_decode_tokens = 1
+        self.runner.input_batch.num_reqs = 1
+        self.runner.input_batch.req_ids = ['req1']
+        self.runner.input_batch.req_id_to_index = {'req1': 0}
+        self.runner.input_batch.num_computed_tokens_cpu = np.array([10])
+        self.runner.input_batch.token_ids_cpu = np.random.randint(
+            0, 1000, (8, 64), dtype=np.int32)
+        self.runner.input_batch.mamba_state_indices_cpu = np.zeros(
+            self.runner.max_num_reqs, dtype=np.int32)
+        self.runner.input_batch._mamba_local_slots = 16
+
+        mock_block_table = MagicMock()
+        mock_block_table.max_num_blocks_per_req = 8
+        mock_block_table.get_cpu_tensor.return_value = np.zeros((1, 8),
+                                                                dtype=np.int32)
+        self.runner.input_batch.block_table = [
+            mock_block_table, mock_block_table
+        ]
+
+        with patch.object(
+                TPUSupportedSamplingMetadata,
+                'from_input_batch',
+                side_effect=AssertionError(
+                    "from_input_batch must not be called"),
+        ) as mock_from_batch:
+            output = self.runner._prepare_inputs(scheduler_output)
+
+        mock_from_batch.assert_not_called()
+        sampling_metadata = output[3]
+        assert isinstance(sampling_metadata, TPUSupportedSamplingMetadata)
+        assert sampling_metadata.temperature is None
+        assert sampling_metadata.do_sampling is False
+
     def _create_mock_hybrid_kv_cache_config(self):
         mock_kv_cache_config = MagicMock()
         mock_kv_cache_group1 = MagicMock()
@@ -2419,3 +2470,133 @@ def test_shard_sampled_tokens(speculative, async_scheduling, expected):
         speculative_config=object() if speculative else None,
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling))
     assert TPUModelRunner.shard_sampled_tokens.fget(runner) is expected
+
+
+def test_pool_forwards_aux_hidden_states_only_for_device_mean_pooler():
+    """_pool must forward aux_hidden_states only when pooler_fn exposes a
+    non-None device_mean_pooler, and omit the kwarg otherwise."""
+    # Distinct seq_lens vs num_scheduled_tokens values detect cross-wiring.
+    seq_lens_buf = np.array([12, 20, 0, 0], dtype=np.int32)
+    buf = SimpleNamespace(get_view=lambda shape, key=None: seq_lens_buf)
+
+    pooling_meta = object()
+    hidden = jnp.ones((16, 8), dtype=jnp.float32)
+    logits_indices = jnp.array([4, 13], dtype=jnp.int32)
+    aux = [jnp.ones((4, 8), dtype=jnp.float32)]
+    scheduler_output = SimpleNamespace(num_scheduled_tokens={
+        "req_a": 5,
+        "req_b": 9
+    })
+
+    def _make_runner(pooler_fn):
+        return SimpleNamespace(
+            max_num_reqs=4,
+            device_buffer=buf,
+            pooler_fn=pooler_fn,
+            input_batch=SimpleNamespace(
+                num_reqs=2,
+                req_ids=["req_a", "req_b"],
+                get_pooling_metadata=lambda: pooling_meta,
+            ),
+        )
+
+    # 1. Standard pooler_fn without device_mean_pooler: rejects extra kwargs.
+    plain_calls = []
+
+    def plain_pooler(h, pm, sl, nst):
+        plain_calls.append((h, pm, sl.copy(), nst.copy()))
+        return ["out_a", "out_b"]
+
+    out_plain = TPUModelRunner._pool(_make_runner(plain_pooler),
+                                     hidden,
+                                     logits_indices,
+                                     None,
+                                     scheduler_output,
+                                     aux_hidden_states=aux)
+    assert len(plain_calls) == 1
+    assert plain_calls[0][1] is pooling_meta
+    np.testing.assert_array_equal(plain_calls[0][2], np.array([12, 20]))
+    np.testing.assert_array_equal(plain_calls[0][3], np.array([5, 9]))
+    assert out_plain.pooler_output == ["out_a", "out_b"]
+    assert out_plain.req_ids == ["req_a", "req_b"]
+
+    # 2. pooler_fn with device_mean_pooler = None (e.g. device pooling off):
+    # must also omit aux_hidden_states.
+    plain_calls.clear()
+    plain_pooler.device_mean_pooler = None
+    out_none = TPUModelRunner._pool(_make_runner(plain_pooler),
+                                    hidden,
+                                    logits_indices,
+                                    None,
+                                    scheduler_output,
+                                    aux_hidden_states=aux)
+    assert len(plain_calls) == 1
+    np.testing.assert_array_equal(plain_calls[0][2], np.array([12, 20]))
+    np.testing.assert_array_equal(plain_calls[0][3], np.array([5, 9]))
+    assert out_none.pooler_output == ["out_a", "out_b"]
+
+    # 3. Device pooler_fn with non-None device_mean_pooler: forwards aux.
+    device_calls = []
+
+    def device_pooler(h, pm, sl, nst, aux_hidden_states=None):
+        device_calls.append((h, pm, sl.copy(), nst.copy(), aux_hidden_states))
+        return ["dev_a", "dev_b"]
+
+    device_pooler.device_mean_pooler = object()
+    out_dev = TPUModelRunner._pool(_make_runner(device_pooler),
+                                   hidden,
+                                   logits_indices,
+                                   None,
+                                   scheduler_output,
+                                   aux_hidden_states=aux)
+    assert len(device_calls) == 1
+    assert device_calls[0][1] is pooling_meta
+    np.testing.assert_array_equal(device_calls[0][2], np.array([12, 20]))
+    np.testing.assert_array_equal(device_calls[0][3], np.array([5, 9]))
+    assert device_calls[0][4] is aux
+    assert out_dev.pooler_output == ["dev_a", "dev_b"]
+
+
+@pytest.mark.parametrize("runner_type, fast_path, expected", [
+    ("pooling", "1", True),
+    ("pooling", "0", False),
+    ("generate", "1", False),
+])
+def test_init_skip_sampling_metadata_flag(monkeypatch, runner_type, fast_path,
+                                          expected):
+    """TPUModelRunner.__init__ sets skip_sampling_metadata iff runner_type is
+    pooling and TPU_POOLING_FAST_PATH is enabled."""
+    monkeypatch.setenv("TPU_POOLING_FAST_PATH", fast_path)
+    device_array = np.array(jax.devices()[:1]).reshape(1, 1, 1, -1)
+    mesh = jax.make_mesh(device_array.shape,
+                         ('data', 'attn_dp', 'expert', 'model'))
+    mock_devices = [MagicMock(coords=0)]
+    mock_rng = MagicMock()
+
+    with patch('jax.devices', return_value=mock_devices), \
+         patch('jax.make_mesh', return_value=mesh), \
+         patch('jax.random.key', return_value=mock_rng), \
+         patch('tpu_inference.runner.tpu_runner.make_optimized_mesh',
+               return_value=mesh):
+        model_config = ModelConfig(tokenizer_mode="auto",
+                                   trust_remote_code=False,
+                                   seed=0,
+                                   dtype='bfloat16')
+        model_config.runner_type = runner_type
+        vllm_config = VllmConfig(
+            model_config=model_config,
+            cache_config=CacheConfig(block_size=16,
+                                     gpu_memory_utilization=0.9,
+                                     cache_dtype="auto"),
+            scheduler_config=SchedulerConfig(max_num_seqs=8,
+                                             max_model_len=256,
+                                             is_encoder_decoder=False),
+            parallel_config=ParallelConfig(pipeline_parallel_size=1,
+                                           tensor_parallel_size=1),
+            speculative_config=None,
+            observability_config={},
+            additional_config={},
+        )
+        runner = TPUModelRunner(vllm_config, devices=mock_devices)
+
+    assert runner.skip_sampling_metadata is expected
