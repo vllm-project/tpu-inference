@@ -121,6 +121,28 @@ def test_fused_outputs_match_standalone(mesh, lens, num_tokens):
     for g, w in zip(got, want):
         torch.testing.assert_close(g, w, rtol=1e-6, atol=1e-6)
 
+    # Sentinel aux tensors verify the fused path reads aux_hidden_states rather
+    # than recomputing from `hidden`.
+    sentinel_logits = jnp.full((32, LABELS), 11.25, dtype=jnp.float32)
+    sentinel_probs = jnp.full((32, LABELS), 0.375, dtype=jnp.float32)
+    got_probs = clf(hidden,
+                    _metadata(lens, True),
+                    nst,
+                    aux_hidden_states=[sentinel_logits, sentinel_probs])
+    got_logits = clf(hidden,
+                     _metadata(lens, False),
+                     nst,
+                     aux_hidden_states=[sentinel_logits, sentinel_probs])
+    for gp, gl in zip(got_probs, got_logits):
+        torch.testing.assert_close(gp,
+                                   torch.full((LABELS, ), 0.375),
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(gl,
+                                   torch.full((LABELS, ), 11.25),
+                                   rtol=0,
+                                   atol=0)
+
 
 def test_declines_other_tasks_and_partial_prefill(mesh):
     kernel, bias, _ = _head()

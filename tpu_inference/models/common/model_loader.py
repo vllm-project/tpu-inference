@@ -345,6 +345,9 @@ def _build_seq_cls_pooler(pooler_config: Any, jit_model: Any):
         classifier.weight.copy_(torch.from_numpy(kernel.T.copy()))
         classifier.bias.copy_(torch.from_numpy(bias.copy()))
     classifier.eval()
+    # Explicit MeanPool: `supports_device_classifier` models define mean pooling
+    # as part of their architecture, whereas vLLM's default for BERT-family
+    # classifiers is CLS when `--pooler-config` is omitted.
     return DispatchPooler.for_seq_cls(pooler_config,
                                       pooling=MeanPool(),
                                       classifier=classifier)
@@ -435,39 +438,47 @@ def get_flax_model(
 
     device_mean_pooler = None
     fuse_classifier = False
+    pp_size = getattr(getattr(vllm_config, "parallel_config", None),
+                      "pipeline_parallel_size", 1)
     if pooler is not None:
-        if is_seq_cls:
+        if (is_seq_cls or getattr(model_class, "supports_device_mean_pooling",
+                                  False)):
             if envs.JINA_BERT_DEVICE_POOLING:
-                from tpu_inference.models.common.pooling import (
-                    FUSED_POOLING_MAX_REQS, DeviceSeqClassifier,
-                    classify_from_seq_lens)
-                kernel, bias = jit_model.classifier_params()
-                calibrated = (
-                    getattr(pooler_config, "logit_mean", None) is not None
-                    or getattr(pooler_config, "logit_sigma", None) is not None)
-                device_mean_pooler = DeviceSeqClassifier.maybe_create(
-                    kernel,
-                    bias,
-                    mesh,
-                    vllm_config.scheduler_config.max_num_seqs,
-                    fused_max_reqs=FUSED_POOLING_MAX_REQS
-                    if envs.JINA_BERT_FUSED_POOLING else 0,
-                    calibrated=calibrated,
-                    pooler=pooler,
-                )
-                fuse_classifier = device_mean_pooler is not None
-        elif getattr(model_class, "supports_device_mean_pooling", False):
-            if envs.JINA_BERT_DEVICE_POOLING:
-                from tpu_inference.models.common.pooling import (
-                    FUSED_POOLING_MAX_REQS, DeviceMeanPooler,
-                    mean_pool_from_seq_lens)
-                device_mean_pooler = DeviceMeanPooler.maybe_create(
-                    pooler,
-                    mesh,
-                    vllm_config.scheduler_config.max_num_seqs,
-                    fused_max_reqs=FUSED_POOLING_MAX_REQS
-                    if envs.JINA_BERT_FUSED_POOLING else 0,
-                )
+                if pp_size != 1:
+                    logger.warning(
+                        "Device pooling supports pipeline_parallel_size == 1 "
+                        "only (got %d); using vLLM's CPU pooler.", pp_size)
+                elif is_seq_cls:
+                    from tpu_inference.models.common.pooling import (
+                        FUSED_POOLING_MAX_REQS, DeviceSeqClassifier,
+                        classify_from_seq_lens)
+                    kernel, bias = jit_model.classifier_params()
+                    calibrated = (getattr(pooler_config, "logit_mean",
+                                          None) is not None
+                                  or getattr(pooler_config, "logit_sigma",
+                                             None) is not None)
+                    device_mean_pooler = DeviceSeqClassifier.maybe_create(
+                        kernel,
+                        bias,
+                        mesh,
+                        vllm_config.scheduler_config.max_num_seqs,
+                        fused_max_reqs=FUSED_POOLING_MAX_REQS
+                        if envs.JINA_BERT_FUSED_POOLING else 0,
+                        calibrated=calibrated,
+                        pooler=pooler,
+                    )
+                    fuse_classifier = device_mean_pooler is not None
+                else:
+                    from tpu_inference.models.common.pooling import (
+                        FUSED_POOLING_MAX_REQS, DeviceMeanPooler,
+                        mean_pool_from_seq_lens)
+                    device_mean_pooler = DeviceMeanPooler.maybe_create(
+                        pooler,
+                        mesh,
+                        vllm_config.scheduler_config.max_num_seqs,
+                        fused_max_reqs=FUSED_POOLING_MAX_REQS
+                        if envs.JINA_BERT_FUSED_POOLING else 0,
+                    )
         elif (os.getenv("JINA_BERT_DEVICE_POOLING")
               and envs.JINA_BERT_DEVICE_POOLING):
             logger.warning(
@@ -482,10 +493,13 @@ def get_flax_model(
         state = jax.tree_util.tree_unflatten(_state_treedef, state_leaves)
         model = nnx.merge(graphdef, state)
         outputs = model(*args)
-        if not fuse_mean_pooling:
+        # Static arg 10 (args[9]) is is_last_rank; non-last PP ranks return
+        # JaxIntermediateTensors instead of hidden_states.
+        is_last_rank = args[9] if len(args) > 9 else True
+        if not fuse_mean_pooling or not is_last_rank:
             return outputs
-        # Pooling fused into the step (JinaBert): the pooled outputs go out
-        # as the aux hidden states, computed in the same XLA launch.
+        # Pooling fused into the step: the pooled outputs go out as the aux
+        # hidden states, computed in the same XLA launch.
         # args: (kv_caches, input_ids, attn_metadata, ...).
         kv_caches, hidden_states, aux_hidden_states, *rest = outputs
         if fuse_classifier and not aux_hidden_states:

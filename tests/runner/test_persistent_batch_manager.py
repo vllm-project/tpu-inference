@@ -198,7 +198,12 @@ class TestReorderBatch(unittest.TestCase):
         """Pooling batches with a 1-token request behind a longer request must
         still reorder decode-sized requests to the front so RPA attention
         metadata (which counts <= max_decode_tokens requests assuming they come
-        first) stays valid for decoder-based pooling models."""
+        first) stays valid for decoder-based pooling models.
+
+        `_reorder_batch` does not read `runner_type`; this test guards that
+        existing behavior against regressions that might skip reordering for
+        pooling models.
+        """
         req_ids = ["r_long", "r_one"]
         num_scheduled = {"r_long": 512, "r_one": 1}
         manager, sched_out = _create_manager(req_ids, num_scheduled)

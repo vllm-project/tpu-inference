@@ -183,7 +183,6 @@ class DeviceMeanPooler:
                             _req_bucket(max(max_num_reqs, 1)))
         self.fused_max_reqs = min(max(fused_max_reqs, 0), self.max_reqs)
         self._means_and_norm = jax.jit(_segment_means_and_norm)
-        self._means = jax.jit(_segment_means)
 
         embed = getattr(pooler, "poolers_by_task", {}).get("embed")
         head = getattr(embed, "head", None)
@@ -217,13 +216,14 @@ class DeviceMeanPooler:
                 "Device mean pooling supports a single-device mesh only (got "
                 "%d devices); using vLLM's CPU pooler.", mesh.size)
             return None
+        obj = cls(pooler, max_num_reqs, fused_max_reqs=fused_max_reqs)
         logger.info(
             "Mean pooling runs on the device (up to %d requests per "
             "step, fused_max_reqs=%d).",
-            min(MAX_DEVICE_POOLING_REQS, _req_bucket(max_num_reqs)),
-            min(max(fused_max_reqs, 0),
-                min(MAX_DEVICE_POOLING_REQS, _req_bucket(max_num_reqs))))
-        return cls(pooler, max_num_reqs, fused_max_reqs=fused_max_reqs)
+            obj.max_reqs,
+            obj.fused_max_reqs,
+        )
+        return obj
 
     def __call__(
         self,

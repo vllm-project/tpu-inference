@@ -1813,16 +1813,17 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             seq_lens_view = self.device_buffer.get_view((self.max_num_reqs, ),
                                                         key="seq_lens")
             seq_lens = seq_lens_view[:num_reqs]
-            # Call the pooler with the decoupled interface. A device pooler
-            # (JinaBert) also takes the pooled outputs fused into run_model.
+            # Call the pooler with the decoupled interface. On-device poolers
+            # also accept pooled outputs fused into run_model.
             if getattr(self.pooler_fn, "device_mean_pooler", None) is not None:
-                pooler_output = self.pooler_fn(
-                    hidden_states,
-                    pooling_metadata,
-                    seq_lens,
-                    num_scheduled_tokens,
-                    aux_hidden_states=aux_hidden_states,
-                )
+                with self.maybe_forbid_compile:
+                    pooler_output = self.pooler_fn(
+                        hidden_states,
+                        pooling_metadata,
+                        seq_lens,
+                        num_scheduled_tokens,
+                        aux_hidden_states=aux_hidden_states,
+                    )
             else:
                 pooler_output = self.pooler_fn(
                     hidden_states,

@@ -2488,11 +2488,24 @@ def test_pool_forwards_aux_hidden_states_only_for_device_mean_pooler():
         "req_b": 9
     })
 
+    forbid_entries = []
+
+    class _TrackForbidCompile:
+
+        def __enter__(self):
+            forbid_entries.append("enter")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            forbid_entries.append("exit")
+            return False
+
     def _make_runner(pooler_fn):
         return SimpleNamespace(
             max_num_reqs=4,
             device_buffer=buf,
             pooler_fn=pooler_fn,
+            maybe_forbid_compile=_TrackForbidCompile(),
             input_batch=SimpleNamespace(
                 num_reqs=2,
                 req_ids=["req_a", "req_b"],
@@ -2519,6 +2532,7 @@ def test_pool_forwards_aux_hidden_states_only_for_device_mean_pooler():
     np.testing.assert_array_equal(plain_calls[0][3], np.array([5, 9]))
     assert out_plain.pooler_output == ["out_a", "out_b"]
     assert out_plain.req_ids == ["req_a", "req_b"]
+    assert forbid_entries == []
 
     # 2. pooler_fn with device_mean_pooler = None (e.g. device pooling off):
     # must also omit aux_hidden_states.
@@ -2534,8 +2548,10 @@ def test_pool_forwards_aux_hidden_states_only_for_device_mean_pooler():
     np.testing.assert_array_equal(plain_calls[0][2], np.array([12, 20]))
     np.testing.assert_array_equal(plain_calls[0][3], np.array([5, 9]))
     assert out_none.pooler_output == ["out_a", "out_b"]
+    assert forbid_entries == []
 
-    # 3. Device pooler_fn with non-None device_mean_pooler: forwards aux.
+    # 3. Device pooler_fn with non-None device_mean_pooler: forwards aux
+    # inside maybe_forbid_compile.
     device_calls = []
 
     def device_pooler(h, pm, sl, nst, aux_hidden_states=None):
@@ -2555,6 +2571,7 @@ def test_pool_forwards_aux_hidden_states_only_for_device_mean_pooler():
     np.testing.assert_array_equal(device_calls[0][3], np.array([5, 9]))
     assert device_calls[0][4] is aux
     assert out_dev.pooler_output == ["dev_a", "dev_b"]
+    assert forbid_entries == ["enter", "exit"]
 
 
 @pytest.mark.parametrize("runner_type, fast_path, expected", [

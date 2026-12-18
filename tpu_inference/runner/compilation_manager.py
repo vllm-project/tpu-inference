@@ -1136,7 +1136,8 @@ class CompilationManager:
 
         # On-device pooling/classification (enabled by default unless
         # JINA_BERT_DEVICE_POOLING=0): one small jitted reduction per
-        # (token bucket, request bucket).
+        # (token bucket, request bucket), where request buckets come from
+        # `device_mean_pooler.max_reqs`.
         device_mean_pooler = getattr(self.runner.pooler_fn,
                                      "device_mean_pooler", None)
         if device_mean_pooler is not None:
