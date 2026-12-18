@@ -536,3 +536,66 @@ class TestPrecompileSpecDecodeDPSharding:
             ShardingAxisName.ATTN_DATA, None)
         assert spec_token_ids.sharding.spec == PartitionSpec(
             ShardingAxisName.ATTN_DATA)
+
+
+class TestPrecompileComputePooling:
+
+    def test_precompile_compute_pooling_invokes_device_mean_pooler(self):
+        """_precompile_compute_pooling must pass num_tokens_paddings, hidden
+        size, JAX dtype, and ATTN_DATA hidden_states sharding to
+        device_mean_pooler.precompile."""
+        devices = np.array(jax.devices()[:1]).reshape(
+            (1, ) * len(MESH_AXIS_NAMES))
+        mesh = Mesh(devices, MESH_AXIS_NAMES)
+        mock_device_pooler = mock.Mock()
+
+        def pooler_fn(*args, **kwargs):
+            return []
+
+        pooler_fn.device_mean_pooler = mock_device_pooler
+        runner = SimpleNamespace(
+            mesh=mesh,
+            pooler_fn=pooler_fn,
+            num_tokens_paddings=[16, 64, 256],
+            model_config=SimpleNamespace(
+                get_hidden_size=lambda: 512,
+                dtype=jnp.float32,
+            ),
+        )
+        manager = CompilationManager.__new__(CompilationManager)
+        manager.runner = runner
+
+        CompilationManager._precompile_compute_pooling(manager)
+
+        mock_device_pooler.precompile.assert_called_once()
+        paddings, hidden_size, jax_dtype, sharding = (
+            mock_device_pooler.precompile.call_args.args)
+        assert paddings == [16, 64, 256]
+        assert hidden_size == 512
+        assert jax_dtype == jnp.float32
+        assert sharding.mesh == mesh
+        assert sharding.spec == PartitionSpec(ShardingAxisName.ATTN_DATA, None)
+
+    def test_precompile_compute_pooling_skips_when_no_device_pooler(self):
+        devices = np.array(jax.devices()[:1]).reshape(
+            (1, ) * len(MESH_AXIS_NAMES))
+        mesh = Mesh(devices, MESH_AXIS_NAMES)
+
+        def pooler_fn(*args, **kwargs):
+            return []
+
+        pooler_fn.device_mean_pooler = None
+        runner = SimpleNamespace(
+            mesh=mesh,
+            pooler_fn=pooler_fn,
+            num_tokens_paddings=[16],
+            model_config=SimpleNamespace(
+                get_hidden_size=lambda: 512,
+                dtype=jnp.float32,
+            ),
+        )
+        manager = CompilationManager.__new__(CompilationManager)
+        manager.runner = runner
+
+        # Must be a clean no-op without raising.
+        CompilationManager._precompile_compute_pooling(manager)
