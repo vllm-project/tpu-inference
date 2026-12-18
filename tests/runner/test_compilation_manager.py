@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import torch
 from jax.sharding import Mesh, PartitionSpec
 
 from tpu_inference.layers.common.attention_metadata import \
@@ -559,7 +560,7 @@ class TestPrecompileComputePooling:
             num_tokens_paddings=[16, 64, 256],
             model_config=SimpleNamespace(
                 get_hidden_size=lambda: 512,
-                dtype=jnp.float32,
+                dtype=torch.bfloat16,
             ),
         )
         manager = CompilationManager.__new__(CompilationManager)
@@ -572,7 +573,7 @@ class TestPrecompileComputePooling:
             mock_device_pooler.precompile.call_args.args)
         assert paddings == [16, 64, 256]
         assert hidden_size == 512
-        assert jax_dtype == jnp.float32
+        assert jax_dtype == jnp.bfloat16
         assert sharding.mesh == mesh
         assert sharding.spec == PartitionSpec(ShardingAxisName.ATTN_DATA, None)
 

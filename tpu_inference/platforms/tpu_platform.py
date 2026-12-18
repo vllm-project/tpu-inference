@@ -240,6 +240,8 @@ class TpuPlatform(Platform):
         "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW",
         "TPU_MESH_ATTN_DP_RING",
         "TPU_POOLING_FAST_PATH",
+        "JINA_BERT_DEVICE_POOLING",
+        "JINA_BERT_FUSED_POOLING",
     ]
 
     @classmethod

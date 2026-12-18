@@ -911,3 +911,211 @@ class TestGetModel:
             assert len(got) == len(want) == 2
             for g, w in zip(got, want):
                 torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)
+
+    def test_get_flax_model_fused_device_mean_pooler_matches_cpu_pooler(
+            self, vllm_config, rng, mesh, monkeypatch):
+        """get_flax_model must wire DeviceMeanPooler + fused aux_hidden_states
+        for supports_device_mean_pooling models, skip fused pooling when
+        is_last_rank=False, disable device pooling for pipeline_parallel_size>1,
+        and match pool_on_host for both normalized and raw embeddings."""
+        from flax import nnx
+        from vllm.config import ParallelConfig, PoolerConfig, SchedulerConfig
+        from vllm.model_executor.layers.pooler import DispatchPooler
+        from vllm.pooling_params import PoolingParams
+        from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
+
+        from tpu_inference.layers.common.attention_metadata import \
+            AttentionMetadata
+        from tpu_inference.models.common.pooling import (DeviceMeanPooler,
+                                                         pool_on_host)
+
+        hidden_size = 8
+        rng_np = np.random.default_rng(29)
+        embed_table_np = rng_np.standard_normal(
+            (32, hidden_size)).astype(np.float32)
+
+        class DummyMeanEmbedModel(nnx.Module):
+            _self_manages_sharding = True
+            is_pooling_model = True
+            supports_device_mean_pooling = True
+
+            def __init__(self, vllm_config, rng, mesh):
+                self.embed = nnx.Param(jnp.asarray(embed_table_np))
+
+            def __call__(self, kv_caches, input_ids, attention_metadata, *args,
+                         **kwargs):
+                hidden = self.embed[...][input_ids]
+                return kv_caches, hidden, [], None
+
+        vllm_config.load_config.load_format = "dummy"
+        vllm_config.model_config.dtype = jnp.float32
+        vllm_config.model_config.runner_type = "pooling"
+        vllm_config.model_config.convert_type = "embed"
+        vllm_config.model_config.pooler_config = PoolerConfig(
+            seq_pooling_type="MEAN", tok_pooling_type="ALL")
+        vllm_config.scheduler_config = SchedulerConfig(
+            max_num_seqs=16, max_model_len=128, is_encoder_decoder=False)
+
+        monkeypatch.setenv("JINA_BERT_DEVICE_POOLING", "1")
+        monkeypatch.setenv("JINA_BERT_FUSED_POOLING", "1")
+
+        with jax.set_mesh(mesh), set_current_vllm_config(vllm_config), patch(
+                "tpu_inference.models.common.model_loader._get_model_architecture",
+                return_value=DummyMeanEmbedModel
+        ), patch(
+                "tpu_inference.models.common.model_loader.maybe_create_mm_encoder_jit_manager",
+                return_value=None
+        ), patch(
+                "tpu_inference.models.common.model_loader.get_step_fn_compiler_options",
+                return_value={}):
+            iface = model_loader.get_flax_model(vllm_config,
+                                                rng,
+                                                mesh,
+                                                is_draft_model=False)
+
+        dmp = getattr(iface.pooler_fn, "device_mean_pooler", None)
+        assert isinstance(dmp, DeviceMeanPooler)
+        assert dmp.fused_max_reqs > 0
+
+        lens = [4, 6]
+        token_ids = np.array([2, 3, 4, 5, 11, 12, 13, 14, 15, 16] + [0] * 6,
+                             dtype=np.int32)
+        seq_lens_padded = np.zeros((16, ), dtype=np.int32)
+        seq_lens_padded[:2] = lens
+        attn_metadata = AttentionMetadata(
+            input_positions=jnp.zeros((16, ), dtype=jnp.int32),
+            block_tables=jnp.zeros((16, ), dtype=jnp.int32),
+            seq_lens=jnp.asarray(seq_lens_padded),
+            query_start_loc=jnp.array([0, 4, 10] + [10] * 14, dtype=jnp.int32),
+            request_distribution=jnp.array([0, 0, 2], dtype=jnp.int32),
+        )
+
+        with jax.set_mesh(mesh):
+            _, hidden_states, aux_hidden_states, _ = iface.model_fn(
+                iface.state_leaves,
+                [],
+                jnp.asarray(token_ids),
+                attn_metadata,
+                None,
+                jnp.zeros((16, ), dtype=jnp.int32),
+                (),
+                None,
+                None,
+                True,
+                True,
+            )
+            # Non-last rank (is_last_rank=False) must skip fused pooling.
+            _, _, non_last_aux, _ = iface.model_fn(
+                iface.state_leaves,
+                [],
+                jnp.asarray(token_ids),
+                attn_metadata,
+                None,
+                jnp.zeros((16, ), dtype=jnp.int32),
+                (),
+                None,
+                None,
+                True,
+                False,
+            )
+
+        assert non_last_aux == []
+        assert isinstance(aux_hidden_states, list)
+        assert len(aux_hidden_states) == 2
+        assert aux_hidden_states[0].shape == (dmp.fused_max_reqs, hidden_size)
+        assert aux_hidden_states[1].shape == (dmp.fused_max_reqs, hidden_size)
+
+        with set_current_vllm_config(vllm_config):
+            cpu_pooler = DispatchPooler.for_embedding(
+                vllm_config.model_config.pooler_config)
+        nst = np.array(lens, dtype=np.int32)
+        for use_activation in (True, False):
+            meta = PoolingMetadata(
+                prompt_lens=torch.from_numpy(nst),
+                prompt_token_ids=None,
+                prompt_token_ids_cpu=None,
+                pooling_params=[
+                    PoolingParams(task="embed", use_activation=use_activation)
+                    for _ in lens
+                ],
+                pooling_states=[PoolingStates() for _ in lens],
+            )
+            got = iface.pooler_fn(hidden_states,
+                                  meta,
+                                  nst,
+                                  nst,
+                                  aux_hidden_states=aux_hidden_states)
+            want = pool_on_host(cpu_pooler, hidden_states, meta, nst, nst)
+            assert len(got) == len(want) == 2
+            for g, w in zip(got, want):
+                torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)
+
+        # Pipeline parallelism (PP > 1) must disable on-device pooling.
+        vllm_config.parallel_config = ParallelConfig(pipeline_parallel_size=2)
+        with jax.set_mesh(mesh), set_current_vllm_config(vllm_config), patch(
+                "tpu_inference.models.common.model_loader._get_model_architecture",
+                return_value=DummyMeanEmbedModel
+        ), patch(
+                "tpu_inference.models.common.model_loader.maybe_create_mm_encoder_jit_manager",
+                return_value=None
+        ), patch(
+                "tpu_inference.models.common.model_loader.get_step_fn_compiler_options",
+                return_value={}):
+            pp_iface = model_loader.get_flax_model(vllm_config,
+                                                   rng,
+                                                   mesh,
+                                                   is_draft_model=False)
+        assert getattr(pp_iface.pooler_fn, "device_mean_pooler", None) is None
+
+    def test_get_flax_model_non_classify_convert_type_skips_device_seq_classifier(
+            self, vllm_config, rng, mesh, monkeypatch):
+        """A supports_device_classifier model served without convert_type='classify'
+        must not build DeviceSeqClassifier."""
+        from flax import nnx
+        from vllm.config import PoolerConfig, SchedulerConfig
+
+        from tpu_inference.models.common.pooling import DeviceSeqClassifier
+
+        class DummySeqClsOnlyModel(nnx.Module):
+            _self_manages_sharding = True
+            is_pooling_model = True
+            supports_device_classifier = True
+
+            def __init__(self, vllm_config, rng, mesh):
+                self.w = nnx.Param(jnp.ones((4, 2), dtype=jnp.float32))
+
+            def classifier_params(self):
+                raise AssertionError(
+                    "classifier_params must not be called for non-classify")
+
+            def __call__(self, kv_caches, input_ids, attention_metadata, *args,
+                         **kwargs):
+                return kv_caches, jnp.zeros((input_ids.shape[0], 4)), [], None
+
+        vllm_config.load_config.load_format = "dummy"
+        vllm_config.model_config.dtype = jnp.float32
+        vllm_config.model_config.runner_type = "pooling"
+        vllm_config.model_config.convert_type = "embed"
+        vllm_config.model_config.pooler_config = PoolerConfig(
+            seq_pooling_type="MEAN", tok_pooling_type="ALL")
+        vllm_config.scheduler_config = SchedulerConfig(
+            max_num_seqs=8, max_model_len=64, is_encoder_decoder=False)
+        monkeypatch.setenv("JINA_BERT_DEVICE_POOLING", "1")
+
+        with jax.set_mesh(mesh), set_current_vllm_config(vllm_config), patch(
+                "tpu_inference.models.common.model_loader._get_model_architecture",
+                return_value=DummySeqClsOnlyModel
+        ), patch(
+                "tpu_inference.models.common.model_loader.maybe_create_mm_encoder_jit_manager",
+                return_value=None
+        ), patch(
+                "tpu_inference.models.common.model_loader.get_step_fn_compiler_options",
+                return_value={}):
+            iface = model_loader.get_flax_model(vllm_config,
+                                                rng,
+                                                mesh,
+                                                is_draft_model=False)
+
+        assert not isinstance(
+            getattr(iface.pooler_fn, "device_mean_pooler", None),
+            DeviceSeqClassifier)
