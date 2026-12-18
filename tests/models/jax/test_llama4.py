@@ -26,9 +26,8 @@ from flax.typing import PRNGKey
 from jax.sharding import Mesh
 from vllm.config import AuxOutputConfig, LoadConfig, ModelConfig
 
-from tpu_inference.layers.jax.quantization.unquantized import UnquantizedConfig
-from tpu_inference.models.jax.llama4 import (Llama4ForCausalLM,
-                                             Llama4WeightLoader)
+from vllm_jax.layers.jax.quantization.unquantized import UnquantizedConfig
+from vllm_jax.models.jax.llama4 import Llama4ForCausalLM, Llama4WeightLoader
 
 
 class MockParamLlama4:
@@ -129,7 +128,7 @@ def mock_vllm_config_llama4() -> MockVllmConfig:
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.models.jax.llama4.get_pp_group",
+    with patch("vllm_jax.models.jax.llama4.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -289,8 +288,8 @@ class TestLlama4WeightLoader:
         # Mock get_param to return a mock param with the target shape (vocab_size, hidden_size)
         mock_param = MockParamLlama4(shape=(128, 32))
 
-        with patch("tpu_inference.models.jax.llama4.get_param", return_value=mock_param), \
-            patch("tpu_inference.models.jax.llama4.shard_put", return_value=jnp.ones(mock_param.value.shape)) as mock_shard_put:
+        with patch("vllm_jax.models.jax.llama4.get_param", return_value=mock_param), \
+            patch("vllm_jax.models.jax.llama4.shard_put", return_value=jnp.ones(mock_param.value.shape)) as mock_shard_put:
 
             # This will now pass after the code fix
             weight_loader.load_weights(model)
@@ -330,8 +329,8 @@ class TestLlama4WeightLoader:
              dummy_weight),
         ]
 
-        with patch("tpu_inference.models.jax.llama4.get_param", return_value=mock_param), \
-            patch("tpu_inference.models.jax.llama4.shard_put", return_value=jnp.ones(mock_param.value.shape)) as mock_shard_put:
+        with patch("vllm_jax.models.jax.llama4.get_param", return_value=mock_param), \
+            patch("vllm_jax.models.jax.llama4.shard_put", return_value=jnp.ones(mock_param.value.shape)) as mock_shard_put:
 
             # Call _map_llama4_gate_up_proj directly
             weight_loader._map_llama4_gate_up_proj(

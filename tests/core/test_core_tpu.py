@@ -8,9 +8,8 @@ from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.request import Request
 
-from tpu_inference.core.core_tpu import (DisaggEngineCore,
-                                         DisaggEngineCoreProc,
-                                         _DisaggOrchestrator)
+from vllm_jax.core.core_tpu import (DisaggEngineCore, DisaggEngineCoreProc,
+                                    _DisaggOrchestrator)
 
 
 class TestDisaggEngineCore(unittest.TestCase):
@@ -18,7 +17,7 @@ class TestDisaggEngineCore(unittest.TestCase):
     def setUp(self):
         # Patch disagg_utils to control slice configuration.
         self.mock_disagg_utils_patcher = patch(
-            'tpu_inference.core.core_tpu.disagg_utils')
+            'vllm_jax.core.core_tpu.disagg_utils')
         self.mock_disagg_utils = self.mock_disagg_utils_patcher.start()
         self.mock_disagg_utils.get_prefill_slices.return_value = (
             4, )  # One prefill engine
@@ -28,13 +27,13 @@ class TestDisaggEngineCore(unittest.TestCase):
 
         # Patch the orchestrator to test the adapter in isolation
         self.mock_orchestrator_patcher = patch(
-            'tpu_inference.core.core_tpu._DisaggOrchestrator')
+            'vllm_jax.core.core_tpu._DisaggOrchestrator')
         self.mock_orchestrator = self.mock_orchestrator_patcher.start()
         self.addCleanup(self.mock_orchestrator_patcher.stop)
 
         # Patch vLLMEngineCore to avoid its complex initialization.
         self.mock_engine_core_patcher = patch(
-            'tpu_inference.core.core_tpu.vLLMEngineCore')
+            'vllm_jax.core.core_tpu.vLLMEngineCore')
         self.mock_vLLMEngineCore = self.mock_engine_core_patcher.start()
         self.addCleanup(self.mock_engine_core_patcher.stop)
 
@@ -116,7 +115,7 @@ class TestDisaggEngineCoreProc(unittest.TestCase):
     def setUp(self):
         # Patch disagg_utils to control slice configuration.
         self.mock_disagg_utils_patcher = patch(
-            'tpu_inference.core.core_tpu.disagg_utils')
+            'vllm_jax.core.core_tpu.disagg_utils')
         self.mock_disagg_utils = self.mock_disagg_utils_patcher.start()
         self.mock_disagg_utils.get_prefill_slices.return_value = (
             4, )  # One prefill engine
@@ -126,20 +125,19 @@ class TestDisaggEngineCoreProc(unittest.TestCase):
 
         # Patch the orchestrator to test the adapter in isolation
         self.mock_orchestrator_patcher = patch(
-            'tpu_inference.core.core_tpu._DisaggOrchestrator')
+            'vllm_jax.core.core_tpu._DisaggOrchestrator')
         self.mock_orchestrator = self.mock_orchestrator_patcher.start()
         self.addCleanup(self.mock_orchestrator_patcher.stop)
 
         # Patch vLLMEngineCore to avoid its complex initialization.
         self.mock_engine_core_patcher = patch(
-            'tpu_inference.core.core_tpu.vLLMEngineCore')
+            'vllm_jax.core.core_tpu.vLLMEngineCore')
         self.mock_vLLMEngineCore = self.mock_engine_core_patcher.start()
         self.addCleanup(self.mock_engine_core_patcher.stop)
 
         # Patch the ZMQ handshake to isolate the test.
         self.mock_handshake_patcher = patch(
-            'tpu_inference.core.core_tpu.DisaggEngineCoreProc._perform_handshake'
-        )
+            'vllm_jax.core.core_tpu.DisaggEngineCoreProc._perform_handshake')
         self.mock_handshake = self.mock_handshake_patcher.start()
         self.mock_handshake.return_value.__enter__.return_value = MagicMock(
             outputs=["output_addr"], coordinator_output=None)
@@ -339,8 +337,8 @@ class TestDisaggOrchestrator(unittest.TestCase):
         self.mock_decode_engine.model_executor = MagicMock()
 
         # Patch threads to avoid them running in the background.
-        self.jet_thread_patcher = patch(
-            "tpu_inference.core.core_tpu.JetThread", MagicMock)
+        self.jet_thread_patcher = patch("vllm_jax.core.core_tpu.JetThread",
+                                        MagicMock)
         self.mock_jet_thread = self.jet_thread_patcher.start()
         self.addCleanup(self.jet_thread_patcher.stop)
 

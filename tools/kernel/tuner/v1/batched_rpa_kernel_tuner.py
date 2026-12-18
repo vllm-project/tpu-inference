@@ -44,11 +44,11 @@ from tools.kernel.tuner.v1.common.tuner_datatypes import (RunConfig,
                                                           TunerConfig,
                                                           TuningCase,
                                                           TuningStatus)
-from tpu_inference.kernels.experimental.batched_rpa.tuned_params import (
+from vllm_jax.kernels.experimental.batched_rpa.tuned_params import (
     TunableParams, TuningKey)
-from tpu_inference.kernels.experimental.batched_rpa.wrapper import \
+from vllm_jax.kernels.experimental.batched_rpa.wrapper import \
     ragged_paged_attention
-from tpu_inference.utils import get_dtype_packing
+from vllm_jax.utils import get_dtype_packing
 
 logger = logging.getLogger(__name__)
 

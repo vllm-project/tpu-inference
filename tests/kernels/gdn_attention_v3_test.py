@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from absl.testing import parameterized
 
-from tpu_inference.kernels.gdn.v3 import wrapper
+from vllm_jax.kernels.gdn.v3 import wrapper
 
 
 def _l2_normalize(x: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:

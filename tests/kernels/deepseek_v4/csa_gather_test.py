@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
 
-from tpu_inference.kernels.experimental.deepseek_v4.core_attention.csa_gather import \
+from vllm_jax.kernels.experimental.deepseek_v4.core_attention.csa_gather import \
     csa_gather
 
 

@@ -33,7 +33,7 @@ def _load_attention_metadata():
     sys.modules["vllm"] = types.ModuleType("vllm")
     sys.modules["vllm.utils"] = types.ModuleType("vllm.utils")
     sys.modules["vllm.utils.math_utils"] = math_utils
-    path = (pathlib.Path(__file__).resolve().parents[3] / "tpu_inference" /
+    path = (pathlib.Path(__file__).resolve().parents[3] / "vllm_jax" /
             "layers" / "common" / "attention_metadata.py")
     spec = importlib.util.spec_from_file_location(
         "attention_metadata_under_test", path)

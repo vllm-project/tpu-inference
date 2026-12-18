@@ -24,7 +24,7 @@ from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.request import Request
 
 from tests.offload.utils import EOS_TOKEN_ID, TPURequestRunner
-from tpu_inference.offload.tpu_offload_connector import (
+from vllm_jax.offload.tpu_offload_connector import (
     RequestTracker, TPUOffloadConnector, TPUOffloadConnectorScheduler)
 
 _DEFAULT_BLOCK_SIZE = 16
@@ -594,7 +594,7 @@ class TestTPUOffloadConnectorRayValidation:
         mock_ray = MagicMock()
         mock_ray.is_initialized.return_value = False
 
-        with patch("tpu_inference.offload.tpu_offload_connector.envs.TPU_MULTIHOST_BACKEND", "ray"), \
+        with patch("vllm_jax.offload.tpu_offload_connector.envs.TPU_MULTIHOST_BACKEND", "ray"), \
              patch.dict("sys.modules", {"ray": mock_ray}):
             with pytest.raises(ValueError, match="Ray is not initialized"):
                 TPUOffloadConnectorScheduler(vllm_config)
@@ -619,7 +619,7 @@ class TestTPUOffloadConnectorRayValidation:
             },
         ]
 
-        with patch("tpu_inference.offload.tpu_offload_connector.envs.TPU_MULTIHOST_BACKEND", "ray"), \
+        with patch("vllm_jax.offload.tpu_offload_connector.envs.TPU_MULTIHOST_BACKEND", "ray"), \
              patch.dict("sys.modules", {"ray": mock_ray}), \
              patch("vllm.platforms.current_platform.ray_device_key", "TPU_DEVICE"):
 
@@ -631,7 +631,7 @@ class TestTPUOffloadConnectorRayValidation:
         from unittest.mock import patch
 
         with patch(
-                "tpu_inference.offload.tpu_offload_connector.envs.TPU_MULTIHOST_BACKEND",
+                "vllm_jax.offload.tpu_offload_connector.envs.TPU_MULTIHOST_BACKEND",
                 "unsupported_backend"):
             with pytest.raises(
                     ValueError,

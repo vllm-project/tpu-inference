@@ -44,16 +44,16 @@ from jax.sharding import PartitionSpec as P
 
 from tests.layers.common.test_moe_hierarchical_dispatch import (
     _make_mesh, _mesh_id, _sharded_hidden_states, requires_8_devices)
-from tpu_inference.kernels.experimental.moe_lowtok import (can_use_moe_lowtok,
-                                                           moe_lowtok)
-from tpu_inference.kernels.experimental.moe_lowtok import \
+from vllm_jax.kernels.experimental.moe_lowtok import (can_use_moe_lowtok,
+                                                      moe_lowtok)
+from vllm_jax.kernels.experimental.moe_lowtok import \
     routing_table as moe_lowtok_routing_table
-from tpu_inference.kernels.router_topk import router_topk, rowmax_topk, select
-from tpu_inference.layers.common import fused_moe_gmm
-from tpu_inference.layers.common.fused_moe_gmm import _single_sort_permutation
-from tpu_inference.layers.common.sharding import (ShardingAxisName,
-                                                  ShardingAxisNameBase)
-from tpu_inference.utils import get_mesh_shape_product
+from vllm_jax.kernels.router_topk import router_topk, rowmax_topk, select
+from vllm_jax.layers.common import fused_moe_gmm
+from vllm_jax.layers.common.fused_moe_gmm import _single_sort_permutation
+from vllm_jax.layers.common.sharding import (ShardingAxisName,
+                                             ShardingAxisNameBase)
+from vllm_jax.utils import get_mesh_shape_product
 
 EXPERTS = 64
 TOPK = 4
@@ -463,7 +463,7 @@ def _run_fused_moe(mesh: Mesh,
     read at trace time, so JAX caches are cleared around the run."""
     jax.clear_caches()
     patches = [
-        mock.patch(f"tpu_inference.envs.{name}", value)
+        mock.patch(f"vllm_jax.envs.{name}", value)
         for name, value in env.items()
     ]
     try:

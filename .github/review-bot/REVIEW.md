@@ -10,7 +10,7 @@ Anchor each finding on a line the PR adds or changes. For a file the PR should h
 
 Order findings most severe first; only the first ones up to the limit are posted. Before output, drop anything section 5 covers.
 
-These parts of `tpu_inference/` have no written rules yet: `runner/`, `worker/`, `core/`, `executors/`, `platforms/` (except the quantization list), `distributed/`, `spec_decode/`, `lora/`, `rl/`, `offload/`. Review them with the section 3 passes only.
+These parts of `vllm_jax/` have no written rules yet: `runner/`, `worker/`, `core/`, `executors/`, `platforms/` (except the quantization list), `distributed/`, `spec_decode/`, `lora/`, `rl/`, `offload/`. Review them with the section 3 passes only.
 
 ## 2. How to comment
 
@@ -33,7 +33,7 @@ These parts of `tpu_inference/` have no written rules yet: `runner/`, `worker/`,
 
 ### Pass 1: placement and dependencies
 
-- [N] **Common, jax, or vllm** (`CONTRIBUTING.md`, Directory Structure). Under `tpu_inference/layers/` and `tpu_inference/models/`, code used by both JAX models and vLLM (torchax) models goes in `common/`. Code for one kind goes in `jax/` or `vllm/`. Flag new code placed in one kind's folder that only the other kind uses.
+- [N] **Common, jax, or vllm** (`CONTRIBUTING.md`, Directory Structure). Under `vllm_jax/layers/` and `vllm_jax/models/`, code used by both JAX models and vLLM (torchax) models goes in `common/`. Code for one kind goes in `jax/` or `vllm/`. Flag new code placed in one kind's folder that only the other kind uses.
 - [B] **vLLM pin** (`.buildkite/scripts/bootstrap.sh`, `.buildkite/scripts/configs/pipeline_config.sh`). PR builds install the vLLM commit in `.buildkite/vllm_lkg.version`. Code that relies on a vLLM API, signature, or behavior must work at that commit. When you cannot confirm it from this repo, ask.
 - [S] **Generated files** (`.github/CODEOWNERS`, `.github/workflows/update_readme.yml`, `.buildkite/scripts/commit_support_matrices.sh`, `commit_verified_commit_hashes.sh`). Bots and `scripts/update_readme.py` write `support_matrices/**`, `docs/includes/*.md`, the `README.md` tables between `<!-- START: ... -->` and `<!-- END: ... -->`, and `verified_commit_hashes.csv`. Hand edits there get overwritten. Ask the author to change the generator or the CI step instead.
 - [S] **Doc includes** (`mkdocs.yml`: `strict: true`, `pymdownx.snippets` with `check_paths: true`). The docs pull in `CONTRIBUTING.md`, `.buildkite/README.md`, `examples/offline_lora_inference.py`, `examples/multi_modal_inference.py`, and `docs/includes/*.md` with `--8<--` lines. Moving or renaming one of them without updating the include breaks the docs build.
@@ -41,31 +41,31 @@ These parts of `tpu_inference/` have no written rules yet: `runner/`, `worker/`,
 ### Pass 2: JAX correctness and serving
 
 - [B] **Pure jitted code** (`docs/developers_guide/torchax_model_development.md`, Pure functions and KV Cache). A function under `jax.jit` takes all its data as arguments and returns all its results. An in-place write inside jit (such as a KV cache update) does not reach the caller: return the new array and assign it back. An array read from outside the function is baked into the compiled program as a constant, so it goes stale when the real value changes.
-- [B] **No compiles while serving** (`torchax_model_development.md`, TPU JAX worker). The runner compiles every input shape at startup (`tpu_inference/runner/compilation_manager.py`) so that serving never compiles. A new input shape, static argument, or jitted path that serving can reach must be compiled there too. When the PR adds one, ask for a run with `VLLM_XLA_CHECK_RECOMPILATION=1`, which raises an error on any compile after warmup.
+- [B] **No compiles while serving** (`torchax_model_development.md`, TPU JAX worker). The runner compiles every input shape at startup (`vllm_jax/runner/compilation_manager.py`) so that serving never compiles. A new input shape, static argument, or jitted path that serving can reach must be compiled there too. When the PR adds one, ask for a run with `VLLM_XLA_CHECK_RECOMPILATION=1`, which raises an error on any compile after warmup.
 
 ## 4. Area rules
 
-### JAX models: `tpu_inference/models/jax/**`, `tpu_inference/models/common/model_loader.py`
+### JAX models: `vllm_jax/models/jax/**`, `vllm_jax/models/common/model_loader.py`
 
 - [B] **Register the model** (`docs/developers_guide/jax_model_development.md`, Model Registration). A new JAX model is added to `_MODEL_REGISTRY` in `_get_model_architecture()` in `models/common/model_loader.py`, under the `architectures` name from the checkpoint's Hugging Face config, which vLLM must also accept. Without it, the loader falls back to vLLM's PyTorch model and the new code never runs.
 - [S] **Model shape** (`jax_model_development.md`, Code Organization; `docs/getting_started/out-of-tree.md`). A new model class subclasses `JaxModule` and `LoadableWithIterator`, and its constructor takes `(vllm_config, rng_key, mesh)`, the arguments `model_loader.py` passes. It builds from the `layers/jax` blocks (`JaxEmbed`, `JaxLinear`, `JaxEinsum`, `JaxRmsNorm`, `JaxMoE`) instead of raw Flax NNX, and keeps model-specific layers in its own model file.
 - [B] **Forward contract** (`jax_model_development.md`, Implementing the forward pass). `__call__(kv_caches, input_ids, attention_metadata, ...)` returns the updated KV caches first, then the hidden states, in the tuple that `runner/tpu_runner.py` unpacks. All other state lives outside the model. The class also defines `compute_logits(hidden_states)`.
 - [S] **Reuse weight loading** (`jax_model_development.md`, Weight Loading). Load through `LoadableWithIterator`, which runs `JaxAutoWeightsLoader`, not a new hand-written loop. Unpacking or reshaping one parameter goes in that parameter's `weight_loader` attribute. Fusing or splitting weights (MoE, MLA) goes in the module's `load_weights`.
 
-### vLLM models through torchax: `tpu_inference/models/vllm/**`
+### vLLM models through torchax: `vllm_jax/models/vllm/**`
 
 - [B] **Weights and caches as inputs** (`torchax_model_development.md`, Pure functions and KV Cache). The jitted step function calls the PyTorch model with `torch.func.functional_call` and passes the weights in. KV caches go in through `vllm_model_wrapper_context` and come back as outputs (`vllm_model_wrapper.py`). Reading weights or caches from module attributes inside jit bakes them in as constants.
 
-### Quantization: `tpu_inference/layers/*/quantization/**`, `tpu_inference/models/jax/utils/qwix/**`, `tpu_inference/platforms/tpu_platform.py`
+### Quantization: `vllm_jax/layers/*/quantization/**`, `vllm_jax/models/jax/utils/qwix/**`, `vllm_jax/platforms/tpu_platform.py`
 
 - [B] **Supported list** (`jax_model_development.md`, Quantization Support). A new checkpoint `quant_method` is added to `TpuPlatform.supported_quantization` in `platforms/tpu_platform.py`. Otherwise vLLM rejects the checkpoint when it validates the config.
 - [S] **Requantize after loading** (`jax_model_development.md`, Process weights after loading). Re-quantizing loaded weights to a TPU-friendly block size happens in the quant method's `process_weights_after_loading`, not in the model or the loader.
-- [N] **Qwix configs** (`jax_model_development.md`, Code Organization). Qwix rule files (YAML) go in `tpu_inference/models/jax/utils/qwix/configs/`.
+- [N] **Qwix configs** (`jax_model_development.md`, Code Organization). Qwix rule files (YAML) go in `vllm_jax/models/jax/utils/qwix/configs/`.
 
-### Kernels: `tpu_inference/kernels/**`
+### Kernels: `vllm_jax/kernels/**`
 
-- [S] **Kernel tests** (`CONTRIBUTING.md`, Testing; `.buildkite/pipeline_jax.yml`, "JAX unit tests - kernels"). A new kernel, or a new mode or dtype path in one, gets a test under `tests/kernels/`. That step runs per PR only when `tpu_inference/kernels/`, `tests/kernels/`, `tests/conftest.py`, or `requirements.txt` changes, and it skips the files on its `--ignore` list. Ask about a new test added to that list.
-- [S] **Multi-chip kernel tests** (`.buildkite/pipeline_jax.yml`, `.buildkite/scripts/bootstrap.sh`). The main kernel step runs on the small queue (v6e-1 or v7x-2). Only `tests/kernels/collectives/` runs on the 8-chip queue, and only when `tpu_inference/kernels/collectives/` or its tests change. Ask where a new kernel test that needs more devices runs.
+- [S] **Kernel tests** (`CONTRIBUTING.md`, Testing; `.buildkite/pipeline_jax.yml`, "JAX unit tests - kernels"). A new kernel, or a new mode or dtype path in one, gets a test under `tests/kernels/`. That step runs per PR only when `vllm_jax/kernels/`, `tests/kernels/`, `tests/conftest.py`, or `requirements.txt` changes, and it skips the files on its `--ignore` list. Ask about a new test added to that list.
+- [S] **Multi-chip kernel tests** (`.buildkite/pipeline_jax.yml`, `.buildkite/scripts/bootstrap.sh`). The main kernel step runs on the small queue (v6e-1 or v7x-2). Only `tests/kernels/collectives/` runs on the 8-chip queue, and only when `vllm_jax/kernels/collectives/` or its tests change. Ask where a new kernel test that needs more devices runs.
 
 ### Kernel tuner: `tools/kernel/tuner/v1/**`
 
@@ -78,7 +78,7 @@ These parts of `tpu_inference/` have no written rules yet: `runner/`, `worker/`,
 - [S] **New tests must run** (`.buildkite/pipeline_jax.yml`, "JAX unit tests part2"). The per-PR unit step runs all of `tests/` except `tests/kernels/`, `tests/lora/`, `tests/e2e/`, and the files on its `--ignore` list. A test in those places runs only from a Buildkite step that names it. Ask which step runs a new file there.
 - [S] **Device count** (`.buildkite/pipeline_jax.yml`). The unit steps run on the small queue (v6e-1 or v7x-2). A test that skips when it lacks devices passes silently there. It needs its own multi-chip step, as `tests/layers/common/test_moe_hierarchical_dispatch.py` has.
 - [S] **bvt marker** (`tests/conftest.py`; `pipeline_jax.yml`, E2E speculative decoding step). In a module with any `@pytest.mark.bvt` test (today only `tests/e2e/test_speculative_decoding.py`), per-push builds run only the bvt tests and the rest run nightly. Ask whether a new test in such a module needs the marker.
-- [N] **Mirror the code path** (`.github/CODEOWNERS`, "Tests mirror production-code ownership"). Tests for `tpu_inference/<area>/` go in `tests/<area>/`, so the right owners review them.
+- [N] **Mirror the code path** (`.github/CODEOWNERS`, "Tests mirror production-code ownership"). Tests for `vllm_jax/<area>/` go in `tests/<area>/`, so the right owners review them.
 
 ### Buildkite CI: `.buildkite/**`
 
@@ -105,7 +105,7 @@ These parts of `tpu_inference/` have no written rules yet: `runner/`, `worker/`,
 
 ## 5. Do not flag
 
-- **Formatting and lint**. `.pre-commit-config.yaml` runs on every PR (`.github/workflows/pre-commit.yml`): yapf formatting, isort import order, ruff's default checks (such as unused imports and undefined names), clang-format, pymarkdown, actionlint, shellcheck, spaces in file names, a missing `__init__.py` under `tpu_inference/` (the hook creates it), and license headers (the hook adds one; both the Apache header and the SPDX lines are fine, so never ask to switch).
+- **Formatting and lint**. `.pre-commit-config.yaml` runs on every PR (`.github/workflows/pre-commit.yml`): yapf formatting, isort import order, ruff's default checks (such as unused imports and undefined names), clang-format, pymarkdown, actionlint, shellcheck, spaces in file names, a missing `__init__.py` under `vllm_jax/` (the hook creates it), and license headers (the hook adds one; both the Apache header and the SPDX lines are fine, so never ask to switch).
 - **Sign-off**. DCO `Signed-off-by` lines; a commit-msg hook adds them.
 - **CI checks**. Buildkite YAML syntax (`bk pipeline validate`). Spec-file metadata that `validate_pipeline_metadata.sh` checks: `CI_TARGET` unique and one per file; `CI_TPU_VERSION`, `CI_STAGE`, and `CI_CATEGORY` present and allowed; step keys and labels start with `${TPU_VERSION}`; record steps depend on the step they record; every step has an allowed `agents.queue`. Benchmark `case_name` uniqueness (`validate_case_names.py`). The CI generator templates (`test_generation.sh`).
 - **PR process**. The `ready` label (Buildkite and merge both require it), the template comment that `pre-PR.yml` posts, CI status and failing jobs, requests for a CI run or build that proves a step ran (CI must pass before a PR merges), and missing CI runs on PRs that change only `.md` files, images, `docs/`, `CODEOWNERS`, or support-matrix CSVs (Buildkite skips those).

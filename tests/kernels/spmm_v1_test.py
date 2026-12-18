@@ -21,7 +21,7 @@ import numpy as np
 from absl.testing import absltest, parameterized
 from jax import random
 
-import tpu_inference.kernels.structured_sparse_matmul.v1.spmm as structured_spmm
+import vllm_jax.kernels.structured_sparse_matmul.v1.spmm as structured_spmm
 
 
 class StructuredSpmmTest(parameterized.TestCase):

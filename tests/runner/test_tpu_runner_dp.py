@@ -20,8 +20,8 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
-from tpu_inference.layers.common.sharding import ShardingAxisName
-from tpu_inference.runner.tpu_runner import TPUModelRunner
+from vllm_jax.layers.common.sharding import ShardingAxisName
+from vllm_jax.runner.tpu_runner import TPUModelRunner
 
 
 class TestTPUJaxRunnerDPInputsLightweight:
@@ -73,7 +73,7 @@ class TestTPUJaxRunnerDPInputsLightweight:
         self.runner.arange_cpu = np.arange(64, dtype=np.int64)
         self.runner.uses_mrope = False
 
-        from tpu_inference.utils import DeviceBuffer
+        from vllm_jax.utils import DeviceBuffer
         self.runner.device_buffer = DeviceBuffer(initial_capacity=1024 * 1024)
 
         # mock kv cache group
@@ -130,9 +130,9 @@ class TestTPUJaxRunnerDPInputsLightweight:
         self.runner.use_hybrid_kvcache = True
 
     @patch('jax.device_put')
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_mrope(self, mock_sampling_metadata,
                                      mock_runner_utils, mock_named_sharding,
                                      mock_device_put):
@@ -196,11 +196,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
         assert len(result) == 12
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_basic_functionality(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
@@ -247,11 +247,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
             self.runner._prepare_inputs(scheduler_output)
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_hybrid_kvcache(self, mock_sampling_metadata,
                                               mock_device_array,
                                               mock_runner_utils,
@@ -309,7 +309,7 @@ class TestTPUJaxRunnerDPInputsLightweight:
         scheduler_output = self._create_mock_scheduler_output(
             num_scheduled_tokens, assigned_dp_ranks)
 
-        with patch('tpu_inference.runner.tpu_runner.runner_utils'
+        with patch('vllm_jax.runner.tpu_runner.runner_utils'
                    ) as mock_runner_utils:
             mock_runner_utils.get_padded_token_len.side_effect = lambda paddings_list, val: 16 if val <= 15 else 32  # Padded tokens per DP rank
 
@@ -387,7 +387,7 @@ class TestTPUJaxRunnerDPInputsLightweight:
         scheduler_output = self._create_mock_scheduler_output(
             num_scheduled_tokens, assigned_dp_ranks)
 
-        with patch('tpu_inference.runner.tpu_runner.runner_utils'
+        with patch('vllm_jax.runner.tpu_runner.runner_utils'
                    ) as mock_runner_utils:
             mock_runner_utils.get_padded_token_len.side_effect = lambda paddings_list, val: 16 if val <= 15 else 32
 
@@ -468,7 +468,7 @@ class TestTPUJaxRunnerDPInputsLightweight:
         scheduler_output = self._create_mock_scheduler_output(
             num_scheduled_tokens, assigned_dp_ranks)
 
-        with patch('tpu_inference.runner.tpu_runner.runner_utils'
+        with patch('vllm_jax.runner.tpu_runner.runner_utils'
                    ) as mock_runner_utils:
             mock_runner_utils.get_padded_token_len.side_effect = lambda paddings_list, val: 8 if val <= 6 else 16
 
@@ -513,7 +513,7 @@ class TestTPUJaxRunnerDPInputsLightweight:
         scheduler_output = self._create_mock_scheduler_output(
             num_scheduled_tokens, assigned_dp_ranks)
 
-        with patch('tpu_inference.runner.tpu_runner.runner_utils'
+        with patch('vllm_jax.runner.tpu_runner.runner_utils'
                    ) as mock_runner_utils:
             self.runner.num_reqs_paddings_per_dp = [16]
             self.runner.num_tokens_paddings_per_dp = [32]
@@ -562,7 +562,7 @@ class TestTPUJaxRunnerDPInputsLightweight:
             assigned_dp_ranks,
             has_structured_output_requests=True)
 
-        with patch('tpu_inference.runner.tpu_runner.runner_utils'
+        with patch('vllm_jax.runner.tpu_runner.runner_utils'
                    ) as mock_runner_utils:
             self.runner.num_reqs_paddings_per_dp = [16]
             self.runner.num_tokens_paddings_per_dp = [32]
@@ -591,11 +591,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
             assert tokens_indices_selector is None
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_verify_content_balanced(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
@@ -688,11 +688,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
         assert np.array_equal(logits_indices_selector, np.array([0, 4]))
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_verify_content_empty_rank(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
@@ -792,11 +792,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
                                       expected_selector)
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_with_decode_requests(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
@@ -857,11 +857,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
                                       expected_distribution)
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_all_decode_requests(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
@@ -921,11 +921,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
                                       expected_distribution)
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_async_token_substitution_indices_dp(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
@@ -963,11 +963,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
         assert token_in_tpu_pre_next_tokens_indices_dp[1] == [2]
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_async_token_substitution_indices_dp_no_placeholders(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
@@ -1021,7 +1021,7 @@ class TestTPUJaxRunnerDPInputsLightweight:
 
     @patch('jax.lax.with_sharding_constraint',
            side_effect=lambda x, *args, **kwargs: x)
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
     def test_apply_async_token_substitution_with_padding(
             self, mock_device_array, mock_with_sharding_constraint):
@@ -1066,10 +1066,10 @@ class TestTPUJaxRunnerDPInputsLightweight:
         # Verify placeholder_num
         assert call_args[4] == 2  # Number of actual substitutions
 
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
     @patch('jax.lax.with_sharding_constraint',
            side_effect=lambda x, *args, **kwargs: x)
-    @patch('tpu_inference.runner.tpu_runner.device_array')
+    @patch('vllm_jax.runner.tpu_runner.device_array')
     def test_apply_async_token_substitution_sharding(
             self, mock_device_array, mock_with_sharding_constraint,
             mock_named_sharding):
@@ -1145,11 +1145,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
         assert found_call, "Could not find expected device_array call in speculative path"
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_with_async_scheduling(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
@@ -1217,11 +1217,11 @@ class TestTPUJaxRunnerDPInputsLightweight:
         mock_prepare_async.assert_called_once()
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_async_token_substitution_application(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
@@ -1311,7 +1311,7 @@ class TestTPUJaxRunnerPadding:
         self.runner.model_config.get_hidden_size.return_value = 128
 
         # Bind the actual methods to our mock
-        from tpu_inference.runner.tpu_runner import TPUModelRunner
+        from vllm_jax.runner.tpu_runner import TPUModelRunner
         self.runner._get_padded_total_tokens = TPUModelRunner._get_padded_total_tokens.__get__(
             self.runner)
         self.runner.get_intermediate_tensor_spec = TPUModelRunner.get_intermediate_tensor_spec.__get__(
@@ -1366,10 +1366,10 @@ class TestTPUJaxRunnerPadding:
         mock_spec_instance.dtype = 'float32'
         mock_spec_instance.sharding = 'mock_sharding'
 
-        with patch('tpu_inference.runner.tpu_runner.to_jax_dtype',
+        with patch('vllm_jax.runner.tpu_runner.to_jax_dtype',
                    return_value='float32'), \
-             patch('tpu_inference.runner.tpu_runner.NamedSharding', return_value='mock_sharding'), \
-             patch('tpu_inference.runner.tpu_runner.PartitionSpec', return_value='mock_spec'), \
+             patch('vllm_jax.runner.tpu_runner.NamedSharding', return_value='mock_sharding'), \
+             patch('vllm_jax.runner.tpu_runner.PartitionSpec', return_value='mock_spec'), \
              patch('jax.ShapeDtypeStruct', return_value=mock_spec_instance):
 
             spec_dict = self.runner.get_intermediate_tensor_spec(mock_output)
@@ -1406,18 +1406,18 @@ class TestSamplingMetadataPassthrough:
             2] is mock_sampling_metadata
 
     @patch('jax.device_put', side_effect=lambda x, y: x)
-    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
-    @patch('tpu_inference.runner.tpu_runner.device_array',
+    @patch('vllm_jax.runner.tpu_runner.NamedSharding')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_uses_attn_data_sharding_for_sampling_metadata(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
         """_prepare_inputs_dp() should use ATTN_DATA sharding for TPUSupportedSamplingMetadata."""
         from jax.sharding import PartitionSpec
 
-        from tpu_inference.layers.common.sharding import ShardingAxisName
+        from vllm_jax.layers.common.sharding import ShardingAxisName
 
         runner = MagicMock()
         runner.input_batch.max_decode_tokens = 1
@@ -1441,7 +1441,7 @@ class TestSamplingMetadataPassthrough:
         runner.input_batch.block_table = [mock_block_table]
         runner.arange_cpu = np.arange(64, dtype=np.int64)
 
-        from tpu_inference.utils import DeviceBuffer
+        from vllm_jax.utils import DeviceBuffer
         runner.device_buffer = DeviceBuffer(initial_capacity=1024 * 1024)
         runner.num_tokens_paddings_per_dp = [8, 16, 32]
         runner.num_reqs_paddings_per_dp = [4, 8]
@@ -1488,9 +1488,9 @@ class TestSamplingMetadataPassthrough:
             ShardingAxisName.ATTN_DATA) in call_partition_specs, (
                 "NamedSharding must be called with ATTN_DATA PartitionSpec")
 
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
-    @patch('tpu_inference.runner.tpu_runner.sample')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.sample')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
     @patch('jax.device_get', return_value=np.zeros(8, dtype=np.int32))
     def test_sample_from_logits_does_not_call_from_input_batch(
             self, mock_jax_device_get, mock_runner_utils, mock_sample,
@@ -1529,8 +1529,8 @@ class TestSamplingMetadataPassthrough:
         mock_sampling_metadata.from_input_batch.assert_not_called()
 
     @pytest.mark.parametrize("shard_sampled_tokens", [True, False])
-    @patch('tpu_inference.runner.tpu_runner.sample')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.sample')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
     @patch('jax.device_get', return_value=np.zeros(8, dtype=np.int32))
     def test_sample_from_logits_passes_shard_sampled_tokens(
             self, mock_jax_device_get, mock_runner_utils, mock_sample,
@@ -1565,8 +1565,8 @@ class TestSamplingMetadataPassthrough:
         assert (mock_sample.call_args.kwargs["shard_tokens"]
                 is shard_sampled_tokens)
 
-    @patch('tpu_inference.runner.tpu_runner.sample')
-    @patch('tpu_inference.runner.tpu_runner.runner_utils')
+    @patch('vllm_jax.runner.tpu_runner.sample')
+    @patch('vllm_jax.runner.tpu_runner.runner_utils')
     def test_sample_from_logits_spec_decode_bonus_passes_shard_sampled_tokens(
             self, mock_runner_utils, mock_sample):
         """The spec-decode bonus sample() passes the layout explicitly too, so

@@ -27,14 +27,14 @@ from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.linear import (MergedColumnParallelLinear,
                                                RowParallelLinear)
 
-from tpu_inference.layers.jax import JaxModule
-from tpu_inference.layers.jax.linear import (JaxLinear,
-                                             JaxMergedColumnParallelLinear,
-                                             JaxQKVParallelLinear)
-from tpu_inference.layers.jax.quantization.unquantized import (
+from vllm_jax.layers.jax import JaxModule
+from vllm_jax.layers.jax.linear import (JaxLinear,
+                                        JaxMergedColumnParallelLinear,
+                                        JaxQKVParallelLinear)
+from vllm_jax.layers.jax.quantization.unquantized import (
     UnquantizedConfig, UnquantizedMergedLinearMethod)
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
-from tpu_inference.models.jax.utils.weight_utils import JaxAutoWeightsLoader
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.models.jax.utils.weight_utils import JaxAutoWeightsLoader
 
 
 class VllmMLP(nn.Module):
@@ -380,7 +380,7 @@ class TestJaxLinearMetadataDefaults(unittest.TestCase):
         # Guard against a regression to mutable default args in the source.
         import inspect
 
-        from tpu_inference.layers.jax.linear import JaxLinear, JaxLmHead
+        from vllm_jax.layers.jax.linear import JaxLinear, JaxLmHead
         for cls in (JaxLinear, JaxLmHead):
             sig = inspect.signature(cls.__init__)
             for name, param in sig.parameters.items():

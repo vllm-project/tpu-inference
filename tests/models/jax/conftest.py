@@ -28,9 +28,9 @@ from vllm.config import AuxOutputConfig, ModelConfig
 from vllm.model_executor.model_loader import LoadConfig, register_model_loader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
-from tpu_inference.layers.common.sharding import (ShardingConfigManager,
-                                                  ShardingStrategy)
-from tpu_inference.layers.jax import JaxModule
+from vllm_jax.layers.common.sharding import (ShardingConfigManager,
+                                             ShardingStrategy)
+from vllm_jax.layers.jax import JaxModule
 
 logger = logging.getLogger(__name__)
 

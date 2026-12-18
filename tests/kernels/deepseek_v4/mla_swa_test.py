@@ -19,8 +19,7 @@ import numpy as np
 from absl.testing import absltest, parameterized
 
 # Import the kernels
-from tpu_inference.kernels.experimental.deepseek_v4.core_attention import \
-    mla_swa
+from vllm_jax.kernels.experimental.deepseek_v4.core_attention import mla_swa
 
 
 def get_kv_cache_shape(

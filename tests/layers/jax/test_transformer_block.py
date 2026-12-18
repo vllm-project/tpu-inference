@@ -18,9 +18,9 @@ from unittest.mock import MagicMock
 import jax.numpy as jnp
 from flax import nnx
 
-from tpu_inference.layers.jax.layers import DenseFFW
-from tpu_inference.layers.jax.moe.moe import JaxMoE
-from tpu_inference.layers.jax.transformer_block import (
+from vllm_jax.layers.jax.layers import DenseFFW
+from vllm_jax.layers.jax.moe.moe import JaxMoE
+from vllm_jax.layers.jax.transformer_block import (
     SharedExpertsTransformerBlock, TransformerBlock)
 
 

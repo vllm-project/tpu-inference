@@ -28,13 +28,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (FullAttentionManager,
                                                        MambaManager)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
-from tpu_inference.layers.common import attention_interface
-from tpu_inference.layers.common import flywheel_attention as fa
-from tpu_inference.layers.common.attention_backend import HostStepInputs
-from tpu_inference.layers.common.attention_metadata import (
-    AttentionMetadata, SharedAttentionMetadata)
-from tpu_inference.runner import kv_cache as kv_cache_mod
-from tpu_inference.utils import DeviceBuffer
+from vllm_jax.layers.common import attention_interface
+from vllm_jax.layers.common import flywheel_attention as fa
+from vllm_jax.layers.common.attention_backend import HostStepInputs
+from vllm_jax.layers.common.attention_metadata import (AttentionMetadata,
+                                                       SharedAttentionMetadata)
+from vllm_jax.runner import kv_cache as kv_cache_mod
+from vllm_jax.utils import DeviceBuffer
 
 TOTAL_TOKENS, NUM_SEQS, MAX_NUM_SEQS = 10, 2, 4
 NUM_HEADS, NUM_KV_HEADS, HEAD_DIM = 24, 4, 256

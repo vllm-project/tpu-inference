@@ -21,8 +21,8 @@ from vllm.config import (CacheConfig, ModelConfig, ParallelConfig,
                          SchedulerConfig, SpeculativeConfig, VllmConfig)
 from vllm.sampling_params import SamplingType
 
-from tpu_inference.runner.input_batch import CachedRequestState
-from tpu_inference.runner.tpu_runner import TPUModelRunner
+from vllm_jax.runner.input_batch import CachedRequestState
+from vllm_jax.runner.tpu_runner import TPUModelRunner
 
 
 class TestStructuredDecodingManager:
@@ -40,8 +40,8 @@ class TestStructuredDecodingManager:
         with patch('jax.devices', return_value=self.mock_devices), \
              patch('jax.make_mesh', return_value=self.mock_mesh), \
              patch('jax.random.key', return_value=self.mock_rng_key), \
-             patch('tpu_inference.runner.tpu_runner.get_model', return_value=MagicMock()), \
-             patch('tpu_inference.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh):
+             patch('vllm_jax.runner.tpu_runner.get_model', return_value=MagicMock()), \
+             patch('vllm_jax.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh):
 
             model_config = ModelConfig(tokenizer_mode="auto",
                                        trust_remote_code=False,
@@ -94,9 +94,8 @@ class TestStructuredDecodingManager:
                 return args  # Return all arguments as tuple
 
         # Patch the centralized device_array function instead of runner's method
-        with patch(
-                'tpu_inference.runner.structured_decoding_manager.device_array',
-                side_effect=mock_device_array):
+        with patch('vllm_jax.runner.structured_decoding_manager.device_array',
+                   side_effect=mock_device_array):
 
             # Create a mock for sampling_params to avoid TypeErrors in add_request
             mock_sampling_params = MagicMock()

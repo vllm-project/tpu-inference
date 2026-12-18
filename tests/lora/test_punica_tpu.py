@@ -18,8 +18,8 @@ import torch
 import torchax
 from vllm.lora.layers import LoRAMapping
 
-from tpu_inference.lora.torch_punica_tpu import (
-    _CONVERT_MAPPING_TAKES_VOCAB_SIZE, PunicaWrapperTPU)
+from vllm_jax.lora.torch_punica_tpu import (_CONVERT_MAPPING_TAKES_VOCAB_SIZE,
+                                            PunicaWrapperTPU)
 
 tpu_available = False
 try:

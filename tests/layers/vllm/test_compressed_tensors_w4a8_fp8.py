@@ -40,13 +40,12 @@ from vllm.model_executor.model_loader import get_model as vllm_get_model
 from vllm.scalar_type import scalar_types
 
 from tests.layers.common import utils as test_utils
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
-from tpu_inference.layers.vllm.quantization.compressed_tensors.compressed_tensors import \
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.layers.vllm.quantization.compressed_tensors.compressed_tensors import \
     VllmCompressedTensorsConfig
-from tpu_inference.layers.vllm.quantization.compressed_tensors.schemes.compressed_tensors_w4a8_fp8 import \
+from vllm_jax.layers.vllm.quantization.compressed_tensors.schemes.compressed_tensors_w4a8_fp8 import \
     VllmCompressedTensorsW4A8Fp8
-from tpu_inference.layers.vllm.quantization.configs import \
-    VllmQuantLinearConfig
+from vllm_jax.layers.vllm.quantization.configs import VllmQuantLinearConfig
 
 P = PartitionSpec
 
@@ -165,7 +164,7 @@ def return_ref_and_layer_output(layer: torch.nn.Module, batch_size: int = 16):
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+    with patch("vllm_jax.distributed.jax_parallel_state.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -278,7 +277,7 @@ def test_row_parallel_linear(model, bias, num_devices, enable_sp,
     # Add activation quantization since the test checkpoints use w4a16 quant.
     override_activation_quant_config(vllm_config, num_bits=8, strategy="token")
 
-    # Call tpu_inference code
+    # Call vllm_jax code
     vllm_config.model_config.dtype = dtype
     quant_config = get_tpu_quantization_config(vllm_config, mesh)
     with set_current_vllm_config(vllm_config):
@@ -321,7 +320,7 @@ def test_column_parallel_linear(model, bias, num_devices, enable_sp,
     # Add activation quantization since the test checkpoints use w4a16 quant.
     override_activation_quant_config(vllm_config, num_bits=8, strategy="token")
 
-    # Call tpu_inference code
+    # Call vllm_jax code
     vllm_config.model_config.dtype = torch.bfloat16
     quant_config = get_tpu_quantization_config(vllm_config, mesh)
     with set_current_vllm_config(vllm_config):
@@ -365,7 +364,7 @@ def test_qkv_parallel_linear(model, bias, num_devices, enable_sp, fuse_matmuls,
     # Add activation quantization since the test checkpoints use w4a16 quant.
     override_activation_quant_config(vllm_config, num_bits=8, strategy="token")
 
-    # Call tpu_inference code
+    # Call vllm_jax code
     vllm_config.model_config.dtype = torch.bfloat16
     quant_config = get_tpu_quantization_config(vllm_config, mesh)
     with set_current_vllm_config(vllm_config):
@@ -412,7 +411,7 @@ def test_merged_column_parallel_linear(model, bias, num_devices, fuse_matmuls,
     # Add activation quantization since the test checkpoints use w4a16 quant.
     override_activation_quant_config(vllm_config, num_bits=8, strategy="token")
 
-    # Call tpu_inference code
+    # Call vllm_jax code
     vllm_config.model_config.dtype = dtype
     quant_config = get_tpu_quantization_config(vllm_config, mesh)
     with set_current_vllm_config(vllm_config):

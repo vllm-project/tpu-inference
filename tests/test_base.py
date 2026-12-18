@@ -18,7 +18,7 @@ import warnings
 from dataclasses import dataclass, field, fields
 from typing import Any, List, Mapping
 
-from tpu_inference.layers.jax.base import Config
+from vllm_jax.layers.jax.base import Config
 
 # Use the 'warnings' module to globally ignore warnings within this block
 vllm_logger = logging.getLogger("vllm")

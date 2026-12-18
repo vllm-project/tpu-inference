@@ -20,15 +20,14 @@ from types import SimpleNamespace
 import pytest
 
 try:
-    from tpu_inference.runner.experimental.diffusion.config import (
+    from vllm_jax.runner.experimental.diffusion.config import (
         AttentionPolicy, CanvasPolicy, DiffusionAlgorithm, DiffusionModelSpec,
         GenerationStrategy, LogitAlignment, NextBlockPolicy,
         PromptRemainderPolicy, register_diffusion_model_adapter,
         resolve_generation_strategy)
 except ModuleNotFoundError:
-    config_path = (pathlib.Path(__file__).resolve().parents[2] /
-                   "tpu_inference" / "runner" / "experimental" / "diffusion" /
-                   "config.py")
+    config_path = (pathlib.Path(__file__).resolve().parents[2] / "vllm_jax" /
+                   "runner" / "experimental" / "diffusion" / "config.py")
     spec = importlib.util.spec_from_file_location(
         "diffusion_config_under_test", config_path)
     module = importlib.util.module_from_spec(spec)

@@ -23,9 +23,9 @@ from flax.typing import PRNGKey
 from jax.sharding import Mesh
 from vllm.config import LoadConfig, ModelConfig
 
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.models.jax.llama3 import LlamaForCausalLM
-from tpu_inference.runner.kv_cache import create_kv_caches
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.models.jax.llama3 import LlamaForCausalLM
+from vllm_jax.runner.kv_cache import create_kv_caches
 
 
 class MockVllmConfig:
@@ -93,9 +93,9 @@ def mock_get_pp_group():
                         is_last_rank=True,
                         rank_in_group=0,
                         world_size=1)
-    with patch("tpu_inference.models.jax.llama3.get_pp_group",
+    with patch("vllm_jax.models.jax.llama3.get_pp_group",
                return_value=mock_pp), patch(
-                   "tpu_inference.layers.jax.pp_utils.get_pp_group",
+                   "vllm_jax.layers.jax.pp_utils.get_pp_group",
                    return_value=mock_pp):
         yield
 

@@ -18,14 +18,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from tpu_inference.tpu_info import (get_node_name, get_node_worker_id,
-                                    get_num_chips, get_num_cores_per_chip,
-                                    get_ordered_chip_ids, get_tpu_metadata,
-                                    get_tpu_type)
+from vllm_jax.tpu_info import (get_node_name, get_node_worker_id,
+                               get_num_chips, get_num_cores_per_chip,
+                               get_ordered_chip_ids, get_tpu_metadata,
+                               get_tpu_type)
 
 
 # Mock requests.get for get_tpu_metadata tests
-@patch("tpu_inference.tpu_info.requests.get")
+@patch("vllm_jax.tpu_info.requests.get")
 def test_get_tpu_metadata_success(mock_get):
     """Test get_tpu_metadata when the request is successful."""
     mock_response = MagicMock()
@@ -35,7 +35,7 @@ def test_get_tpu_metadata_success(mock_get):
     assert get_tpu_metadata(key="test-key") == "test_metadata_value"
 
 
-@patch("tpu_inference.tpu_info.requests.get")
+@patch("vllm_jax.tpu_info.requests.get")
 def test_get_tpu_metadata_request_error(mock_get):
     """Test get_tpu_metadata when a RequestException is raised."""
     mock_get.side_effect = requests.RequestException("Test RequestException")
@@ -43,7 +43,7 @@ def test_get_tpu_metadata_request_error(mock_get):
 
 
 # Test get_tpu_type
-@patch("tpu_inference.tpu_info.get_tpu_metadata")
+@patch("vllm_jax.tpu_info.get_tpu_metadata")
 @patch.dict(os.environ, {"TPU_ACCELERATOR_TYPE": "env_tpu_type"})
 def test_get_tpu_type_from_env(mock_get_tpu_metadata):
     """Test get_tpu_type when TPU_ACCELERATOR_TYPE is set in environment."""
@@ -53,8 +53,7 @@ def test_get_tpu_type_from_env(mock_get_tpu_metadata):
 
 
 @patch.dict(os.environ, {}, clear=True)
-@patch("tpu_inference.tpu_info.get_tpu_metadata",
-       return_value="metadata_tpu_type")
+@patch("vllm_jax.tpu_info.get_tpu_metadata", return_value="metadata_tpu_type")
 def test_get_tpu_type_from_metadata(mock_get_tpu_metadata):
     """Test get_tpu_type when environment variable is not set."""
     assert get_tpu_type() == "metadata_tpu_type"
@@ -62,7 +61,7 @@ def test_get_tpu_type_from_metadata(mock_get_tpu_metadata):
 
 
 # Test get_node_name
-@patch("tpu_inference.tpu_info.get_tpu_metadata")
+@patch("vllm_jax.tpu_info.get_tpu_metadata")
 @patch.dict(os.environ, {"TPU_NAME": "env_tpu_name"})
 def test_get_node_name_from_env(mock_get_tpu_metadata):
     """Test get_node_name when TPU_NAME is set in environment."""
@@ -71,8 +70,7 @@ def test_get_node_name_from_env(mock_get_tpu_metadata):
 
 
 @patch.dict(os.environ, {}, clear=True)
-@patch("tpu_inference.tpu_info.get_tpu_metadata",
-       return_value="metadata_tpu_name")
+@patch("vllm_jax.tpu_info.get_tpu_metadata", return_value="metadata_tpu_name")
 def test_get_node_name_from_metadata(mock_get_tpu_metadata):
     """Test get_node_name when environment variable is not set."""
     assert get_node_name() == "metadata_tpu_name"
@@ -80,7 +78,7 @@ def test_get_node_name_from_metadata(mock_get_tpu_metadata):
 
 
 # Test get_node_worker_id
-@patch("tpu_inference.tpu_info.get_tpu_metadata")
+@patch("vllm_jax.tpu_info.get_tpu_metadata")
 @patch.dict(os.environ, {"TPU_WORKER_ID": "5"})
 def test_get_node_worker_id_from_env(mock_get_tpu_metadata):
     """Test get_node_worker_id when TPU_WORKER_ID is set in environment."""
@@ -89,7 +87,7 @@ def test_get_node_worker_id_from_env(mock_get_tpu_metadata):
 
 
 @patch.dict(os.environ, {}, clear=True)
-@patch("tpu_inference.tpu_info.get_tpu_metadata", return_value="10")
+@patch("vllm_jax.tpu_info.get_tpu_metadata", return_value="10")
 def test_get_node_worker_id_from_metadata(mock_get_tpu_metadata):
     """Test get_node_worker_id when environment variable is not set."""
     assert get_node_worker_id() == 10
@@ -106,7 +104,7 @@ def test_get_node_worker_id_from_metadata(mock_get_tpu_metadata):
         ("v5p-16", 2),
         ("unknown-type", 2)  # Default case
     ])
-@patch("tpu_inference.tpu_info.get_tpu_type")
+@patch("vllm_jax.tpu_info.get_tpu_type")
 def test_get_num_cores_per_chip(mock_get_tpu_type, tpu_type, expected):
     """Test get_num_cores_per_chip with different TPU types."""
     mock_get_tpu_type.return_value = tpu_type
@@ -114,22 +112,22 @@ def test_get_num_cores_per_chip(mock_get_tpu_type, tpu_type, expected):
 
 
 # Test get_num_chips
-@patch("tpu_inference.tpu_info.glob.glob",
+@patch("vllm_jax.tpu_info.glob.glob",
        return_value=["/dev/accel0", "/dev/accel1"])
 def test_get_num_chips_from_accel(mock_glob):
     """Test get_num_chips when /dev/accel* files exist."""
     assert get_num_chips() == 2
 
 
-@patch("tpu_inference.tpu_info.glob.glob", return_value=[])
-@patch("tpu_inference.tpu_info.os.listdir", return_value=["0", "1", "2"])
+@patch("vllm_jax.tpu_info.glob.glob", return_value=[])
+@patch("vllm_jax.tpu_info.os.listdir", return_value=["0", "1", "2"])
 def test_get_num_chips_from_vfio(mock_listdir, mock_glob):
     """Test get_num_chips when /dev/accel* files don't exist but /dev/vfio entries do."""
     assert get_num_chips() == 3
 
 
-@patch("tpu_inference.tpu_info.glob.glob", return_value=[])
-@patch("tpu_inference.tpu_info.os.listdir", side_effect=FileNotFoundError)
+@patch("vllm_jax.tpu_info.glob.glob", return_value=[])
+@patch("vllm_jax.tpu_info.os.listdir", side_effect=FileNotFoundError)
 def test_get_num_chips_not_found(mock_listdir, mock_glob, caplog):
     """Test get_num_chips when neither files nor directory are found."""
     assert get_num_chips() == 0
@@ -137,7 +135,7 @@ def test_get_num_chips_not_found(mock_listdir, mock_glob, caplog):
 
 def test_get_ordered_chip_ids_from_accel():
     """Test get_ordered_chip_ids when /dev/accel* devices exist."""
-    with patch("tpu_inference.tpu_info.glob.glob",
+    with patch("vllm_jax.tpu_info.glob.glob",
                return_value=["/dev/accel0", "/dev/accel1", "/dev/accel2"]):
         assert get_ordered_chip_ids() == [0, 1, 2]
 
@@ -196,9 +194,8 @@ def test_get_ordered_chip_ids_interleaved_vfio_trays(tmp_path):
         return real_open(pci_map.get(path, path), *args, **kwargs)
 
     with (
-            patch("tpu_inference.tpu_info.glob.glob", side_effect=fake_glob),
-            patch("tpu_inference.tpu_info.os.listdir",
-                  side_effect=fake_listdir),
+            patch("vllm_jax.tpu_info.glob.glob", side_effect=fake_glob),
+            patch("vllm_jax.tpu_info.os.listdir", side_effect=fake_listdir),
             patch("builtins.open", side_effect=fake_open),
     ):
         ordered = get_ordered_chip_ids()
@@ -259,9 +256,8 @@ def test_get_ordered_chip_ids_multi_vf_per_chip(tmp_path):
         return real_open(pci_map.get(path, path), *args, **kwargs)
 
     with (
-            patch("tpu_inference.tpu_info.glob.glob", side_effect=fake_glob),
-            patch("tpu_inference.tpu_info.os.listdir",
-                  side_effect=fake_listdir),
+            patch("vllm_jax.tpu_info.glob.glob", side_effect=fake_glob),
+            patch("vllm_jax.tpu_info.os.listdir", side_effect=fake_listdir),
             patch("builtins.open", side_effect=fake_open),
     ):
         assert get_ordered_chip_ids() == [0, 1, 2, 3]
@@ -285,9 +281,9 @@ def test_get_ordered_chip_ids_missing_sysfs_fallback(tmp_path):
         return []
 
     with (
-            patch("tpu_inference.tpu_info.glob.glob", side_effect=fake_glob),
-            patch("tpu_inference.tpu_info.os.listdir",
+            patch("vllm_jax.tpu_info.glob.glob", side_effect=fake_glob),
+            patch("vllm_jax.tpu_info.os.listdir",
                   side_effect=FileNotFoundError),
-            patch("tpu_inference.tpu_info.get_num_chips", return_value=4),
+            patch("vllm_jax.tpu_info.get_num_chips", return_value=4),
     ):
         assert get_ordered_chip_ids() == [0, 1, 2, 3]

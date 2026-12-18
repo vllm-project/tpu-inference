@@ -20,9 +20,9 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
-import tpu_inference.layers.common.attention_interface as attention_interface
-import tpu_inference.layers.vllm.ops.scaled_dot_product_attention as sdpa_ops
-from tpu_inference.layers.vllm.ops.scaled_dot_product_attention import (
+import vllm_jax.layers.common.attention_interface as attention_interface
+import vllm_jax.layers.vllm.ops.scaled_dot_product_attention as sdpa_ops
+from vllm_jax.layers.vllm.ops.scaled_dot_product_attention import (
     scaled_dot_product_attention, vllm_vit_sdpa)
 
 

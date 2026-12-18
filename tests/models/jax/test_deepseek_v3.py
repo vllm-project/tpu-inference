@@ -27,17 +27,15 @@ from parameterized import parameterized
 from vllm.config import AuxOutputConfig, LoadConfig, ModelConfig
 
 # Assuming the model file is named deepseek_v3.py
-import tpu_inference.kernels.mla.v1.kernel as mla
-from tpu_inference.layers.common.attention_interface import get_kv_cache_shape
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.layers.common.sharding import (ShardingAxisName,
-                                                  ShardingAxisNameBase)
-from tpu_inference.layers.jax.moe.moe import MoEBackend
-from tpu_inference.models.jax.deepseek_v3 import (DeepSeekV3,
-                                                  DeepseekV3Attention,
-                                                  DeepseekV3MLA,
-                                                  DeepSeekV3Router,
-                                                  DeepSeekV3WeightLoader)
+import vllm_jax.kernels.mla.v1.kernel as mla
+from vllm_jax.layers.common.attention_interface import get_kv_cache_shape
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.layers.common.sharding import (ShardingAxisName,
+                                             ShardingAxisNameBase)
+from vllm_jax.layers.jax.moe.moe import MoEBackend
+from vllm_jax.models.jax.deepseek_v3 import (DeepSeekV3, DeepseekV3Attention,
+                                             DeepseekV3MLA, DeepSeekV3Router,
+                                             DeepSeekV3WeightLoader)
 
 
 class MockVariable:
@@ -115,7 +113,7 @@ class TestDeepSeekV3:
 
     def test_init(self, mock_config, rng, mesh):
         """Tests if the model initializes with the correct hierarchy."""
-        with patch("tpu_inference.models.jax.deepseek_v3.ShardingAxisName",
+        with patch("vllm_jax.models.jax.deepseek_v3.ShardingAxisName",
                    ShardingAxisNameBase), jax.set_mesh(mesh):
             model = DeepSeekV3(mock_config, rng, mesh)
             assert len(model.layers) == 1
@@ -124,7 +122,7 @@ class TestDeepSeekV3:
 
     def test_random_weights(self, mock_config, rng, mesh):
         """Tests that force_random_weights initializes non-zero weights."""
-        with patch("tpu_inference.models.jax.deepseek_v3.ShardingAxisName",
+        with patch("vllm_jax.models.jax.deepseek_v3.ShardingAxisName",
                    ShardingAxisNameBase), jax.set_mesh(mesh):
             model = DeepSeekV3(mock_config,
                                rng,
@@ -136,14 +134,14 @@ class TestDeepSeekV3:
             # Check a layer norm (should be 1s usually, but check existence)
             assert model.final_norm.scale.value.shape == (7168, )
 
-    @patch("tpu_inference.models.jax.deepseek_v3.DeepSeekV3.WeightLoader")
+    @patch("vllm_jax.models.jax.deepseek_v3.DeepSeekV3.WeightLoader")
     @patch(
-        "tpu_inference.models.jax.utils.weight_utils.model_weights_generator",
+        "vllm_jax.models.jax.utils.weight_utils.model_weights_generator",
         return_value=[],
     )
     def test_load_weights_called(self, mock_weights_generator, mock_loader_cls,
                                  mock_config, rng, mesh):
-        with patch("tpu_inference.models.jax.deepseek_v3.ShardingAxisName",
+        with patch("vllm_jax.models.jax.deepseek_v3.ShardingAxisName",
                    ShardingAxisNameBase), jax.set_mesh(mesh):
             model = DeepSeekV3(mock_config, rng, mesh)
 
@@ -158,7 +156,7 @@ class TestDeepSeekV3WeightLoader:
     def loader(self, mock_config):
         # We need to mock the generator so it doesn't try to download files
         with patch(
-                "tpu_inference.models.jax.utils.weight_utils.model_weights_generator",
+                "vllm_jax.models.jax.utils.weight_utils.model_weights_generator",
                 return_value=[]):
             return DeepSeekV3WeightLoader(vllm_config=mock_config,
                                           num_layers=2,
@@ -275,8 +273,8 @@ class TestDeepSeekV3WeightLoader:
             }
         }
 
-        with patch("tpu_inference.models.jax.deepseek_v3.get_param", return_value=mock_var), \
-             patch("tpu_inference.models.jax.deepseek_v3.u8_unpack_e2m1") as mock_unpack, \
+        with patch("vllm_jax.models.jax.deepseek_v3.get_param", return_value=mock_var), \
+             patch("vllm_jax.models.jax.deepseek_v3.u8_unpack_e2m1") as mock_unpack, \
              patch("jax.make_array_from_callback") as mock_make_array:
 
             def side_effect_router(shape, *args, **kwargs):
@@ -315,9 +313,9 @@ class TestDeepSeekV3WeightLoader:
 
         mock_var = MockVariable((10, 10))
 
-        with patch("tpu_inference.models.jax.deepseek_v3.nnx.state"), \
-             patch("tpu_inference.models.jax.deepseek_v3.get_param", return_value=mock_var), \
-             patch("tpu_inference.models.jax.deepseek_v3.nnx.update"), \
+        with patch("vllm_jax.models.jax.deepseek_v3.nnx.state"), \
+             patch("vllm_jax.models.jax.deepseek_v3.get_param", return_value=mock_var), \
+             patch("vllm_jax.models.jax.deepseek_v3.nnx.update"), \
              patch.object(loader, '_load_individual_weight', return_value=(1.0, 0.5)):
 
             loader.load_weights(model)
@@ -352,8 +350,8 @@ class TestDeepSeekV3WeightLoader:
         }
 
         # 3. Patch the necessary JAX/Utility functions
-        with patch("tpu_inference.models.jax.deepseek_v3.get_param", return_value=mock_var), \
-             patch("tpu_inference.models.jax.deepseek_v3.u8_unpack_e2m1") as mock_unpack, \
+        with patch("vllm_jax.models.jax.deepseek_v3.get_param", return_value=mock_var), \
+             patch("vllm_jax.models.jax.deepseek_v3.u8_unpack_e2m1") as mock_unpack, \
              patch("jax.make_array_from_callback") as mock_make_array:
 
             # Mock the JAX array creation to return a dummy
@@ -403,7 +401,7 @@ class TestDeepSeekV3WeightLoader:
             }
         }
 
-        with patch("tpu_inference.models.jax.deepseek_v3.get_param", return_value=mock_var), \
+        with patch("vllm_jax.models.jax.deepseek_v3.get_param", return_value=mock_var), \
              patch("jax.make_array_from_callback") as mock_make_array:
 
             def side_effect_router(shape, *args, **kwargs):
@@ -447,7 +445,7 @@ class TestDeepSeekV3NativeFP8:
     @pytest.fixture
     def fp8_loader(self, fp8_config):
         with patch(
-                "tpu_inference.models.jax.utils.weight_utils.model_weights_generator",
+                "vllm_jax.models.jax.utils.weight_utils.model_weights_generator",
                 return_value=[]):
             return DeepSeekV3WeightLoader(vllm_config=fp8_config,
                                           num_layers=1,
@@ -502,7 +500,7 @@ class TestDeepSeekV3NativeFP8:
             }
         }
 
-        with patch("tpu_inference.models.jax.deepseek_v3.get_param", return_value=mock_var), \
+        with patch("vllm_jax.models.jax.deepseek_v3.get_param", return_value=mock_var), \
              patch("jax.make_array_from_callback") as mock_make_array:
 
             # Mock return for the make_array call

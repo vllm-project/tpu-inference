@@ -23,11 +23,10 @@ from jax.sharding import Mesh
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import \
     wrapper as tokamax_gdn
 
-from tpu_inference.layers.common import attention_backend
-from tpu_inference.layers.common import \
-    flywheel_linear_attention as flywheel_linear
-from tpu_inference.layers.common import gdn_attention
-from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
+from vllm_jax.layers.common import attention_backend
+from vllm_jax.layers.common import flywheel_linear_attention as flywheel_linear
+from vllm_jax.layers.common import gdn_attention
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES
 
 NUM_TOKENS, NUM_HEADS, HEAD_DIM, KERNEL_SIZE = 8, 2, 128, 4
 QKV_DIM = 3 * NUM_HEADS * HEAD_DIM

@@ -19,9 +19,8 @@ from unittest import mock
 
 from prometheus_client import CollectorRegistry
 
-from tpu_inference.offload.metrics import (PrometheusLogger, TPUKVCacheMetrics,
-                                           TPUKVCacheStats,
-                                           TPUKVCacheStatsLogger)
+from vllm_jax.offload.metrics import (PrometheusLogger, TPUKVCacheMetrics,
+                                      TPUKVCacheStats, TPUKVCacheStatsLogger)
 
 
 class TestTPUKVCacheMetrics(unittest.TestCase):
@@ -275,7 +274,7 @@ class TestTPUKVCacheStatsLogger(unittest.TestCase):
         self.assertFalse(logger.thread.is_alive())
         self.assertTrue(logger.shutdown_event.is_set())
 
-    @mock.patch("tpu_inference.offload.metrics.logger")
+    @mock.patch("vllm_jax.offload.metrics.logger")
     def test_shutdown_timeout(self, mock_logger):
         logger = TPUKVCacheStatsLogger(log_interval=0.1)
         original_join = logger.thread.join

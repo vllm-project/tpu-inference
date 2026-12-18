@@ -17,7 +17,7 @@ from vllm import LLM
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
 
-from tpu_inference.core import disagg_utils
+from vllm_jax.core import disagg_utils
 
 # TODO: Place in safety model common utils file
 # --- HAZARD MAPPING ---
@@ -271,8 +271,8 @@ def test_multimodal_safety_model_accuracy_check(
     # 3. Initialize LLM (Mocking the disagg path if necessary)
     if disagg_utils.is_disagg_enabled():
         # NOTE: This assumes the required Disagg classes are accessible/mocked by the runner
-        from tpu_inference.core.core_tpu import (DisaggEngineCore,
-                                                 DisaggEngineCoreProc)
+        from vllm_jax.core.core_tpu import (DisaggEngineCore,
+                                            DisaggEngineCoreProc)
         with patch("vllm.v1.engine.core.EngineCore", DisaggEngineCore), patch(
                 "vllm.v1.engine.core.EngineCoreProc", DisaggEngineCoreProc):
             llm = LLM(**llm_args)

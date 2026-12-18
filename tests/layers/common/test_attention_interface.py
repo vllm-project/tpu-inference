@@ -20,13 +20,13 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
-from tpu_inference.layers.common.attention_interface import (
+from vllm_jax.layers.common.attention_interface import (
     attention, mla_attention, segment_ids_from_cu_seqlens,
     sharded_ragged_paged_attention)
-from tpu_inference.layers.common.attention_metadata import (
-    AttentionMetadata, SharedAttentionMetadata)
-from tpu_inference.layers.common.sharding import ShardingAxisName
-from tpu_inference.runner.kv_cache import get_kv_cache_shape_with_mesh
+from vllm_jax.layers.common.attention_metadata import (AttentionMetadata,
+                                                       SharedAttentionMetadata)
+from vllm_jax.layers.common.sharding import ShardingAxisName
+from vllm_jax.runner.kv_cache import get_kv_cache_shape_with_mesh
 
 # ---- Test Configuration & Constants ----
 
@@ -102,12 +102,12 @@ def _test_attention(monkeypatch,
 
     if head_dim == 64:
         monkeypatch.setattr(
-            "tpu_inference.layers.common.attention_interface.ragged_paged_attention_hd64",
+            "vllm_jax.layers.common.attention_interface.ragged_paged_attention_hd64",
             mock_paged_attn_kernel,
         )
     else:
         monkeypatch.setattr(
-            "tpu_inference.layers.common.attention_interface.ragged_paged_attention",
+            "vllm_jax.layers.common.attention_interface.ragged_paged_attention",
             mock_paged_attn_kernel,
         )
 
@@ -376,7 +376,7 @@ def _run_sharded_rpa_capturing_kwargs(monkeypatch, gqa_mesh, update_kv_cache):
         return jnp.ones_like(q), kv_cache
 
     monkeypatch.setattr(
-        "tpu_inference.layers.common.attention_interface.ragged_paged_attention",
+        "vllm_jax.layers.common.attention_interface.ragged_paged_attention",
         fake_kernel,
     )
 
@@ -427,7 +427,7 @@ def test_batched_rpa_wrapper_accepts_update_kv_cache():
     argument 'update_kv_cache'`."""
     import inspect
 
-    from tpu_inference.kernels.experimental.batched_rpa import wrapper
+    from vllm_jax.kernels.experimental.batched_rpa import wrapper
     params = inspect.signature(wrapper.ragged_paged_attention).parameters
     assert "update_kv_cache" in params, (
         f"batched RPA wrapper must accept update_kv_cache as a kwarg; "
@@ -509,7 +509,7 @@ def test_mla_attention(monkeypatch, mesh):
     mock_mla_kernel = MagicMock(return_value=(expected_output,
                                               expected_new_cache))
     monkeypatch.setattr(
-        "tpu_inference.layers.common.attention_interface.mla_ragged_paged_attention",
+        "vllm_jax.layers.common.attention_interface.mla_ragged_paged_attention",
         mock_mla_kernel)
 
     final_kv_cache, output = mla_attention(
@@ -616,7 +616,7 @@ def _capture_rpa_kwargs(monkeypatch, mesh, head_dim=128):
     mock_kernel = MagicMock(return_value=(jnp.ones((TOTAL_TOKENS, NUM_HEADS,
                                                     head_dim)), kv_cache))
     monkeypatch.setattr(
-        "tpu_inference.layers.common.attention_interface.ragged_paged_attention",
+        "vllm_jax.layers.common.attention_interface.ragged_paged_attention",
         mock_kernel,
     )
 

@@ -37,10 +37,9 @@ from jax.sharding import PartitionSpec as P
 from tests.layers.common.test_moe_hierarchical_dispatch import (
     _MESH_SIZES, _fake_mesh, _logical_plan, _make_mesh, _mesh_id,
     _paired_devices, requires_8_devices, requires_dual_core_chips)
-from tpu_inference.layers.common import fused_moe_gmm
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  ShardingAxisName,
-                                                  ShardingAxisNameBase)
+from vllm_jax.layers.common import fused_moe_gmm
+from vllm_jax.layers.common.sharding import (MESH_AXIS_NAMES, ShardingAxisName,
+                                             ShardingAxisNameBase)
 
 # expert_parallel_gmm shards its routing inputs over MLP-data; keep that axis
 # at 1 so the stand-in inputs stay simple.
@@ -66,7 +65,7 @@ def _traced_collect_arg(mesh,
     moe_gmm_local, and the logger mock. shard_map is replaced, so nothing
     runs and fake devices suffice."""
     shard_map = mock.Mock(return_value=lambda *args: None)
-    with (mock.patch("tpu_inference.envs.MOE_HIERARCHICAL_COLLECT", enabled),
+    with (mock.patch("vllm_jax.envs.MOE_HIERARCHICAL_COLLECT", enabled),
           mock.patch.object(fused_moe_gmm,
                             "_hierarchical_dispatch_plan",
                             return_value=plan),
@@ -279,7 +278,7 @@ def _run_ep_gmm(mesh, enabled: bool, plan=_REAL_PLAN, moe_chunk_size: int = 0):
     force_plan = (
         contextlib.nullcontext() if plan is _REAL_PLAN else mock.patch.object(
             fused_moe_gmm, "_hierarchical_dispatch_plan", return_value=plan))
-    with (mock.patch("tpu_inference.envs.MOE_HIERARCHICAL_COLLECT",
+    with (mock.patch("vllm_jax.envs.MOE_HIERARCHICAL_COLLECT",
                      enabled), force_plan,
           mock.patch.object(fused_moe_gmm, "gmm_wrapper", _fake_gmm),
           mock.patch.object(fused_moe_gmm, "ragged_gather_reduce",

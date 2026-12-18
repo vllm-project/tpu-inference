@@ -47,7 +47,7 @@ def get_kv_transfer_config():
     return KVTransferConfig(
         kv_connector="TPUOffloadConnector",
         kv_role="kv_both",
-        kv_connector_module_path="tpu_inference.offload.tpu_offload_connector",
+        kv_connector_module_path="vllm_jax.offload.tpu_offload_connector",
     )
 
 

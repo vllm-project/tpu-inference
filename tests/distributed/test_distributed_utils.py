@@ -16,8 +16,8 @@ from collections import namedtuple
 
 import pytest
 
-from tpu_inference.distributed.utils import (format_host_port,
-                                             get_device_topology_order_id)
+from vllm_jax.distributed.utils import (format_host_port,
+                                        get_device_topology_order_id)
 
 # Mock TpuDevice object to simulate the real one.
 TpuDevice = namedtuple('TpuDevice',

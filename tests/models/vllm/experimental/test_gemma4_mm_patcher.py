@@ -17,7 +17,7 @@ from unittest import mock
 import torch
 from vllm.model_executor.models.gemma4_mm import Gemma4ForConditionalGeneration
 
-from tpu_inference.models.vllm.experimental.gemma4_mm_patcher import (
+from vllm_jax.models.vllm.experimental.gemma4_mm_patcher import (
     apply_gemma4_mm_patches, maybe_apply_gemma4_mm_patches)
 
 IMAGE_TOKEN_ID = 7

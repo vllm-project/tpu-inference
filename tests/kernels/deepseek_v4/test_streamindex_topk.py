@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu_inference.kernels.experimental.deepseek_v4.indexer.streamindex_topk import \
+from vllm_jax.kernels.experimental.deepseek_v4.indexer.streamindex_topk import \
     streamindex_topk
 
 

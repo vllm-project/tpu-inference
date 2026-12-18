@@ -19,18 +19,18 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 from jax.sharding import Mesh
 
-from tpu_inference.kernels.ragged_paged_attention.v3.kernel import (
+from vllm_jax.kernels.ragged_paged_attention.v3.kernel import (
     merge_kv, ref_ragged_paged_attention)
-from tpu_inference.kernels.ragged_paged_attention.v3.util import (
-    align_to, cdiv, get_dtype_packing)
-from tpu_inference.layers.common import sharding as sharding_mod
-from tpu_inference.layers.common.attention_metadata import (AttentionMetadata,
-                                                            PCPMetadata)
-from tpu_inference.layers.common.cp_attention import pcp_forward
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  ShardingAxisNameBase)
-from tpu_inference.runner.pcp_utils import (pcp_page_order, pcp_seq_arrays,
-                                            pcp_token_layout)
+from vllm_jax.kernels.ragged_paged_attention.v3.util import (align_to, cdiv,
+                                                             get_dtype_packing)
+from vllm_jax.layers.common import sharding as sharding_mod
+from vllm_jax.layers.common.attention_metadata import (AttentionMetadata,
+                                                       PCPMetadata)
+from vllm_jax.layers.common.cp_attention import pcp_forward
+from vllm_jax.layers.common.sharding import (MESH_AXIS_NAMES,
+                                             ShardingAxisNameBase)
+from vllm_jax.runner.pcp_utils import (pcp_page_order, pcp_seq_arrays,
+                                       pcp_token_layout)
 
 PAGE = 16  # per-rank block_size; the GLOBAL page_size dim is PAGE * pcp
 MAX_SEQ = 8

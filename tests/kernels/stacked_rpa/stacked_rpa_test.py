@@ -17,15 +17,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu_inference.kernels.experimental.stacked_rpa import (configs,
-                                                            flash_attention)
-from tpu_inference.kernels.experimental.stacked_rpa.decode import \
+from vllm_jax.kernels.experimental.stacked_rpa import configs, flash_attention
+from vllm_jax.kernels.experimental.stacked_rpa.decode import \
     block_sizes as decode_block_sizes
-from tpu_inference.kernels.experimental.stacked_rpa.decode import \
+from vllm_jax.kernels.experimental.stacked_rpa.decode import \
     config as decode_config
-from tpu_inference.kernels.experimental.stacked_rpa.prefill import \
+from vllm_jax.kernels.experimental.stacked_rpa.prefill import \
     block_sizes as prefill_block_sizes
-from tpu_inference.kernels.experimental.stacked_rpa.prefill import \
+from vllm_jax.kernels.experimental.stacked_rpa.prefill import \
     config as prefill_config
 
 _VMEM_LIMIT_BYTES = 128 * 1024 * 1024

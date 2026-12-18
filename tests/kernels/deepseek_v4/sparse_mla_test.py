@@ -19,8 +19,7 @@ import numpy as np
 from absl.testing import absltest, parameterized
 
 # Import the kernels
-from tpu_inference.kernels.experimental.deepseek_v4.core_attention import \
-    sparse_mla
+from vllm_jax.kernels.experimental.deepseek_v4.core_attention import sparse_mla
 
 
 def cdiv(a, b):

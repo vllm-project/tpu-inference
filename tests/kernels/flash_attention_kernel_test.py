@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 from absl.testing import absltest, parameterized
 
-from tpu_inference.kernels.flash_attention.kernel import (
+from vllm_jax.kernels.flash_attention.kernel import (  # yapf: disable
     BlockSizes, calculate_vmem_usage_bytes)
 
 jax.config.parse_flags_with_absl()

@@ -18,8 +18,8 @@ from unittest.mock import PropertyMock, patch
 import pytest
 import torch
 
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.vllm.custom_ops import fused_moe as fm
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.vllm.custom_ops import fused_moe as fm
 
 
 def _make_runner(*,

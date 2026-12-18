@@ -31,18 +31,16 @@ import torch
 from flax import nnx
 from jax.sharding import Mesh
 
-import tpu_inference.layers.jax.quantization.mxfp4 as mxfp4
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.common.process_weights.moe_weights import \
-    FusedMoEWeights
-from tpu_inference.layers.common.quant_methods import MXFP4
-from tpu_inference.layers.common.quantization import \
-    MXFP4_REQUANTIZED_BLOCK_SIZE
-from tpu_inference.layers.jax.linear import JaxEinsum
-from tpu_inference.layers.jax.moe.moe import JaxMoE, JaxRoutedExperts
-from tpu_inference.layers.jax.quantization import get_tpu_quantization_config
-from tpu_inference.layers.jax.quantization.mxfp4 import (Mxfp4Config,
-                                                         Mxfp4FusedMoEMethod)
+import vllm_jax.layers.jax.quantization.mxfp4 as mxfp4
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.common.process_weights.moe_weights import FusedMoEWeights
+from vllm_jax.layers.common.quant_methods import MXFP4
+from vllm_jax.layers.common.quantization import MXFP4_REQUANTIZED_BLOCK_SIZE
+from vllm_jax.layers.jax.linear import JaxEinsum
+from vllm_jax.layers.jax.moe.moe import JaxMoE, JaxRoutedExperts
+from vllm_jax.layers.jax.quantization import get_tpu_quantization_config
+from vllm_jax.layers.jax.quantization.mxfp4 import (Mxfp4Config,
+                                                    Mxfp4FusedMoEMethod)
 
 
 def _single_device_mesh():

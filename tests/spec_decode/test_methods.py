@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tpu_inference.spec_decode.methods import uses_eagle, uses_gemma4_mtp
+from vllm_jax.spec_decode.methods import uses_eagle, uses_gemma4_mtp
 
 
 def _spec_config(method, draft_model_type=None):

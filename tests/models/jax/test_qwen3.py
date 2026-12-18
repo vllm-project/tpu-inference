@@ -24,16 +24,15 @@ from transformers import AutoModelForCausalLM
 from vllm.config import ModelConfig, set_current_vllm_config
 from vllm.model_executor.model_loader import LoadConfig, get_model_loader
 
-from tpu_inference.distributed.jax_parallel_state import \
+from vllm_jax.distributed.jax_parallel_state import \
     init_pp_distributed_environment
-from tpu_inference.kernels.ragged_paged_attention.v3.kernel import \
+from vllm_jax.kernels.ragged_paged_attention.v3.kernel import \
     get_kv_cache_shape
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.layers.jax.quantization import get_tpu_quantization_config
-from tpu_inference.models.jax.qwen3 import Qwen3ForCausalLM
-from tpu_inference.models.jax.utils.qwix.qwix_utils import \
-    apply_qwix_quantization
-from tpu_inference.runner.kv_cache import create_kv_caches
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.layers.jax.quantization import get_tpu_quantization_config
+from vllm_jax.models.jax.qwen3 import Qwen3ForCausalLM
+from vllm_jax.models.jax.utils.qwix.qwix_utils import apply_qwix_quantization
+from vllm_jax.runner.kv_cache import create_kv_caches
 
 
 class MockVllmConfig:
@@ -100,7 +99,7 @@ def rng() -> PRNGKey:
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.models.jax.qwen3.get_pp_group",
+    with patch("vllm_jax.models.jax.qwen3.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -357,7 +356,7 @@ class TestQwen3ForCausalLM:
 
     def test_vocab_padding_for_sharding(self, rng, mesh):
         """Verify that embed_tokens shape is rounded up when tensor_parallel_size > 1."""
-        from tpu_inference.distributed.jax_parallel_state import \
+        from vllm_jax.distributed.jax_parallel_state import \
             init_pp_distributed_environment
 
         init_pp_distributed_environment(

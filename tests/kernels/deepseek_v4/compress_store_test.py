@@ -19,11 +19,11 @@ import numpy as np
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.experimental.deepseek_v4.compress_and_store import (
+from vllm_jax.kernels.experimental.deepseek_v4.compress_and_store import (
     compress_store_ref, config)
-from tpu_inference.kernels.experimental.deepseek_v4.compress_and_store import \
+from vllm_jax.kernels.experimental.deepseek_v4.compress_and_store import \
     kernel as compress_store
-from tpu_inference.kernels.experimental.deepseek_v4.compress_and_store import \
+from vllm_jax.kernels.experimental.deepseek_v4.compress_and_store import \
     project_and_save_state_ref as proj_and_save_state_ref
 
 

@@ -29,11 +29,11 @@ import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
-from tpu_inference.layers.vllm.process_weights.cleanup_sharding import (
+from vllm_jax.layers.vllm.process_weights.cleanup_sharding import (
     _extract_all_params_buffers,
     _replicate_fused_moe_hash_indices_tables_and_e_score_correction_bias)
 
-_REPLICATE = ("tpu_inference.layers.vllm.process_weights.cleanup_sharding."
+_REPLICATE = ("vllm_jax.layers.vllm.process_weights.cleanup_sharding."
               "_shard_tensor_to_tpu_replicated")
 
 

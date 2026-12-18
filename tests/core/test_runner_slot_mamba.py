@@ -28,12 +28,12 @@ from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig,
                                         MambaSpec)
 from vllm.v1.request import Request
 
-from tpu_inference.core import runner_slot_mamba
-from tpu_inference.core.mamba_prefix_caching import (mamba_manager_params,
-                                                     set_mamba_prefix_caching)
-from tpu_inference.core.runner_slot_mamba import (
+from vllm_jax.core import runner_slot_mamba
+from vllm_jax.core.mamba_prefix_caching import (mamba_manager_params,
+                                                set_mamba_prefix_caching)
+from vllm_jax.core.runner_slot_mamba import (
     RunnerSlotMambaManager, maybe_runner_slot_mamba_layer_config)
-from tpu_inference.platforms.tpu_platform import TpuPlatform
+from vllm_jax.platforms.tpu_platform import TpuPlatform
 
 # Qwen3.5-style layout: one attention group plus three GDN groups. With prefix
 # caching off vLLM sets the GDN block size to max_model_len, one block per

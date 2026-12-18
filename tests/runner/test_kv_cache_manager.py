@@ -38,15 +38,15 @@ from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig,
                                         MLAAttentionSpec)
 from vllm.v1.request import Request
 
-from tpu_inference import utils as common_utils
-from tpu_inference.core.mamba_prefix_caching import (
-    mamba_manager_params, mamba_prefix_caching_enabled,
-    set_mamba_prefix_caching)
-from tpu_inference.core.runner_slot_mamba import RunnerSlotMambaManager
-from tpu_inference.runner.input_batch import CachedRequestState
-from tpu_inference.runner.kv_cache import (_get_mamba_cache_allocator,
-                                           get_attention_page_size_bytes)
-from tpu_inference.runner.tpu_runner import TPUModelRunner
+from vllm_jax import utils as common_utils
+from vllm_jax.core.mamba_prefix_caching import (mamba_manager_params,
+                                                mamba_prefix_caching_enabled,
+                                                set_mamba_prefix_caching)
+from vllm_jax.core.runner_slot_mamba import RunnerSlotMambaManager
+from vllm_jax.runner.input_batch import CachedRequestState
+from vllm_jax.runner.kv_cache import (_get_mamba_cache_allocator,
+                                      get_attention_page_size_bytes)
+from vllm_jax.runner.tpu_runner import TPUModelRunner
 
 
 class TestKVCacheManager:
@@ -68,10 +68,10 @@ class TestKVCacheManager:
         with patch('jax.devices', return_value=self.mock_devices), \
              patch('jax.make_mesh', return_value=self.mock_mesh), \
              patch('jax.experimental.mesh_utils.create_device_mesh', return_value=self.mock_mesh), \
-             patch('tpu_inference.runner.tpu_runner.TPUModelRunner._create_new_model_mesh', return_value=self.mock_mesh), \
-             patch('tpu_inference.runner.tpu_runner.TPUModelRunner._init_mesh', return_value=self.mock_mesh), \
+             patch('vllm_jax.runner.tpu_runner.TPUModelRunner._create_new_model_mesh', return_value=self.mock_mesh), \
+             patch('vllm_jax.runner.tpu_runner.TPUModelRunner._init_mesh', return_value=self.mock_mesh), \
              patch('jax.random.key', return_value=self.mock_rng_key), \
-             patch('tpu_inference.runner.tpu_runner.get_model', return_value=MagicMock()):
+             patch('vllm_jax.runner.tpu_runner.get_model', return_value=MagicMock()):
 
             model_config = ModelConfig()
             cache_config = CacheConfig(
@@ -823,10 +823,10 @@ class TestKVCacheManager:
         def larger_page(*args, **kwargs):
             return get_attention_page_size_bytes(*args, **kwargs) + 1
 
-        with patch('tpu_inference.runner.kv_cache_manager.'
+        with patch('vllm_jax.runner.kv_cache_manager.'
                    'get_attention_page_size_bytes',
                    side_effect=larger_page), \
-             patch('tpu_inference.runner.kv_cache_manager.'
+             patch('vllm_jax.runner.kv_cache_manager.'
                    'create_kv_caches') as mock_create, \
              pytest.raises(RuntimeError, match="exceeds the bytes vLLM"):
             self.runner.initialize_kv_cache(kv_cache_config)
@@ -1309,7 +1309,7 @@ class TestKVCacheManager:
             assert isinstance(spec, MLAAttentionSpec)
             assert spec.num_kv_heads == 1
 
-    @patch('tpu_inference.models.common.kv_share.compute_mtp_kv_share_map')
+    @patch('vllm_jax.models.common.kv_share.compute_mtp_kv_share_map')
     def test_get_kv_cache_spec_with_gemma4_mtp(self, mock_compute_map):
         # tests we create kv cache spec for gemma4 mtp draft model (KV-sharing)
         self.runner.vllm_config.compilation_config.static_forward_context = {}
@@ -1458,7 +1458,7 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        with patch("tpu_inference.runner.kv_cache_manager.utils.hbm_usage_gb",
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_gb",
                    return_value=[(0, 0)]):
             self.runner.initialize_kv_cache(kv_cache_config)
 
@@ -1614,7 +1614,7 @@ class TestKVCacheManager:
         }
 
         with patch(
-                'tpu_inference.runner.kv_cache_manager.get_layers_from_vllm_config',
+                'vllm_jax.runner.kv_cache_manager.get_layers_from_vllm_config',
                 side_effect=get_layers_side_effect):
             layer_configs = self.runner.get_kv_cache_layer_configs()
 
@@ -1651,7 +1651,7 @@ class TestKVCacheManager:
         set_mamba_prefix_caching(self.runner.vllm_config.cache_config, False)
 
         with patch(
-                'tpu_inference.runner.kv_cache_manager.get_layers_from_vllm_config',
+                'vllm_jax.runner.kv_cache_manager.get_layers_from_vllm_config',
                 side_effect=get_layers_side_effect):
             layer_configs = self.runner.get_kv_cache_layer_configs()
 
@@ -1681,7 +1681,7 @@ class TestKVCacheManager:
             prefill_skip_draft_verification=False)
 
         with patch(
-                'tpu_inference.runner.kv_cache_manager.get_layers_from_vllm_config',
+                'vllm_jax.runner.kv_cache_manager.get_layers_from_vllm_config',
                 side_effect=lambda _, cls: {'layer.0': mock_gdn}
                 if MambaBase in cls else {}):
             cfg = self.runner.get_kv_cache_layer_configs()['layer.0']
@@ -1694,7 +1694,7 @@ class TestKVCacheManager:
             self):
         """initialize_kv_cache allocates physical rows while publishing
         physical - scratch to scheduler targets and wiring InputBatch scratch."""
-        from tpu_inference.core.hybrid_coordinator import get_mamba_num_blocks
+        from vllm_jax.core.hybrid_coordinator import get_mamba_num_blocks
         num_blocks, page_size_bytes = 120, 16 * 1024
         kv_cache_config = self._create_mamba_kv_cache_config(
             num_blocks, page_size_bytes, ['layer.0', 'layer.1'])
@@ -1711,9 +1711,8 @@ class TestKVCacheManager:
         with patch(
                 'dataclasses.replace',
                 return_value=MagicMock(page_size_bytes=page_size_bytes)
-        ), patch(
-                'tpu_inference.runner.input_batch.envs.USE_BATCHED_RPA_KERNEL',
-                True):
+        ), patch('vllm_jax.runner.input_batch.envs.USE_BATCHED_RPA_KERNEL',
+                 True):
             self.runner.initialize_kv_cache(kv_cache_config)
 
         expected_sched = num_blocks - self.runner.max_num_reqs * 4  # 56
@@ -1896,7 +1895,7 @@ class TestKVCacheManager:
             self.runner.vllm_config.sharding_config = MagicMock()
             self.runner.vllm_config.sharding_config.total_dp_size = 1
 
-        with patch('tpu_inference.runner.kv_cache_manager.logger.warning_once'
+        with patch('vllm_jax.runner.kv_cache_manager.logger.warning_once'
                    ) as mock_warning_once, patch(
                        'dataclasses.replace') as mock_replace:
             mock_replaced_spec = MagicMock()
@@ -1962,7 +1961,7 @@ class TestKVCacheManager:
         expected_uniform = expected_attn_page_size + expected_mamba_unpadded
 
         with patch(
-                'tpu_inference.runner.kv_cache_manager.get_layers_from_vllm_config',
+                'vllm_jax.runner.kv_cache_manager.get_layers_from_vllm_config',
                 return_value=layers):
             layer_configs = self.runner.get_kv_cache_layer_configs()
 
@@ -2031,7 +2030,7 @@ class TestKVCacheManager:
             layers
 
         with patch(
-                'tpu_inference.runner.kv_cache_manager.get_layers_from_vllm_config',
+                'vllm_jax.runner.kv_cache_manager.get_layers_from_vllm_config',
                 return_value=layers):
             layer_configs = self.runner.get_kv_cache_layer_configs()
 
@@ -2090,7 +2089,7 @@ class TestKVCacheManager:
                             model_cls,
                             *,
                             set_mamba_block_size=True):
-        from tpu_inference.models.common import model_loader
+        from vllm_jax.models.common import model_loader
         monkeypatch.setitem(model_loader._MODEL_REGISTRY,
                             self.runner.model_config.architecture, model_cls)
         if (set_mamba_block_size
@@ -2112,9 +2111,8 @@ class TestKVCacheManager:
     def _get_jax_layer_configs(self):
         self.runner.vllm_config.compilation_config.static_forward_context = {}
         # No real devices on CPU: skip compact-mamba pool sizing.
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                side_effect=RuntimeError("no TPU")):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   side_effect=RuntimeError("no TPU")):
             return self.runner.get_kv_cache_layer_configs()
 
     def _assert_jax_hybrid_layer_configs(self, layer_configs, expected_kinds):
@@ -2187,7 +2185,7 @@ class TestKVCacheManager:
                           "is_hybrid",
                           False,
                           create=True):
-            with patch("tpu_inference.core.hybrid_coordinator."
+            with patch("vllm_jax.core.hybrid_coordinator."
                        "install_hybrid_coordinator_hooks") as mock_install:
                 self._get_jax_layer_configs()
         mock_install.assert_called_once_with(self.runner.vllm_config)
@@ -2233,7 +2231,7 @@ class TestKVCacheManager:
         self._register_jax_model(monkeypatch, self._jax_hybrid_model_cls())
         sentinel = MagicMock()
         with patch(
-                "tpu_inference.runner.kv_cache_manager."
+                "vllm_jax.runner.kv_cache_manager."
                 "maybe_runner_slot_mamba_layer_config",
                 return_value=sentinel) as mock_runner_slot:
             layer_configs = self._get_jax_layer_configs()
@@ -2299,8 +2297,7 @@ class TestKVCacheManager:
         models (`linear_conv_kernel_dim` present) get `GDN_ATTN` and switch to
         `RunnerSlotMambaManager`, while non-GDN models keep `MAMBA2` and
         `MambaManager`."""
-        monkeypatch.setattr("tpu_inference.envs.SKIP_MAMBA_SCHEDULER_BLOCKS",
-                            True)
+        monkeypatch.setattr("vllm_jax.envs.SKIP_MAMBA_SCHEDULER_BLOCKS", True)
         set_mamba_prefix_caching(self.runner.cache_config, False)
         self.runner.cache_config.mamba_block_size = self.runner.max_model_len
         self._register_jax_model(monkeypatch, self._jax_hybrid_model_cls())
@@ -2353,7 +2350,7 @@ class TestKVCacheManager:
         expected = self.runner.get_kv_cache_layer_configs()
         expected_padded = self.runner.cache_config.mamba_page_size_padded
 
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         self.runner.kv_cache_manager = KVCacheManager(self.runner)
         model_cls = (type("PlainJaxModel", (), {}) if variant == "not_opted_in"
                      else self._jax_hybrid_model_cls(is_hybrid=False))
@@ -2406,7 +2403,7 @@ class TestKVCacheManager:
             self, monkeypatch):
         """The JAX and torchax paths share the page-size padding helper, so
         the same topology yields the same uniform page size."""
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         attn_page = 1024 * 1024
         jax_manager = KVCacheManager(self.runner)
         torchax_manager = KVCacheManager(self.runner)
@@ -2436,11 +2433,11 @@ class TestKVCacheManager:
             layers[f"full_attn.{i}"] = mock_attn
 
         with patch(
-                "tpu_inference.runner.kv_cache_manager."
+                "vllm_jax.runner.kv_cache_manager."
                 "get_attention_page_size_bytes",
                 return_value=attn_page), \
              patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                "vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
                 side_effect=RuntimeError("no TPU")):
             torchax_manager.update_mamba_page_size_padded(layers)
             torchax_uniform = torchax_manager._hybrid_uniform_page_size_bytes
@@ -2454,7 +2451,7 @@ class TestKVCacheManager:
     def test_jax_hybrid_helper_functions(self, monkeypatch):
         """Unit-test JAX hybrid helpers: registry lookup without import, PP
         slicing, validation errors, recurrent layer types, and mamba_type."""
-        from tpu_inference.runner.kv_cache_manager import (
+        from vllm_jax.runner.kv_cache_manager import (
             _MODEL_LOADER_MODULE, _get_jax_hybrid_layer_kinds,
             _get_jax_mamba_type, _get_jax_model_class,
             _hf_recurrent_layer_types)
@@ -2573,7 +2570,7 @@ class TestKVCacheManager:
         attention pool takes every byte that is left."""
         # Mamba prefix caching off (vLLM HEAD keys it on enable_prefix_caching).
         set_mamba_prefix_caching(self.runner.cache_config, False)
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         manager = KVCacheManager(self.runner)
         manager.use_mla = False  # divisor is computed from ATTN_DATA.
 
@@ -2589,9 +2586,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, avail_per_device)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, avail_per_device)] * 4):
             self._run_compact_mamba_override(manager,
                                              attn_page=attn_page,
                                              unpadded_mamba=unpadded_mamba)
@@ -2613,7 +2609,7 @@ class TestKVCacheManager:
         no `_mamba_num_blocks`, no `num_gpu_blocks_override` — so vLLM
         keeps its uniform sizing. The page-size padding done elsewhere
         still keeps per-layer block IDs in range."""
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
         manager._hybrid_uniform_page_size_bytes = 2**20
@@ -2622,9 +2618,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=256)
         self.runner.max_num_reqs = 256
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                side_effect=RuntimeError("no devices")):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   side_effect=RuntimeError("no devices")):
             self._run_compact_mamba_override(manager,
                                              attn_page=2**20,
                                              unpadded_mamba=4 * 2**20)
@@ -2639,7 +2634,7 @@ class TestKVCacheManager:
         would burn HBM on slots no request can reach."""
         # Mamba prefix caching off (vLLM HEAD keys it on enable_prefix_caching).
         set_mamba_prefix_caching(self.runner.cache_config, False)
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
         manager._hybrid_uniform_page_size_bytes = 2**20
@@ -2650,9 +2645,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=256)
         self.runner.max_num_reqs = 256
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, 304 * (2**30) // 4)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, 304 * (2**30) // 4)] * 4):
             self._run_compact_mamba_override(manager,
                                              attn_page=2**20,
                                              unpadded_mamba=4 * 2**20)
@@ -2664,7 +2658,7 @@ class TestKVCacheManager:
         """In align mode a request gets `DEFAULT_MAMBA_CACHE_MULTIPLIER`
         mamba blocks — one to generate from, the rest to checkpoint prefixes
         into — and the attention pool takes the remaining HBM."""
-        from tpu_inference.runner.kv_cache_manager import (
+        from vllm_jax.runner.kv_cache_manager import (
             DEFAULT_MAMBA_CACHE_MULTIPLIER, KVCacheManager)
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
@@ -2681,9 +2675,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, total_hbm // 4)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, total_hbm // 4)] * 4):
             self._run_compact_mamba_override(manager,
                                              attn_page=attn_page,
                                              unpadded_mamba=unpadded_mamba)
@@ -2701,7 +2694,7 @@ class TestKVCacheManager:
     def test_compact_mamba_override_align_mode_custom_multiplier(self):
         """`custom_mamba_cache_multiplier` replaces the default blocks per
         request."""
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
 
@@ -2720,9 +2713,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, total_hbm // 4)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, total_hbm // 4)] * 4):
             self._run_compact_mamba_override(manager,
                                              attn_page=attn_page,
                                              unpadded_mamba=unpadded_mamba)
@@ -2737,7 +2729,7 @@ class TestKVCacheManager:
         every request in the batch while the attention pool can only back a
         fraction of them, so mamba gives HBM back until both pools serve the
         same number of requests."""
-        from tpu_inference.runner.kv_cache_manager import (
+        from vllm_jax.runner.kv_cache_manager import (
             DEFAULT_MAMBA_CACHE_MULTIPLIER, KVCacheManager)
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
@@ -2756,9 +2748,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, total_hbm // 4)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, total_hbm // 4)] * 4):
             self._run_compact_mamba_override(manager,
                                              attn_page=attn_page,
                                              unpadded_mamba=unpadded_mamba)
@@ -2791,7 +2782,7 @@ class TestKVCacheManager:
         first and balances attention against scheduler-usable mamba blocks."""
         from types import SimpleNamespace
 
-        from tpu_inference.runner.kv_cache_manager import (
+        from vllm_jax.runner.kv_cache_manager import (
             DEFAULT_MAMBA_CACHE_MULTIPLIER, KVCacheManager)
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
@@ -2816,9 +2807,8 @@ class TestKVCacheManager:
             num_speculative_tokens=num_spec,
             prefill_skip_draft_verification=False)
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, total_hbm // 4)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, total_hbm // 4)] * 4):
             self._run_compact_mamba_override(manager,
                                              attn_page=attn_page,
                                              unpadded_mamba=unpadded_mamba)
@@ -2855,7 +2845,7 @@ class TestKVCacheManager:
         """
         import pytest
 
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
 
@@ -2871,9 +2861,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, total_hbm // 4)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, total_hbm // 4)] * 4):
             with pytest.raises(ValueError, match="Cannot fit both KV pools"):
                 self._run_compact_mamba_override(manager,
                                                  attn_page=2**20,
@@ -2883,7 +2872,7 @@ class TestKVCacheManager:
         """The re-split never takes mamba below what the active batch needs
         resident: `2 + num_spec` blocks per request in align mode, matching
         vLLM's own `MambaSpec.max_memory_usage_bytes` accounting."""
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
 
@@ -2902,9 +2891,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, total_hbm // 4)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, total_hbm // 4)] * 4):
             self._run_compact_mamba_override(manager,
                                              attn_page=attn_page,
                                              unpadded_mamba=unpadded_mamba)
@@ -2917,7 +2905,7 @@ class TestKVCacheManager:
             self):
         """With attention pinned, mamba takes whatever HBM is left over —
         the user's pin is not overridden."""
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
 
@@ -2937,9 +2925,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, total_hbm // 4)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, total_hbm // 4)] * 4):
             self._run_compact_mamba_override(manager,
                                              attn_page=attn_page,
                                              unpadded_mamba=unpadded_mamba)
@@ -2955,7 +2942,7 @@ class TestKVCacheManager:
         shrink around."""
         import pytest
 
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
         manager = KVCacheManager(self.runner)
         manager.use_mla = False
 
@@ -2971,9 +2958,8 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
 
-        with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",
-                return_value=[(0, avail_per_device)] * 4):
+        with patch("vllm_jax.runner.kv_cache_manager.utils.hbm_usage_bytes",
+                   return_value=[(0, avail_per_device)] * 4):
             with pytest.raises(ValueError, match="exceeds available HBM"):
                 self._run_compact_mamba_override(manager,
                                                  attn_page=attn_page,
@@ -2984,7 +2970,7 @@ class TestKVCacheManager:
         layers = {'layer.0': mock_attn}
         self.runner.vllm_config.compilation_config.static_forward_context = layers
 
-        with patch('tpu_inference.runner.kv_cache_manager.get_layers_from_vllm_config', return_value=layers), \
+        with patch('vllm_jax.runner.kv_cache_manager.get_layers_from_vllm_config', return_value=layers), \
              patch.object(self.runner.kv_cache_manager, 'update_mamba_page_size_padded') as mock_update:
             mock_update.assert_not_called()
 
@@ -3297,9 +3283,9 @@ class TestKVCacheManager:
         # The DSv4 path writes MLA_KV_PACKING_SIZE and MLA_TRANSPOSE_KV_CACHE
         # into os.environ, where every later MLA test in the process would read
         # them; patch.dict puts the environment back.
-        with patch.dict(os.environ), patch(
-                'tpu_inference.runner.kv_cache_manager.is_ds_v4',
-                return_value=True):
+        with patch.dict(
+                os.environ), patch('vllm_jax.runner.kv_cache_manager.is_ds_v4',
+                                   return_value=True):
             self.runner.initialize_kv_cache(kv_cache_config)
 
     def _assert_ds_v4_overlays(self, num_blocks):
@@ -3618,7 +3604,7 @@ class TestKVCacheManager:
         )
 
         with patch(
-                "tpu_inference.runner.kv_cache_manager.utils.get_mesh_shape_product",
+                "vllm_jax.runner.kv_cache_manager.utils.get_mesh_shape_product",
                 return_value=4):
             self.runner.kv_cache_manager.maybe_reinitialize_input_batch(
                 kv_cache_config)

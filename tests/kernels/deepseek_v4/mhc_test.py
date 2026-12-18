@@ -19,7 +19,7 @@ import torch
 import vllm.model_executor.kernels.mhc as mhc_kernels
 from absl.testing import absltest, parameterized
 
-from tpu_inference.kernels.experimental.deepseek_v4.mhc import utils
+from vllm_jax.kernels.experimental.deepseek_v4.mhc import utils
 
 HC_MULT = 4
 # Values from the official DeepSeek-V4 config.json: rms_norm_eps=1e-6,
@@ -307,8 +307,7 @@ class MhcPostPallasSmallShapeTest(parameterized.TestCase):
 
     @parameterized.product(num_tokens=[1, 17, 64, 200], hidden_size=[256])
     def test_matches_reference(self, num_tokens, hidden_size):
-        from tpu_inference.kernels.experimental.deepseek_v4.mhc import \
-            post_kernel
+        from vllm_jax.kernels.experimental.deepseek_v4.mhc import post_kernel
 
         rng = np.random.default_rng(7)
         args = _make_post_inputs(rng, num_tokens, hidden_size)
@@ -337,8 +336,7 @@ class MhcPostPallasTpuTest(parameterized.TestCase):
         token_block_size=[32, 64],
     )
     def test_matches_reference(self, num_tokens, token_block_size):
-        from tpu_inference.kernels.experimental.deepseek_v4.mhc import \
-            post_kernel
+        from vllm_jax.kernels.experimental.deepseek_v4.mhc import post_kernel
 
         rng = np.random.default_rng(8)
         args = _make_post_inputs(rng, num_tokens, 7168)
@@ -380,7 +378,7 @@ class MhcFusedPostPrePallasSmallShapeTest(parameterized.TestCase):
 
     @parameterized.product(num_tokens=[1, 17, 64, 200], hidden_size=[256])
     def test_matches_sequential_reference(self, num_tokens, hidden_size):
-        from tpu_inference.kernels.experimental.deepseek_v4.mhc import \
+        from vllm_jax.kernels.experimental.deepseek_v4.mhc import \
             fused_post_pre_kernel
 
         args = _fused_args(np.random.default_rng(9), num_tokens, hidden_size)
@@ -426,7 +424,7 @@ class MhcFusedPostPrePallasTpuTest(parameterized.TestCase):
         token_block_size=[32, 64],
     )
     def test_matches_sequential_reference(self, num_tokens, token_block_size):
-        from tpu_inference.kernels.experimental.deepseek_v4.mhc import \
+        from vllm_jax.kernels.experimental.deepseek_v4.mhc import \
             fused_post_pre_kernel
 
         args = _fused_args(np.random.default_rng(10), num_tokens, 7168)
@@ -456,8 +454,7 @@ class MhcPreMixesPallasSmallShapeTest(parameterized.TestCase):
 
     @parameterized.product(num_tokens=[1, 17, 64, 200], hidden_size=[256])
     def test_matches_reference(self, num_tokens, hidden_size):
-        from tpu_inference.kernels.experimental.deepseek_v4.mhc import \
-            pre_kernel
+        from vllm_jax.kernels.experimental.deepseek_v4.mhc import pre_kernel
 
         rng = np.random.default_rng(4)
         residual, fn, _, _ = _make_pre_inputs(rng, num_tokens, hidden_size)
@@ -497,8 +494,7 @@ class MhcPrePallasTpuTest(parameterized.TestCase):
         token_block_size=[64, 128],
     )
     def test_mixes_matches_reference(self, num_tokens, token_block_size):
-        from tpu_inference.kernels.experimental.deepseek_v4.mhc import \
-            pre_kernel
+        from vllm_jax.kernels.experimental.deepseek_v4.mhc import pre_kernel
 
         hidden_size = 7168  # DeepSeek-V4 shape; D = 28672
         rng = np.random.default_rng(5)
@@ -522,8 +518,7 @@ class MhcPrePallasTpuTest(parameterized.TestCase):
 
     @parameterized.product(num_tokens=[16, 128], sinkhorn_repeat=[1, 20])
     def test_full_op_matches_reference(self, num_tokens, sinkhorn_repeat):
-        from tpu_inference.kernels.experimental.deepseek_v4.mhc import \
-            pre_kernel
+        from vllm_jax.kernels.experimental.deepseek_v4.mhc import pre_kernel
 
         hidden_size = 7168
         rng = np.random.default_rng(6)

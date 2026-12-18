@@ -23,8 +23,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
-from tpu_inference.distributed import tpu_connector, tpu_connector_hma
-from tpu_inference.distributed.tpu_connector_stats import (
+from vllm_jax.distributed import tpu_connector, tpu_connector_hma
+from vllm_jax.distributed.tpu_connector_stats import (
     TpuKVConnectorPromMetrics, TpuKVConnectorStats)
 
 
@@ -42,8 +42,8 @@ class MockVllmConfig:
         self.parallel_config = MagicMock()
 
 
-@patch("tpu_inference.distributed.tpu_connector.TPUConnectorWorker")
-@patch("tpu_inference.distributed.tpu_connector.TPUConnectorScheduler")
+@patch("vllm_jax.distributed.tpu_connector.TPUConnectorWorker")
+@patch("vllm_jax.distributed.tpu_connector.TPUConnectorScheduler")
 class TestTPUConnector(unittest.TestCase):
 
     def setUp(self):
@@ -137,8 +137,8 @@ class TestTPUConnector(unittest.TestCase):
         self.assertEqual(connector.get_block_ids_with_load_errors(), set())
 
 
-@patch("tpu_inference.distributed.tpu_connector_hma.TPUConnectorHMAWorker")
-@patch("tpu_inference.distributed.tpu_connector_hma.TPUConnectorHMAScheduler")
+@patch("vllm_jax.distributed.tpu_connector_hma.TPUConnectorHMAWorker")
+@patch("vllm_jax.distributed.tpu_connector_hma.TPUConnectorHMAScheduler")
 class TestTPUConnectorHMA(unittest.TestCase):
 
     def setUp(self):
@@ -183,11 +183,10 @@ class TestTPUConnectorScheduler(unittest.TestCase):
         self.vllm_config.kv_transfer_config.is_kv_producer = False
 
         with patch(
-                "tpu_inference.distributed.tpu_connector.dist_utils.get_kv_ips",
+                "vllm_jax.distributed.tpu_connector.dist_utils.get_kv_ips",
                 return_value="1.1.1.1"
-        ), patch(
-                "tpu_inference.distributed.tpu_connector.dist_utils.get_kv_ports",
-                return_value=12345):
+        ), patch("vllm_jax.distributed.tpu_connector.dist_utils.get_kv_ports",
+                 return_value=12345):
             self.scheduler = tpu_connector.TPUConnectorScheduler(
                 self.vllm_config)
 
@@ -302,8 +301,7 @@ class TestTPUConnectorScheduler(unittest.TestCase):
         self.assertFalse(delay_free)
         self.assertIsNone(params)
 
-    @patch("tpu_inference.distributed.tpu_connector.get_uuid",
-           return_value=456)
+    @patch("vllm_jax.distributed.tpu_connector.get_uuid", return_value=456)
     def test_request_finished_producer_finished_by_length(self, mock_get_uuid):
         """Tests producer logic when a request finishes normally."""
         self.scheduler.is_producer = True
@@ -361,44 +359,38 @@ class TestTPUConnectorWorker(unittest.TestCase):
         self.vllm_config = MockVllmConfig()
         patchers = {
             "jax":
-            patch('tpu_inference.distributed.tpu_connector.jax'),
+            patch('vllm_jax.distributed.tpu_connector.jax'),
             "get_host_ip":
-            patch(
-                'tpu_inference.distributed.tpu_connector.dist_utils.get_host_ip',
-                return_value='127.0.0.1'),
+            patch('vllm_jax.distributed.tpu_connector.dist_utils.get_host_ip',
+                  return_value='127.0.0.1'),
             "get_kv_transfer_port":
             patch(
-                'tpu_inference.distributed.tpu_connector.dist_utils.get_kv_transfer_port',
+                'vllm_jax.distributed.tpu_connector.dist_utils.get_kv_transfer_port',
                 return_value=10000),
             "get_side_channel_port":
             patch(
-                'tpu_inference.distributed.tpu_connector.dist_utils.get_side_channel_port',
+                'vllm_jax.distributed.tpu_connector.dist_utils.get_side_channel_port',
                 return_value=20000),
             "start_transfer_server":
-            patch(
-                'tpu_inference.distributed.tpu_connector.start_transfer_server'
-            ),
+            patch('vllm_jax.distributed.tpu_connector.start_transfer_server'),
             "zmq":
-            patch('tpu_inference.distributed.tpu_connector.zmq'),
+            patch('vllm_jax.distributed.tpu_connector.zmq'),
             "threading":
-            patch('tpu_inference.distributed.tpu_connector.threading'),
+            patch('vllm_jax.distributed.tpu_connector.threading'),
             "ThreadPoolExecutor":
-            patch(
-                'tpu_inference.distributed.tpu_connector.ThreadPoolExecutor'),
+            patch('vllm_jax.distributed.tpu_connector.ThreadPoolExecutor'),
             "device_array":
-            patch('tpu_inference.distributed.tpu_connector.device_array'),
+            patch('vllm_jax.distributed.tpu_connector.device_array'),
             "select_from_kv_caches":
-            patch(
-                'tpu_inference.distributed.tpu_connector.select_from_kv_caches'
-            ),
+            patch('vllm_jax.distributed.tpu_connector.select_from_kv_caches'),
             "insert_kv_chunks":
-            patch('tpu_inference.distributed.tpu_connector.insert_kv_chunks'),
+            patch('vllm_jax.distributed.tpu_connector.insert_kv_chunks'),
             "time":
-            patch('tpu_inference.distributed.tpu_connector.time'),
+            patch('vllm_jax.distributed.tpu_connector.time'),
             "make_zmq_path":
-            patch('tpu_inference.distributed.tpu_connector.make_zmq_path'),
+            patch('vllm_jax.distributed.tpu_connector.make_zmq_path'),
             "make_zmq_socket":
-            patch('tpu_inference.distributed.tpu_connector.make_zmq_socket'),
+            patch('vllm_jax.distributed.tpu_connector.make_zmq_socket'),
         }
         self.all_mocks = {k: p.start() for k, p in patchers.items()}
         self.all_mocks["jax"].local_devices.return_value = [MagicMock()]
@@ -763,7 +755,7 @@ class TestTPUConnectorWorker(unittest.TestCase):
         worker.kv_transfer_server.await_pull.assert_not_called()
 
     @patch(
-        'tpu_inference.distributed.tpu_connector.dist_utils.get_p2p_wait_pull_timeout',
+        'vllm_jax.distributed.tpu_connector.dist_utils.get_p2p_wait_pull_timeout',
         return_value=180)
     def test_get_finished_purges_stale_early_notifications(self, _):
         """Unmatched notifications are dropped after the pull timeout."""
@@ -790,10 +782,10 @@ class TestTPUConnectorWorker(unittest.TestCase):
         return worker, load_meta
 
     @patch(
-        'tpu_inference.distributed.tpu_connector.dist_utils.get_p2p_wait_pull_timeout',
+        'vllm_jax.distributed.tpu_connector.dist_utils.get_p2p_wait_pull_timeout',
         return_value=180)
     @patch(
-        'tpu_inference.distributed.tpu_connector.dist_utils.get_enable_block_kv_transfer',
+        'vllm_jax.distributed.tpu_connector.dist_utils.get_enable_block_kv_transfer',
         return_value=True)
     def test_pull_kv_returns_kv_when_ready(self, *_):
         worker, load_meta = self._make_consumer_for_pull()
@@ -806,10 +798,10 @@ class TestTPUConnectorWorker(unittest.TestCase):
         self.assertEqual(worker._pull_kv("req1", conn, load_meta), [chunk])
 
     @patch(
-        'tpu_inference.distributed.tpu_connector.dist_utils.get_p2p_wait_pull_timeout',
+        'vllm_jax.distributed.tpu_connector.dist_utils.get_p2p_wait_pull_timeout',
         return_value=180)
     @patch(
-        'tpu_inference.distributed.tpu_connector.dist_utils.get_enable_block_kv_transfer',
+        'vllm_jax.distributed.tpu_connector.dist_utils.get_enable_block_kv_transfer',
         return_value=True)
     def test_pull_kv_returns_none_on_timeout(self, *_):
         """A pull whose KV never arrives must not hand back unready arrays."""
@@ -899,13 +891,13 @@ class TestTPUConnectorWorker(unittest.TestCase):
 
 class TestTPUConnectorUtils(unittest.TestCase):
 
-    @patch("tpu_inference.distributed.tpu_connector.multi_layer_copy")
+    @patch("vllm_jax.distributed.tpu_connector.multi_layer_copy")
     def test_insert_kv_chunks_unmocked_contiguous(self, mock_multi_layer_copy):
         """
         Tests that insert_kv_chunks groups contiguous block numbers into a single
         chunk when calling multi_layer_copy.
         """
-        from tpu_inference.distributed.tpu_connector import insert_kv_chunks
+        from vllm_jax.distributed.tpu_connector import insert_kv_chunks
 
         # We need mock arrays that have .shape attribute
         y_slice = MagicMock()

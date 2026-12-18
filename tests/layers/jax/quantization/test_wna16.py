@@ -30,17 +30,16 @@ import torch
 from flax import nnx
 from jax.sharding import Mesh
 
-from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
-from tpu_inference.layers.jax.linear import (JaxLinear,
-                                             JaxMergedColumnParallelLinear)
-from tpu_inference.layers.jax.moe.moe import JaxMoE
-from tpu_inference.layers.jax.quantization import wna16
-from tpu_inference.layers.jax.quantization.compressed_tensors import \
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES
+from vllm_jax.layers.jax.linear import JaxLinear, JaxMergedColumnParallelLinear
+from vllm_jax.layers.jax.moe.moe import JaxMoE
+from vllm_jax.layers.jax.quantization import wna16
+from vllm_jax.layers.jax.quantization.compressed_tensors import \
     CompressedTensorsConfig
-from tpu_inference.layers.jax.quantization.unquantized import \
+from vllm_jax.layers.jax.quantization.unquantized import \
     UnquantizedLinearMethod
-from tpu_inference.layers.jax.quantization.wna16 import (
-    WNA16LinearMethod, WNA16MergedLinearMethod)
+from vllm_jax.layers.jax.quantization.wna16 import (WNA16LinearMethod,
+                                                    WNA16MergedLinearMethod)
 
 GROUP_SIZE = 32
 

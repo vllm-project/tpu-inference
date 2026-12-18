@@ -14,9 +14,9 @@
 # limitations under the License.
 #
 # ------------------------------------------------------
-# Build the vllm-jax-core release wheel (shipping tpu_inference and the
-# vllm_jax singleton compatibility alias) plus the transitional empty
-# tpu-inference meta-wheel.
+# Build the vllm-jax-core release wheel (shipping vllm_jax and the one-file
+# tpu_inference package that forwards the former name to it) plus the
+# transitional empty tpu-inference meta-wheel.
 #
 # Version (resolved by release_version in .buildkite/release/lib.sh):
 #   - Set once by preflight.sh in Buildkite meta-data (release-version), or
@@ -99,7 +99,7 @@ WHEEL="${CORE_WHEELS[0]}"
 # The file name must carry exactly the release version; anything else (e.g.
 # 0.0.0) means VLLM_VERSION_OVERRIDE did not take effect.
 "$PY" "$WHEEL_UTILS" verify_built_wheel "$WHEEL" "$VERSION"
-# Ensure both the canonical package and compatibility alias are shipped.
+# Ensure both the package and the forwarder of its former name are shipped.
 "$PY" - "$WHEEL" <<'EOF'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as zf:

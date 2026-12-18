@@ -21,17 +21,15 @@ import numpy as np
 
 # Adjust the import path to match your project structure
 # yapf: disable
-from tpu_inference import envs
-from tpu_inference.layers.common import fused_moe_gmm
-from tpu_inference.layers.common.fused_moe_gmm import (moe_gmm_local,
-                                                       valid_rows_mask)
-from tpu_inference.layers.jax.moe.utils import (MoEBackend,
-                                                get_all_to_all_params_fn,
-                                                global_permute_fn, gmm_fn,
-                                                local_permute_fn,
-                                                select_moe_backend,
-                                                sort_activations_fn,
-                                                unpermute_fn)
+from vllm_jax import envs
+from vllm_jax.layers.common import fused_moe_gmm
+from vllm_jax.layers.common.fused_moe_gmm import moe_gmm_local, valid_rows_mask
+from vllm_jax.layers.jax.moe.utils import (MoEBackend,
+                                           get_all_to_all_params_fn,
+                                           global_permute_fn, gmm_fn,
+                                           local_permute_fn,
+                                           select_moe_backend,
+                                           sort_activations_fn, unpermute_fn)
 
 # yapf: enable
 
@@ -165,9 +163,9 @@ class TestMoEUtils(unittest.TestCase):
         # RECV_SIZE: I am Shard 0. I receive column 0: [10, 30]
         self.assertTrue(jnp.array_equal(recv_sizes, jnp.array([10, 30])))
 
-    @mock.patch('tpu_inference.layers.jax.moe.utils.megablox_gmm')
+    @mock.patch('vllm_jax.layers.jax.moe.utils.megablox_gmm')
     @mock.patch(
-        'tpu_inference.layers.jax.moe.utils.round_up_to_multiple_of_128_within_limit'
+        'vllm_jax.layers.jax.moe.utils.round_up_to_multiple_of_128_within_limit'
     )
     def test_gmm_fn_megablox(self, mock_round, mock_megablox):
         """Test GMM function calls MegaBlocks correctly."""
@@ -189,9 +187,9 @@ class TestMoEUtils(unittest.TestCase):
 
         mock_megablox.assert_called_once()
 
-    @mock.patch('tpu_inference.layers.jax.moe.utils.megablox_gmm')
+    @mock.patch('vllm_jax.layers.jax.moe.utils.megablox_gmm')
     @mock.patch(
-        'tpu_inference.layers.jax.moe.utils.round_up_to_multiple_of_128_within_limit'
+        'vllm_jax.layers.jax.moe.utils.round_up_to_multiple_of_128_within_limit'
     )
     def test_gmm_fn_megablox_quantized(self, mock_round, mock_megablox):
         """Test GMM function calls MegaBlocks correctly."""

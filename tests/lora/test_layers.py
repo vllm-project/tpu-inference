@@ -43,11 +43,10 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
 from tests.layers.common import utils as test_utils
-from tpu_inference.layers.vllm.process_weights.cleanup_sharding import \
+from vllm_jax.layers.vllm.process_weights.cleanup_sharding import \
     _shard_module_to_tpu
-from tpu_inference.layers.vllm.quantization.configs import \
-    VllmQuantLinearConfig
-from tpu_inference.layers.vllm.quantization.unquantized import \
+from vllm_jax.layers.vllm.quantization.configs import VllmQuantLinearConfig
+from vllm_jax.layers.vllm.quantization.unquantized import \
     VllmUnquantizedLinearMethod
 
 from .utils import DummyLoRAManager
@@ -68,7 +67,7 @@ STAGES = [True, False]
 
 
 def check_punica_wrapper(punica_wrapper) -> bool:
-    from tpu_inference.lora.torch_punica_tpu import PunicaWrapperTPU
+    from vllm_jax.lora.torch_punica_tpu import PunicaWrapperTPU
     return type(punica_wrapper) is PunicaWrapperTPU
 
 

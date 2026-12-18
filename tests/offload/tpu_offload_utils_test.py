@@ -19,11 +19,11 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec
 
-from tpu_inference.offload.utils import (pre_update_kv_caches,
-                                         pure_jax_stack_kv_cache_cross_layers,
-                                         pure_jax_update_kv_caches_one,
-                                         stack_kv_cache_cross_layers,
-                                         update_kv_caches)
+from vllm_jax.offload.utils import (pre_update_kv_caches,
+                                    pure_jax_stack_kv_cache_cross_layers,
+                                    pure_jax_update_kv_caches_one,
+                                    stack_kv_cache_cross_layers,
+                                    update_kv_caches)
 
 
 class TestTPUOffloadUtilsFn(unittest.TestCase):

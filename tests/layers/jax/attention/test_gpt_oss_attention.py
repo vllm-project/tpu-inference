@@ -21,10 +21,9 @@ import numpy as np
 from flax import nnx
 from jax.sharding import Mesh
 
-from tpu_inference.layers.common.attention_interface import get_kv_cache_shape
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.layers.jax.attention.gpt_oss_attention import \
-    GptOssAttention
+from vllm_jax.layers.common.attention_interface import get_kv_cache_shape
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.layers.jax.attention.gpt_oss_attention import GptOssAttention
 
 
 class TestGptOssAttention(unittest.TestCase):
@@ -42,7 +41,7 @@ class TestGptOssAttention(unittest.TestCase):
         )
 
     @patch(
-        "tpu_inference.layers.jax.attention.gpt_oss_attention.ragged_paged_attention_hd64"
+        "vllm_jax.layers.jax.attention.gpt_oss_attention.ragged_paged_attention_hd64"
     )
     def test_sinks_cast_to_float32(self, mock_kernel):
         """Verify that sinks array is cast to float32 when calling attention."""

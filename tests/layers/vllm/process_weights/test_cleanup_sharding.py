@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from tpu_inference.layers.vllm.process_weights.cleanup_sharding import \
+from vllm_jax.layers.vllm.process_weights.cleanup_sharding import \
     shard_model_to_tpu
 
 
@@ -35,23 +35,23 @@ def test_shard_model_to_tpu_simplification():
     # Mock jax device calls to prevent TPU multi-host initialization hangs
     with (
             patch(
-                "tpu_inference.layers.vllm.process_weights.cleanup_sharding.jax.devices"
+                "vllm_jax.layers.vllm.process_weights.cleanup_sharding.jax.devices"
             ) as mock_jax_devices,
             patch(
-                "tpu_inference.layers.vllm.process_weights.cleanup_sharding.jax.default_device"
+                "vllm_jax.layers.vllm.process_weights.cleanup_sharding.jax.default_device"
             ),
     ):
         mock_jax_devices.return_value = ["mock_cpu_device"]
 
         # Mock the internal functions that do the actual sharding/device checks
         with patch(
-                "tpu_inference.layers.vllm.process_weights.cleanup_sharding._shard_module_to_tpu"
+                "vllm_jax.layers.vllm.process_weights.cleanup_sharding._shard_module_to_tpu"
         ) as mock_shard_module:
             with patch(
-                    "tpu_inference.layers.vllm.process_weights.cleanup_sharding._tensor_is_in_cpu"
+                    "vllm_jax.layers.vllm.process_weights.cleanup_sharding._tensor_is_in_cpu"
             ) as mock_is_cpu:
                 with patch(
-                        "tpu_inference.layers.vllm.process_weights.cleanup_sharding._shard_tensor_to_tpu_replicated"
+                        "vllm_jax.layers.vllm.process_weights.cleanup_sharding._shard_tensor_to_tpu_replicated"
                 ) as mock_shard_replicated:
                     # Pretend the parameter is on CPU (needs sharding) but buffer is not
                     def mock_is_in_cpu_side_effect(tensor):
