@@ -242,6 +242,10 @@ class TpuPlatform(Platform):
         "TPU_POOLING_FAST_PATH",
         "JINA_BERT_DEVICE_POOLING",
         "JINA_BERT_FUSED_POOLING",
+        "USE_JINA_BERT_MEGAKERNEL",
+        "JINA_BERT_MEGAKERNEL_PRECISION",
+        "JINA_BERT_MEGAKERNEL_VERSION",
+        "JINA_BERT_MEGAKERNEL_CHUNKING",
     ]
 
     @classmethod

@@ -77,11 +77,32 @@ calibration, non-`PoolerClassify` activations such as multi-label or
 regression, other pooling tasks) use vLLM's CPU classify pooler with the
 same head.
 
-## Long context and the token budget
+For scores that match a PyTorch float32 reference to about `1e-6` (useful
+when scores sit close to a decision threshold), set
+`JINA_BERT_MEGAKERNEL_PRECISION=highest` and keep `--max-model-len <= 2048`,
+so that every step (single-call or chunked) runs the megakernel at full
+float32 precision (see the next section).
 
-The encoder runs layer by layer with XLA matmuls and the encoder
-flash-attention kernel with in-kernel ALiBi and SMEM KV block skipping (see
-[the design notes](../developers_guide/encoder_alibi_kernel.md)).
+## Long context, chunking, and the token budget
+
+The encoder runs as one Pallas megakernel for every step of at most 2048
+tokens (`MAX_TOKENS_PER_CALL = 2048`). For longer multi-request steps (for
+example, `--max-num-batched-tokens 16384` with `--max-model-len 2048`):
+
+- When every individual request in the step is at most 2048 tokens and
+  `JINA_BERT_MEGAKERNEL_CHUNKING=1` (default), `JinaBertEncoder` partitions
+  the step on request boundaries into contiguous chunks of at most 2048
+  tokens (`tpu_inference/kernels/jina_bert_megakernel/chunked.py`) and runs
+  the single-call megakernel once per active chunk in a single device loop
+  without scatter/gather.
+- When `--max-model-len <= 2048`, steps over 2048 tokens take the chunked
+  megakernel path statically. When `--max-model-len > 2048` (e.g. the default
+  8192-token context), steps over 2048 tokens dispatch via `lax.cond`: steps
+  whose requests are each `<= 2048` tokens run the chunked megakernel, while
+  steps containing a request longer than 2048 tokens fall back to the
+  per-layer XLA path (XLA matmuls and the encoder flash-attention kernel with
+  in-kernel ALiBi and SMEM KV block skipping, see
+  [the design notes](../developers_guide/encoder_alibi_kernel.md)).
 
 `--max-num-batched-tokens` is the token budget of one step. Encoders cannot
 split a prompt across steps, so it must be at least `max_model_len` (vLLM
@@ -90,16 +111,23 @@ precompiles. Raising `--max-num-batched-tokens` (e.g. `16384` or `32768`)
 lets several long prompts share one step; pair it with `--api-server-count 4`
 to `6` and `pip install orjson` so HTTP tokenization and JSON response
 serialization do not bottleneck the single API server before steps fill up.
+The per-layer path uses XLA's default matmul precision (bf16 MXU passes,
+float32 accumulation, like the megakernel's `default` precision);
+`JINA_BERT_MEGAKERNEL_PRECISION=highest` only applies to megakernel steps.
 
 ## Configuration
 
 Every speed-up has a switch; unset means the default.
 
-| Environment variable       | Default | Other values                                                                                      |
-| -------------------------- | ------- | ------------------------------------------------------------------------------------------------- |
-| `JINA_BERT_DEVICE_POOLING` | `1`     | `0`: copy the step's hidden states to the host and pool (and classify) with vLLM's CPU pooler     |
-| `JINA_BERT_FUSED_POOLING`  | `1`     | `0`: run device pooling as a separate dispatch after the forward pass                             |
-| `TPU_POOLING_FAST_PATH`    | `1`     | `0`: build sampling metadata every step and run vLLM's CPU pooler under torchax's dispatch modes  |
+| Environment variable             | Default   | Other values                                                                                       |
+| -------------------------------- | --------- | -------------------------------------------------------------------------------------------------- |
+| `USE_JINA_BERT_MEGAKERNEL`       | `1`       | `0`: per-layer path for every step                                                                 |
+| `JINA_BERT_MEGAKERNEL_PRECISION` | `default` | `highest`: full-fp32 matmuls (default: bf16 MXU operands, fp32 accumulation, as the per-layer path) |
+| `JINA_BERT_MEGAKERNEL_VERSION`   | `v2`      | `v1`: the first megakernel                                                                         |
+| `JINA_BERT_MEGAKERNEL_CHUNKING`  | `1`       | `0`: run steps over 2048 tokens on the per-layer XLA path instead of chunked megakernel calls      |
+| `JINA_BERT_DEVICE_POOLING`       | `1`       | `0`: copy the step's hidden states to the host and pool (and classify) with vLLM's CPU pooler     |
+| `JINA_BERT_FUSED_POOLING`        | `1`       | `0`: run device pooling as a separate dispatch after the forward pass                              |
+| `TPU_POOLING_FAST_PATH`          | `1`       | `0`: build sampling metadata every step and run vLLM's CPU pooler under torchax's dispatch modes  |
 
 With device pooling, per-request mean pooling (and the L2 normalization of
 embeddings) runs on the TPU and only `[num_requests, hidden]` is copied to
@@ -114,7 +142,9 @@ per step).
 
 ```bash
 pytest tests/kernels/encoder_alibi_kernel_test.py -v          # ALiBi flash attention vs a dense reference
+pytest tests/kernels/jina_bert_megakernel_test.py -v -rs       # megakernel vs a dense reference
 pytest tests/models/jax/test_jina_bert.py -v -rs               # parity vs the official ONNX export
+pytest tests/models/jax/test_jina_bert_megakernel.py -v -rs -s # megakernel vs the per-layer path
 pytest tests/e2e/test_jina_embeddings.py -v -rs                # engine: embeddings and classification
 pytest tests/models/common/test_pooling.py tests/models/common/test_pooling_classify.py \
   tests/models/vllm/test_jina_bert_compat.py tests/test_envs.py  # no TPU needed
@@ -122,12 +152,39 @@ pytest tests/models/common/test_pooling.py tests/models/common/test_pooling_clas
 
 The parity test compares per-token hidden states and mean-pooled embeddings
 with the model repo's official ONNX export (same weights, float32) and
-requires cosine similarity above 0.999.
+requires cosine similarity above 0.999. The megakernel tests compare both
+kernel versions at both matmul precisions with the per-layer path and a
+dense reference (see the kernel README).
+
+## Measure
+
+With vLLM stopped (the script needs the chip), from the repo root:
+
+```bash
+python scripts/benchmarking/jina/measure_jina_forward.py --output /tmp/after.json
+```
+
+It times the jitted forward pass (embeddings and encoder) on the real
+checkpoint for 1x1024, 2x1024 packed and 1x2048 tokens: the megakernel (each
+kernel version) and the per-layer path, at both matmul precisions, and for
+the default megakernel the forward pass plus host copy and vLLM's embed
+pooler for each pooling path. The JSON has the median, p90, mean and min in
+ms. Useful flags: `--cases 1x2048`, `--precisions default`,
+`--paths megakernel`, `--versions v2`, `--no-pooling`, `--runs 500` and
+`--trace-dir /tmp/jina-forward-trace` (a `jax.profiler` trace).
+
+For a device trace of a live server, start it with
+`--profiler-config '{"profiler": "torch", "torch_profiler_dir": "/tmp/jina-trace", "ignore_frontend": true}'`,
+put it under load, and bracket a few seconds with
+`curl -X POST localhost:8000/start_profile` and
+`curl -X POST localhost:8000/stop_profile`. Open the trace with xprof or
+TensorBoard; see [Profiling](../developers_guide/profiling.md).
 
 ## Known limitations
 
-- Device pooling runs on a single chip (TP=1). Larger meshes use vLLM's CPU
-  pooler.
-- `bf16` accuracy has not been validated against the float32 baseline.
+- The megakernel and device pooling run on a single chip (TP=1). Larger
+  meshes use the per-layer path and vLLM's CPU pooler.
+- The megakernel is float32-only; other dtypes use the per-layer path, and
+  bf16 accuracy has not been validated against the float32 baseline.
 - The runner still allocates a KV cache for this encoder-only model, which
   it never uses.

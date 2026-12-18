@@ -30,14 +30,23 @@ Module attribute names deliberately mirror the HF checkpoint tensor names
 `encoder.layer.N.attention.self.query.weight`, `...mlp.gated_layers.weight`,
 etc.) so that `JaxAutoWeightsLoader` matches them without a rename table.
 
-The encoder runs layer by layer with XLA matmuls and the encoder
-flash-attention kernel (`encoder_only_attention`, which computes the
-symmetric ALiBi bias in-kernel).
+By default the whole encoder stack runs as one Pallas TPU megakernel
+(`tpu_inference/kernels/jina_bert_megakernel`, see its README for the design
+and matmul precision) for every step of at most `MAX_TOKENS` (2048) tokens.
+Longer multi-request steps whose individual requests are each at most
+`MAX_TOKENS` tokens run via contiguous Next-Fit chunked megakernel calls
+(controlled by `JINA_BERT_MEGAKERNEL_CHUNKING=1`). Steps containing a single
+request longer than `MAX_TOKENS` tokens, steps with chunking disabled, and
+every step with `USE_JINA_BERT_MEGAKERNEL=0` run the per-layer XLA path (XLA
+matmuls and the encoder flash-attention kernel, which computes the ALiBi bias
+in-kernel). The per-layer path is also used wherever the megakernel does not
+apply (more than one device, a non-float32 dtype, other head/MLP geometries,
+or models too large for its VMEM budget).
 """
 
 import functools
 import math
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -45,7 +54,12 @@ from flax import nnx
 from jax.sharding import Mesh
 from vllm.config import VllmConfig
 
-from tpu_inference import utils
+from tpu_inference import envs, utils
+from tpu_inference.kernels.jina_bert_megakernel import (
+    MAX_TOKENS, JinaBertPackedWeights, clip_seq_lens,
+    jina_bert_encoder_megakernel, jina_bert_encoder_megakernel_chunked,
+    pack_jina_bert_weights, unsupported_geometry_reason,
+    unsupported_vmem_reason)
 from tpu_inference.layers.common.attention_interface import \
     encoder_only_attention
 from tpu_inference.layers.common.attention_metadata import AttentionMetadata
@@ -53,10 +67,13 @@ from tpu_inference.layers.jax import JaxModule, JaxModuleList
 from tpu_inference.layers.jax.embed import JaxEmbed
 from tpu_inference.layers.jax.linear import JaxEinsum, JaxLinear
 from tpu_inference.layers.jax.norm import JaxLayerNorm
+from tpu_inference.logger import init_logger
 from tpu_inference.models.jax.jax_intermediate_tensor import \
     JaxIntermediateTensors
 from tpu_inference.models.jax.utils.weight_utils import (
     LoadableWithIterator, load_nnx_param_from_reshaped_torch)
+
+logger = init_logger(__name__)
 
 init_fn = nnx.initializers.uniform()
 
@@ -323,11 +340,78 @@ class JinaBertLayer(JaxModule):
         return self.mlp(x)
 
 
-class JinaBertEncoder(JaxModule):
-    """The encoder layer stack (XLA + encoder flash-attention with ALiBi)."""
+class JinaBertMegakernelWeight(nnx.Variable):
+    """Derived, re-laid-out encoder weights consumed by the megakernel.
 
-    def __init__(self, config, dtype: jnp.dtype, rng: nnx.Rngs, mesh: Mesh,
-                 prefix: str):
+    Built from the loaded params by `JinaBertEncoder.pack_megakernel_weights`.
+    Deliberately not an `nnx.Param`: it is not a checkpoint tensor, and
+    checkpoint loaders (and vLLM's "weights not initialized from checkpoint"
+    check) only look at `nnx.Param`s.
+    """
+
+
+def _megakernel_unsupported_reason(
+        config,
+        dtype: Any,
+        mesh: Mesh,
+        precision: str,
+        version: Optional[str] = None,
+        max_tokens: int = MAX_TOKENS) -> Optional[str]:
+    """Why the encoder megakernel can't serve this model (None if it can)."""
+    if mesh.size != 1:
+        return (f"it runs on a single chip (TP=1) but the mesh has "
+                f"{mesh.size} devices")
+    if utils.to_jax_dtype(dtype) != jnp.float32:
+        return (f"it is float32-only but the model dtype is "
+                f"{utils.to_jax_dtype(dtype)}")
+    head_dim = config.hidden_size // config.num_attention_heads
+    if utils.get_padded_head_dim(head_dim) != head_dim:
+        return f"head_dim={head_dim} is padded to a different size"
+    reason = unsupported_geometry_reason(
+        hidden_size=config.hidden_size,
+        num_heads=config.num_attention_heads,
+        intermediate_size=config.intermediate_size)
+    if reason is not None:
+        return reason
+    # VMEM use grows with the step size: check the largest chunk accepted.
+    return unsupported_vmem_reason(max_tokens,
+                                   hidden_size=config.hidden_size,
+                                   num_heads=config.num_attention_heads,
+                                   intermediate_size=config.intermediate_size,
+                                   num_layers=config.num_hidden_layers,
+                                   precision=precision,
+                                   version=version)
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+class JinaBertEncoder(JaxModule):
+    """The encoder layer stack.
+
+    Runs as a single Pallas megakernel covering every layer (default) for
+    steps of at most `MAX_TOKENS` tokens, as contiguous Next-Fit chunks of at
+    most `MAX_TOKENS` tokens for longer multi-request steps when
+    `JINA_BERT_MEGAKERNEL_CHUNKING=1` (statically when
+    `max_model_len <= MAX_TOKENS`, or via a `lax.cond` guard on per-request
+    lengths otherwise), and layer by layer with XLA + the encoder
+    flash-attention kernel when a request exceeds `MAX_TOKENS`, chunking is
+    disabled, `USE_JINA_BERT_MEGAKERNEL=0`, or the megakernel does not apply.
+    Both paths use the same per-layer params; the megakernel additionally uses
+    a packed copy built after loading (`pack_megakernel_weights`).
+    """
+
+    def __init__(self,
+                 config,
+                 dtype: jnp.dtype,
+                 rng: nnx.Rngs,
+                 mesh: Mesh,
+                 prefix: str,
+                 max_num_batched_tokens: Optional[int] = None,
+                 max_model_len: Optional[int] = None):
         # nnx.List container: Flax >= 0.12 rejects plain Python lists of
         # modules as pytree attributes.
         self.layer = JaxModuleList([
@@ -338,12 +422,196 @@ class JinaBertEncoder(JaxModule):
                           prefix=f"{prefix}.layer.{i}")
             for i in range(config.num_hidden_layers)
         ])
+        self.mesh = mesh
+        self.alibi_slopes = tuple(get_alibi_slopes(config.num_attention_heads))
+        self.layer_norm_eps = float(config.layer_norm_eps)
+        self.max_model_len = _positive_int(max_model_len)
+        self.megakernel_precision = envs.JINA_BERT_MEGAKERNEL_PRECISION
+        self.megakernel_version = envs.JINA_BERT_MEGAKERNEL_VERSION
+        self.megakernel_chunking = bool(envs.JINA_BERT_MEGAKERNEL_CHUNKING)
+        self.use_megakernel = False
+        if envs.USE_JINA_BERT_MEGAKERNEL:
+            self._configure_megakernel(config, dtype, mesh,
+                                       _positive_int(max_num_batched_tokens))
+
+    def _configure_megakernel(
+        self,
+        config,
+        dtype: jnp.dtype,
+        mesh: Mesh,
+        max_num_batched_tokens: Optional[int],
+    ) -> None:
+        check_tokens = (min(MAX_TOKENS, max_num_batched_tokens)
+                        if max_num_batched_tokens is not None else MAX_TOKENS)
+        reason = _megakernel_unsupported_reason(config,
+                                                dtype,
+                                                mesh,
+                                                self.megakernel_precision,
+                                                self.megakernel_version,
+                                                max_tokens=check_tokens)
+        if reason is not None and self.megakernel_version != "v1":
+            # E.g. v2's buffers don't fit VMEM: v1's may.
+            v1_reason = _megakernel_unsupported_reason(
+                config,
+                dtype,
+                mesh,
+                self.megakernel_precision,
+                "v1",
+                max_tokens=check_tokens)
+            if v1_reason is None:
+                logger.warning_once(
+                    "JinaBert encoder megakernel "
+                    f"{self.megakernel_version} not used: {reason}. "
+                    "Using megakernel v1.")
+                self.megakernel_version = "v1"
+                reason = None
+        if reason is not None:
+            logger.warning_once(
+                f"JinaBert encoder megakernel not used: {reason}. "
+                "Falling back to the per-layer XLA path.")
+            return
+
+        self.use_megakernel = True
+        logger.info_once(
+            "JinaBert encoder: using the Pallas megakernel (matmul "
+            f"precision={self.megakernel_precision!r}, kernel "
+            f"version={self.megakernel_version!r}).")
+        if (max_num_batched_tokens is not None
+                and max_num_batched_tokens > MAX_TOKENS):
+            self._log_batched_tokens_mode(max_num_batched_tokens)
+
+    def _log_batched_tokens_mode(self, max_num_batched_tokens: int) -> None:
+        if not self.megakernel_chunking:
+            logger.info_once(
+                "JinaBert encoder: max_num_batched_tokens="
+                f"{max_num_batched_tokens} with "
+                "JINA_BERT_MEGAKERNEL_CHUNKING=0; steps over "
+                f"{MAX_TOKENS} tokens use the per-layer XLA path.")
+        elif (self.max_model_len is not None
+              and self.max_model_len <= MAX_TOKENS):
+            logger.info_once(
+                "JinaBert encoder: max_num_batched_tokens="
+                f"{max_num_batched_tokens} with max_model_len="
+                f"{self.max_model_len} <= {MAX_TOKENS}; steps over "
+                f"{MAX_TOKENS} tokens run via chunked megakernel "
+                f"({MAX_TOKENS}-token chunks).")
+        else:
+            logger.info_once(
+                "JinaBert encoder: max_num_batched_tokens="
+                f"{max_num_batched_tokens} exceeds the megakernel's "
+                f"{MAX_TOKENS}-token chunk size; steps with all requests <= "
+                f"{MAX_TOKENS} tokens run via chunked megakernel, steps with "
+                "a longer request use the per-layer XLA path.")
 
     def __call__(self, x: jax.Array,
                  attention_metadata: AttentionMetadata) -> jax.Array:
+
+        def _run_xla(x_in: jax.Array) -> jax.Array:
+            for layer in self.layer:
+                x_in = layer(x_in, attention_metadata)
+            return x_in
+
+        if not self.use_megakernel:
+            return _run_xla(x)
+
+        # x.shape[0] is the (static) padded token count of the step.
+        num_tokens = x.shape[0]
+        if num_tokens <= MAX_TOKENS:
+            return jina_bert_encoder_megakernel(
+                x,
+                attention_metadata.seq_lens,
+                self._megakernel_weights(),
+                alibi_slopes=self.alibi_slopes,
+                eps=self.layer_norm_eps,
+                precision=self.megakernel_precision,
+                mesh=self.mesh,
+                version=self.megakernel_version,
+            )
+
+        if not self.megakernel_chunking:
+            return _run_xla(x)
+
+        def _run_chunked(x_in: jax.Array) -> jax.Array:
+            return jina_bert_encoder_megakernel_chunked(
+                x_in,
+                attention_metadata.seq_lens,
+                self._megakernel_weights(),
+                alibi_slopes=self.alibi_slopes,
+                eps=self.layer_norm_eps,
+                precision=self.megakernel_precision,
+                mesh=self.mesh,
+                version=self.megakernel_version,
+                chunk_size=MAX_TOKENS,
+            )
+
+        if (self.max_model_len is not None
+                and self.max_model_len <= MAX_TOKENS):
+            return _run_chunked(x)
+
+        eff_lens, _ = clip_seq_lens(attention_metadata.seq_lens, num_tokens)
+        fits_chunks = (jnp.max(eff_lens) <= MAX_TOKENS
+                       if eff_lens.shape[0] > 0 else jnp.bool_(True))
+        if not isinstance(fits_chunks, jax.core.Tracer):
+            return _run_chunked(x) if bool(fits_chunks) else _run_xla(x)
+        return jax.lax.cond(fits_chunks, _run_chunked, _run_xla, x)
+
+    def _layer_params(self) -> List[Dict[str, jax.Array]]:
+        """Per-layer params, keyed as `pack_jina_bert_weights` expects."""
+        params = []
         for layer in self.layer:
-            x = layer(x, attention_metadata)
-        return x
+            attn = getattr(layer.attention, "self")
+            out = layer.attention.output
+            mlp = layer.mlp
+            params.append({
+                "q_w": attn.query.weight.value,
+                "q_b": attn.query.bias.value,
+                "k_w": attn.key.weight.value,
+                "k_b": attn.key.bias.value,
+                "v_w": attn.value.weight.value,
+                "v_b": attn.value.bias.value,
+                "o_w": out.dense.weight.value,
+                "o_b": out.dense.bias.value,
+                "ln1_g": out.LayerNorm.weight.value,
+                "ln1_b": out.LayerNorm.bias.value,
+                "gate_w": mlp.gated_layers.weight.value,
+                "down_w": mlp.wo.weight.value,
+                "down_b": mlp.wo.bias.value,
+                "ln2_g": mlp.layernorm.weight.value,
+                "ln2_b": mlp.layernorm.bias.value,
+            })
+        return params
+
+    def pack_megakernel_weights(self) -> None:
+        """Builds the megakernel weight layout from the loaded params.
+
+        Called once after checkpoint loading. The per-layer params are left
+        as loaded; this adds a derived copy with Q/K/V fused, the
+        1/sqrt(head_dim) softmax scale folded into Q (exact: a power of two),
+        layers stacked, and matmul weights cast to the MXU operand dtype of
+        the selected precision (bf16 for "default", fp32 for "highest").
+        """
+        if not self.use_megakernel:
+            return
+        packed = pack_jina_bert_weights(self._layer_params(),
+                                        precision=self.megakernel_precision)
+        for name, value in packed._asdict().items():
+            setattr(self, f"megakernel_{name}",
+                    JinaBertMegakernelWeight(value))
+
+    def _megakernel_weights(self) -> JinaBertPackedWeights:
+        variables = [
+            getattr(self, f"megakernel_{name}", None)
+            for name in JinaBertPackedWeights._fields
+        ]
+        if all(v is not None for v in variables):
+            return JinaBertPackedWeights(*(v.value for v in variables))
+        # Weights did not go through JinaBertForMaskedLM.load_weights (e.g.
+        # --load-format dummy): re-lay them out inside the step instead.
+        logger.warning_once(
+            "JinaBert megakernel weights were not packed at load time; "
+            "packing them inside every step instead (extra HBM traffic).")
+        return pack_jina_bert_weights(self._layer_params(),
+                                      precision=self.megakernel_precision)
 
 
 class JinaBertModel(JaxModule):
@@ -351,12 +619,18 @@ class JinaBertModel(JaxModule):
     def __init__(self, vllm_config: VllmConfig, rng: nnx.Rngs, mesh: Mesh):
         config = vllm_config.model_config.hf_config
         dtype = vllm_config.model_config.dtype
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
         self.embeddings = JinaBertEmbeddings(config, dtype, rng)
-        self.encoder = JinaBertEncoder(config,
-                                       dtype,
-                                       rng,
-                                       mesh,
-                                       prefix="encoder")
+        self.encoder = JinaBertEncoder(
+            config,
+            dtype,
+            rng,
+            mesh,
+            prefix="encoder",
+            max_num_batched_tokens=getattr(scheduler_config,
+                                           "max_num_batched_tokens", None),
+            max_model_len=getattr(vllm_config.model_config, "max_model_len",
+                                  None))
 
     def __call__(self, input_ids: jax.Array,
                  attention_metadata: AttentionMetadata) -> jax.Array:
@@ -408,7 +682,8 @@ class JinaBertForMaskedLM(JaxModule, LoadableWithIterator):
 
     def load_weights(self, weights):
         """Strip optional 'bert.' prefixes and drop MLM-head/pooler weights,
-        then delegate to the standard JAX auto-loader."""
+        then delegate to the standard JAX auto-loader. Afterwards, build the
+        encoder megakernel's packed weight layout (if the megakernel is on)."""
         from tpu_inference.models.jax.utils.weight_utils import \
             JaxAutoWeightsLoader
         from tpu_inference.utils import to_torch_dtype
@@ -430,7 +705,9 @@ class JinaBertForMaskedLM(JaxModule, LoadableWithIterator):
                 yield name, weight.to(torch_dtype)
 
         loader = JaxAutoWeightsLoader(self, skip_prefixes=None)
-        return loader.load_weights(_filtered(weights))
+        loaded = loader.load_weights(_filtered(weights))
+        self.model.encoder.pack_megakernel_weights()
+        return loaded
 
 
 class JinaBertForSequenceClassification(JinaBertForMaskedLM):

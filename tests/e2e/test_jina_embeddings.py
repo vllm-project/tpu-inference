@@ -14,9 +14,12 @@
 """E2E tests: jina-embeddings-v2 (JinaBert) under the pooling runner.
 
 * Embeddings: jina-embeddings-v2-small-en with the default token budget for
-  its full 8192-token context, covering both short and long (>2048-token)
-  prompts. When sentence-transformers is available, the embeddings are also
-  checked against the reference implementation (cosine similarity > 0.99).
+  its full 8192-token context, so steps of up to 2048 tokens run the encoder
+  megakernel, multi-request steps over 2048 tokens with each prompt <= 2048
+  run the chunked megakernel, and steps containing a request over 2048 tokens
+  take the per-layer XLA path. When sentence-transformers is available, the
+  embeddings are also checked against the reference implementation (cosine
+  similarity > 0.99).
 * Classification: the same encoder plus a random linear head, saved as a
   `JinaBertForSequenceClassification` checkpoint and served with
   `--convert classify`.
