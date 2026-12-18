@@ -119,6 +119,14 @@ def test_boolean_env_vars(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("USE_BATCHED_RPA_KERNEL", "1")
     assert envs.USE_BATCHED_RPA_KERNEL is True
 
+    # Test TPU_PAD_GQA_HEADS (default False when unset)
+    monkeypatch.delenv("TPU_PAD_GQA_HEADS", raising=False)
+    assert envs.TPU_PAD_GQA_HEADS is False
+    monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+    assert envs.TPU_PAD_GQA_HEADS is True
+    monkeypatch.setenv("TPU_PAD_GQA_HEADS", "0")
+    assert envs.TPU_PAD_GQA_HEADS is False
+
 
 def test_distributed_sampling_max_top_k(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("DISTRIBUTED_SAMPLING_MAX_TOP_K", raising=False)
