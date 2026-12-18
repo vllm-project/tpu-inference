@@ -45,9 +45,9 @@ from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
-from tpu_inference.core.mamba_prefix_caching import set_mamba_prefix_caching
-from tpu_inference.core.sched import dp_scheduler as dp_scheduler_module
-from tpu_inference.core.sched.dp_scheduler import (
+from vllm_jax.core.mamba_prefix_caching import set_mamba_prefix_caching
+from vllm_jax.core.sched import dp_scheduler as dp_scheduler_module
+from vllm_jax.core.sched.dp_scheduler import (
     DPScheduler, DPSchedulerOutput, SchedulerCommand, SchedulerWorkerError,
     _get_max_cache_hit_length, _resolve_start_method,
     _scheduler_worker_process, _scheduler_worker_trampoline,
@@ -230,8 +230,7 @@ class TestDPScheduler:
         """Helper to create a DPScheduler with mocked multiprocessing."""
         mock_ctx = _make_mock_mp_context()
         with patch(
-                'tpu_inference.core.sched.dp_scheduler._scheduler_worker_process'
-        ):
+                'vllm_jax.core.sched.dp_scheduler._scheduler_worker_process'):
             with patch('multiprocessing.get_context', return_value=mock_ctx):
                 scheduler = DPScheduler(
                     vllm_config=mock_vllm_config,
@@ -250,8 +249,7 @@ class TestDPScheduler:
     ):
         """Test initialization creates worker processes for each DP rank."""
         with patch(
-                'tpu_inference.core.sched.dp_scheduler._scheduler_worker_process'
-        ):
+                'vllm_jax.core.sched.dp_scheduler._scheduler_worker_process'):
             with patch('multiprocessing.get_context') as mock_get_context:
                 mock_ctx = _make_mock_mp_context()
                 mock_get_context.return_value = mock_ctx
@@ -329,8 +327,7 @@ class TestDPScheduler:
         mock_vllm_config.cache_config.prefix_caching_hash_algo = "sha256"
 
         with patch(
-                'tpu_inference.core.sched.dp_scheduler._scheduler_worker_process'
-        ):
+                'vllm_jax.core.sched.dp_scheduler._scheduler_worker_process'):
             with patch('multiprocessing.get_context') as mock_get_context:
                 with patch('vllm.v1.core.kv_cache_utils.init_none_hash'
                            ) as mock_init_none_hash:
@@ -368,8 +365,7 @@ class TestDPScheduler:
         mock_vllm_config.cache_config.enable_prefix_caching = False
 
         with patch(
-                'tpu_inference.core.sched.dp_scheduler._scheduler_worker_process'
-        ):
+                'vllm_jax.core.sched.dp_scheduler._scheduler_worker_process'):
             with patch('multiprocessing.get_context') as mock_get_context:
                 with patch('vllm.v1.core.kv_cache_utils.init_none_hash'
                            ) as mock_init_none_hash:
@@ -1701,8 +1697,7 @@ class TestDPScheduler:
                                  num_waiting_reqs=0,
                                  kv_cache_usage=0.6)
 
-        with patch(
-                "tpu_inference.core.sched.dp_scheduler.logger") as mock_logger:
+        with patch("vllm_jax.core.sched.dp_scheduler.logger") as mock_logger:
             # First call should log info because running reqs > 0
             scheduler._log_dp_rank_balance([stats_0, stats_1], 6, 1)
             mock_logger.info.assert_called_once()
@@ -2283,8 +2278,7 @@ class TestDPScheduler:
             return proc
 
         with patch(
-                'tpu_inference.core.sched.dp_scheduler._scheduler_worker_process'
-        ):
+                'vllm_jax.core.sched.dp_scheduler._scheduler_worker_process'):
             with patch('multiprocessing.get_context') as mock_get_context:
                 mock_ctx = _make_mock_mp_context()
                 mock_ctx.Process.side_effect = inspect_process
@@ -2333,8 +2327,7 @@ class TestDPScheduler:
         mock_vllm_config.device_config.slice = unpicklable_slice
 
         with patch(
-                'tpu_inference.core.sched.dp_scheduler._scheduler_worker_process'
-        ):
+                'vllm_jax.core.sched.dp_scheduler._scheduler_worker_process'):
             with patch('multiprocessing.get_context') as mock_get_context:
                 mock_ctx = _make_mock_mp_context()
                 mock_ctx.Process.side_effect = RuntimeError("spawn failed")
@@ -2364,9 +2357,8 @@ class TestDPScheduler:
     ):
         """Test that forked workers (under Pathways) get keyword args."""
 
-        with patch(
-                'tpu_inference.core.sched.dp_scheduler._scheduler_worker_process'
-        ) as mock_worker:
+        with patch('vllm_jax.core.sched.dp_scheduler._scheduler_worker_process'
+                   ) as mock_worker:
             with patch('multiprocessing.get_context') as mock_get_context:
                 mock_ctx = _make_mock_mp_context()
                 mock_get_context.return_value = mock_ctx
@@ -2546,7 +2538,7 @@ class TestSchedulerWorkerTrampoline:
         def record_start_method(method, force):
             calls.append(("start_method", method, force))
 
-        dp = 'tpu_inference.core.sched.dp_scheduler'
+        dp = 'vllm_jax.core.sched.dp_scheduler'
         worker_patch = patch(f'{dp}._scheduler_worker_process')
         manager_patch = patch(f'{dp}.StructuredOutputManager')
         plugins_patch = patch(f'{dp}.load_general_plugins',

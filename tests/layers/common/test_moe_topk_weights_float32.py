@@ -26,8 +26,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh
 
-import tpu_inference.envs as envs
-from tpu_inference.layers.common import fused_moe_gmm
+import vllm_jax.envs as envs
+from vllm_jax.layers.common import fused_moe_gmm
 
 
 def test_envs_flag_resolution():

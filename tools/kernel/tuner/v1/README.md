@@ -573,7 +573,7 @@ The E2E pipeline is defined in `.buildkite/pipeline_kernel_autotune_template.yml
 2. **Kernel Tuning Execution:**
    Triggers parallel tuning jobs on Cloud TPUs using the multi-process worker architecture. Each job claims a bucket of generated tuning cases and measures latency for the tunable parameters (via full sweep or Bayesian optimization). Results are saved to Spanner.
 3. **Patch Kernel Tuning Result:**
-   Fetches the lowest latency configuration for each shape from Spanner. It then updates the `tuned_params_mapping` dictionary in target Python files (e.g. `tpu_inference/kernels/mla/v2/tuned_params.py`), commits the change, and pushes it to an evaluation branch.
+   Fetches the lowest latency configuration for each shape from Spanner. It then updates the `tuned_params_mapping` dictionary in target Python files (e.g. `vllm_jax/kernels/mla/v2/tuned_params.py`), commits the change, and pushes it to an evaluation branch.
 4. **Post-Autotuning Benchmark (Evaluation):**
    Re-runs the benchmark suite against the newly patched evaluation branch containing the tuned kernel parameters.
 5. **Evaluate and Create PR:**

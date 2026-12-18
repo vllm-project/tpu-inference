@@ -20,7 +20,7 @@ import numpy as np
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
+from vllm_jax.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
 
 jax.config.parse_flags_with_absl()
 

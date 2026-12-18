@@ -23,8 +23,8 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
 
-from tpu_inference.kernels.sparse_core import dense_gather_reduce as dgr_mod
-from tpu_inference.kernels.sparse_core.dense_gather_reduce import (
+from vllm_jax.kernels.sparse_core import dense_gather_reduce as dgr_mod
+from vllm_jax.kernels.sparse_core.dense_gather_reduce import (
     dense_gather_reduce, is_compatible)
 
 jax.config.parse_flags_with_absl()

@@ -19,12 +19,11 @@ import pytest
 from jax.sharding import Mesh
 from vllm.utils.math_utils import cdiv, next_power_of_2, round_up
 
-from tpu_inference.runner.pcp_utils import (PCPPreprocessor, pcp_batch_layout,
-                                            pcp_buffer_tokens,
-                                            pcp_max_buffer_tokens,
-                                            pcp_page_order, pcp_seq_arrays,
-                                            pcp_token_layout,
-                                            pcp_token_permutation)
+from vllm_jax.runner.pcp_utils import (PCPPreprocessor, pcp_batch_layout,
+                                       pcp_buffer_tokens,
+                                       pcp_max_buffer_tokens, pcp_page_order,
+                                       pcp_seq_arrays, pcp_token_layout,
+                                       pcp_token_permutation)
 
 # KV page size the production layout aligns chunks to (cache block_size).
 PAGE = 16

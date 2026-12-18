@@ -15,7 +15,7 @@
 import numpy as np
 import pytest
 
-from tpu_inference.runner.tpu_runner import _extract_valid_lengths_host
+from vllm_jax.runner.tpu_runner import _extract_valid_lengths_host
 
 
 def _trim_row(tokens: np.ndarray, eos) -> list[int]:

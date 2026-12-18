@@ -23,11 +23,11 @@ from jax.sharding import Mesh
 from vllm.config import ModelConfig, set_current_vllm_config
 from vllm.model_executor.model_loader import LoadConfig, get_model_loader
 
-from tpu_inference.distributed.jax_parallel_state import \
+from vllm_jax.distributed.jax_parallel_state import \
     init_pp_distributed_environment
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.models.jax.qwen2 import Qwen2ForCausalLM
-from tpu_inference.runner.kv_cache import create_kv_caches
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.models.jax.qwen2 import Qwen2ForCausalLM
+from vllm_jax.runner.kv_cache import create_kv_caches
 
 
 class MockVllmConfig:
@@ -93,7 +93,7 @@ def rng() -> PRNGKey:
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.models.jax.qwen2.get_pp_group",
+    with patch("vllm_jax.models.jax.qwen2.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,

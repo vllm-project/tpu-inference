@@ -21,15 +21,15 @@ from jax import numpy as jnp
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.model_loader import get_model_loader
 
-from tpu_inference.distributed.jax_parallel_state import \
+from vllm_jax.distributed.jax_parallel_state import \
     init_pp_distributed_environment
-from tpu_inference.kernels.ragged_paged_attention.v3.kernel import \
+from vllm_jax.kernels.ragged_paged_attention.v3.kernel import \
     get_kv_cache_shape
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.layers.jax.moe.moe import JaxRoutedExperts
-from tpu_inference.layers.jax.quantization import get_tpu_quantization_config
-from tpu_inference.models.jax.gemma4 import Gemma4DecoderLayer, Gemma4MoE
-from tpu_inference.models.jax.gemma4_mm import Gemma4ForConditionalGeneration
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.layers.jax.moe.moe import JaxRoutedExperts
+from vllm_jax.layers.jax.quantization import get_tpu_quantization_config
+from vllm_jax.models.jax.gemma4 import Gemma4DecoderLayer, Gemma4MoE
+from vllm_jax.models.jax.gemma4_mm import Gemma4ForConditionalGeneration
 
 
 class TestGemma4ForConditionalGeneration:

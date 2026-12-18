@@ -29,8 +29,7 @@ import torch
 from flax import nnx
 from vllm.model_executor.models.registry import ModelRegistry
 
-from tpu_inference.models.common.model_loader import (_MODEL_REGISTRY,
-                                                      register_model)
+from vllm_jax.models.common.model_loader import _MODEL_REGISTRY, register_model
 
 
 def _get_tensor_parallel_size():
@@ -69,7 +68,7 @@ def test_register_model_success(cleanup_registries):
     arch = "DummyGoodModelForCausalLM"
     register_model(arch, DummyGoodModel)
 
-    # Check tpu_inference registry
+    # Check vllm_jax registry
     assert arch in _MODEL_REGISTRY
 
     class MockModelConfig:

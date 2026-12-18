@@ -27,9 +27,9 @@ from tools.kernel.tuner.v1.common.tuner_datatypes import (RunConfig,
                                                           TunerConfig,
                                                           TuningCase,
                                                           TuningStatus)
-from tpu_inference.kernels.mla.v2.kernel import mla_ragged_paged_attention
-from tpu_inference.kernels.mla.v2.tuned_params import TunableParams, TuningKey
-from tpu_inference.utils import align_to, get_dtype_packing
+from vllm_jax.kernels.mla.v2.kernel import mla_ragged_paged_attention
+from vllm_jax.kernels.mla.v2.tuned_params import TunableParams, TuningKey
+from vllm_jax.utils import align_to, get_dtype_packing
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)

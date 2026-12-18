@@ -24,7 +24,7 @@ from vllm.engine.arg_utils import EngineArgs
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+    with patch("vllm_jax.distributed.jax_parallel_state.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,

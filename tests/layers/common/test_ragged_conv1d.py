@@ -16,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from absl.testing import parameterized
 
-import tpu_inference.layers.common.ragged_conv1d_jax as ragged_conv1d_jax
+import vllm_jax.layers.common.ragged_conv1d_jax as ragged_conv1d_jax
 
 
 class RaggedConv1dJaxTest(parameterized.TestCase):

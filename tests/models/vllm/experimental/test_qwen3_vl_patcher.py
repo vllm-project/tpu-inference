@@ -14,7 +14,7 @@
 
 import torch
 
-from tpu_inference.models.vllm.experimental.qwen3_vl_patcher import \
+from vllm_jax.models.vllm.experimental.qwen3_vl_patcher import \
     _patched_flatten_embeddings
 
 
@@ -68,7 +68,7 @@ def test_patched_flatten_embeddings_empty_and_1d():
 
 
 def test_patched_get_deepstack_none():
-    from tpu_inference.models.vllm.experimental.qwen3_vl_patcher import \
+    from vllm_jax.models.vllm.experimental.qwen3_vl_patcher import \
         _patched_get_deepstack
 
     class MockModel:
@@ -85,7 +85,7 @@ def test_patched_get_deepstack_none():
 
 
 def test_patched_get_deepstack_with_cache():
-    from tpu_inference.models.vllm.experimental.qwen3_vl_patcher import \
+    from vllm_jax.models.vllm.experimental.qwen3_vl_patcher import \
         _patched_get_deepstack
 
     class MockModel:
@@ -103,7 +103,7 @@ def test_patched_get_deepstack_with_cache():
 
 
 def test_patched_get_deepstack_fallback():
-    from tpu_inference.models.vllm.experimental.qwen3_vl_patcher import \
+    from vllm_jax.models.vllm.experimental.qwen3_vl_patcher import \
         _patched_get_deepstack
 
     class MockModel:

@@ -24,8 +24,8 @@ from jax.sharding import Mesh
 from tokamax._src.ops.causal_conv1d_gated_delta_rule import config, tiling
 
 from tests.kernels import gdn_attention_v3_test
-from tpu_inference.layers.common import attention_backend, gdn_attention
-from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
+from vllm_jax.layers.common import attention_backend, gdn_attention
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES
 
 
 class TokamaxGDNAttentionTest(gdn_attention_v3_test.GDNAttentionTest):

@@ -27,14 +27,13 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import \
 from vllm.config import (CacheConfig, DeviceConfig, LoadConfig,
                          MultiModalConfig, ParallelConfig, SchedulerConfig)
 
-from tpu_inference.distributed.jax_parallel_state import \
+from vllm_jax.distributed.jax_parallel_state import \
     init_pp_distributed_environment
-from tpu_inference.layers.jax.pp_utils import PPMissingLayer
-from tpu_inference.models.jax.jax_intermediate_tensor import \
-    JaxIntermediateTensors
+from vllm_jax.layers.jax.pp_utils import PPMissingLayer
+from vllm_jax.models.jax.jax_intermediate_tensor import JaxIntermediateTensors
 # Import the module itself to allow patching
 # Corrected imports for the code under test
-from tpu_inference.models.jax.qwen2_5_vl import (
+from vllm_jax.models.jax.qwen2_5_vl import (
     AttentionMetadata, Qwen2_5_VisionAttention, Qwen2_5_VisionBlock,
     Qwen2_5_VisionMLP, Qwen2_5_VisionPatchEmbed, Qwen2_5_VisionPatchMerger,
     Qwen2_5_VisionRotaryEmbedding, Qwen2_5_VisionTransformer,
@@ -200,7 +199,7 @@ class TestQwen2_5_VisionMLP:
 
 class TestQwen2_5_VisionAttention:
 
-    @patch('tpu_inference.models.jax.qwen2_5_vl.sharded_flash_attention')
+    @patch('vllm_jax.models.jax.qwen2_5_vl.sharded_flash_attention')
     def test_forward_fullattn(self, mock_flash_attention: MagicMock,
                               mock_vllm_config: MockVllmConfig, rngs: nnx.Rngs,
                               mesh: Mesh, rng: PRNGKey):
@@ -227,7 +226,7 @@ class TestQwen2_5_VisionAttention:
         mock_attn_fn.assert_called_once()
         assert mock_attn_fn.call_args[0][3].q.shape == (1, 128)
 
-    @patch('tpu_inference.models.jax.qwen2_5_vl.sharded_flash_attention')
+    @patch('vllm_jax.models.jax.qwen2_5_vl.sharded_flash_attention')
     def test_forward_windowed(self, mock_flash_attention: MagicMock,
                               mock_vllm_config: MockVllmConfig, rngs: nnx.Rngs,
                               mesh: Mesh, rng: PRNGKey):
@@ -270,9 +269,8 @@ class TestQwen2_5_VisionAttention:
 
 class TestQwen2_5_VisionBlock:
 
-    @patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2_5_VisionMLP',
-           autospec=True)
-    @patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2_5_VisionAttention',
+    @patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2_5_VisionMLP', autospec=True)
+    @patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2_5_VisionAttention',
            autospec=True)
     def test_forward(self, MockAttention: MagicMock, MockMLP: MagicMock,
                      mock_vllm_config: MockVllmConfig, rngs: nnx.Rngs,
@@ -443,8 +441,8 @@ class TestQwen2_5_VLForConditionalGeneration:
     @pytest.fixture
     def model(self, mock_vllm_config: MockVllmConfig, rng: PRNGKey,
               mesh: Mesh):
-        with patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2_5_VisionTransformer', autospec=True) as MockVision, \
-             patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2Model', autospec=True) as MockLM, jax.set_mesh(mesh):
+        with patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2_5_VisionTransformer', autospec=True) as MockVision, \
+             patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2Model', autospec=True) as MockLM, jax.set_mesh(mesh):
             mock_visual = MockVision.return_value
             mock_visual.dtype = mock_vllm_config.model_config.dtype
             mock_visual.config = mock_vllm_config.model_config.hf_config.vision_config
@@ -556,7 +554,7 @@ class TestQwen2_5_VLForConditionalGeneration:
         mm_embeds_none = model.embed_multimodal(image_grid_thw=grid_thw)
         assert len(mm_embeds_none) == 0
 
-    @patch('tpu_inference.models.jax.qwen2_5_vl.merge_multimodal_embeddings')
+    @patch('vllm_jax.models.jax.qwen2_5_vl.merge_multimodal_embeddings')
     def test_embed_input_ids(self, mock_merge_embeddings: MagicMock,
                              model: Qwen2_5_VLForConditionalGeneration,
                              rng: PRNGKey):
@@ -617,7 +615,7 @@ class TestQwen2_5_VLForConditionalGeneration:
         np.testing.assert_array_equal(logits, mock_logits)
         model.compute_logits.assert_called_once_with(hidden_states)
 
-    @patch("tpu_inference.models.jax.utils.weight_utils.load_hf_weights")
+    @patch("vllm_jax.models.jax.utils.weight_utils.load_hf_weights")
     def test_load_weights(self, mock_load_weights: MagicMock,
                           model: Qwen2_5_VLForConditionalGeneration,
                           mock_vllm_config: MockVllmConfig, rng: PRNGKey,
@@ -631,12 +629,12 @@ class TestQwen2_5_VLForConditionalGeneration:
         assert isinstance(model.rng, nnx.Rngs)
         assert model.rng is model.rng
 
-    @patch("tpu_inference.models.jax.utils.weight_utils.load_hf_weights")
+    @patch("vllm_jax.models.jax.utils.weight_utils.load_hf_weights")
     def test_load_weights_tied(self, mock_load_weights: MagicMock,
                                rng: PRNGKey, mesh: Mesh):
         mock_vllm_config_tied = MockVllmConfig(tie_word_embeddings=True)
-        with patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2_5_VisionTransformer', autospec=True), \
-             patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2Model', autospec=True), jax.set_mesh(mesh):
+        with patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2_5_VisionTransformer', autospec=True), \
+             patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2Model', autospec=True), jax.set_mesh(mesh):
             model = Qwen2_5_VLForConditionalGeneration(mock_vllm_config_tied,
                                                        rng, mesh)
             model.load_weights(rng)
@@ -649,7 +647,7 @@ class TestQwen2_5_VLPipelineParallel:
 
     @pytest.fixture
     def mock_pp_group(self):
-        with patch('tpu_inference.models.jax.qwen2_5_vl.get_pp_group') as mock:
+        with patch('vllm_jax.models.jax.qwen2_5_vl.get_pp_group') as mock:
             yield mock
 
     def test_init_first_rank(self, mock_vllm_config, rng, mesh, mock_pp_group):
@@ -690,8 +688,8 @@ class TestQwen2_5_VLPipelineParallel:
         mock_pp_group.return_value.is_first_rank = True
         mock_pp_group.return_value.is_last_rank = False
 
-        with patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2_5_VisionTransformer', autospec=True), \
-             patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2Model', autospec=True), jax.set_mesh(mesh):
+        with patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2_5_VisionTransformer', autospec=True), \
+             patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2Model', autospec=True), jax.set_mesh(mesh):
             model = Qwen2_5_VLForConditionalGeneration(mock_vllm_config, rng,
                                                        mesh)
             kv_caches = [jnp.array([])]
@@ -715,8 +713,8 @@ class TestQwen2_5_VLPipelineParallel:
         mock_pp_group.return_value.is_first_rank = False
         mock_pp_group.return_value.is_last_rank = True
 
-        with patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2_5_VisionTransformer', autospec=True), \
-             patch('tpu_inference.models.jax.qwen2_5_vl.Qwen2Model', autospec=True), jax.set_mesh(mesh):
+        with patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2_5_VisionTransformer', autospec=True), \
+             patch('vllm_jax.models.jax.qwen2_5_vl.Qwen2Model', autospec=True), jax.set_mesh(mesh):
             model = Qwen2_5_VLForConditionalGeneration(mock_vllm_config, rng,
                                                        mesh)
             kv_caches = [jnp.array([])]
@@ -744,9 +742,8 @@ class TestQwen2_5_VLPipelineParallel:
             model = Qwen2_5_VLForConditionalGeneration(mock_vllm_config, rng,
                                                        mesh)
 
-        with patch(
-                "tpu_inference.models.jax.utils.weight_utils.load_hf_weights"
-        ) as mock_load:
+        with patch("vllm_jax.models.jax.utils.weight_utils.load_hf_weights"
+                   ) as mock_load:
             model.load_weights(rng)
             mock_load.assert_called_once()
             pp_missing = mock_load.call_args.kwargs['pp_missing_layers']

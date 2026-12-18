@@ -25,13 +25,13 @@ import pytest
 from flax import nnx
 from jax.sharding import Mesh
 
-from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
-from tpu_inference.layers.jax.linear import JaxLinear
-from tpu_inference.layers.jax.quantization.compressed_tensors import \
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES
+from vllm_jax.layers.jax.linear import JaxLinear
+from vllm_jax.layers.jax.quantization.compressed_tensors import \
     CompressedTensorsConfig
-from tpu_inference.layers.jax.quantization.fp8 import (
-    Fp8BlockwiseLinearMethod, Fp8TensorwiseLinearMethod)
-from tpu_inference.layers.jax.quantization.unquantized import \
+from vllm_jax.layers.jax.quantization.fp8 import (Fp8BlockwiseLinearMethod,
+                                                  Fp8TensorwiseLinearMethod)
+from vllm_jax.layers.jax.quantization.unquantized import \
     UnquantizedLinearMethod
 
 

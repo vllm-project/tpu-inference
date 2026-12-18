@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from tpu_inference.layers.vllm.custom_ops.linear import VllmQKVParallelLinear
+from vllm_jax.layers.vllm.custom_ops.linear import VllmQKVParallelLinear
 
 
 def _call_tile_kv(w, *, total_num_kv_heads, num_kv_head_replicas, output_dim):
@@ -87,7 +87,7 @@ def _build_qkv(*, mesh_shape, total_num_kv_heads):
     cfg.quant_config.mesh.shape = mesh_shape
 
     parent_kv_heads = []
-    mod = "tpu_inference.layers.vllm.custom_ops.linear"
+    mod = "vllm_jax.layers.vllm.custom_ops.linear"
     with patch(f"{mod}.QKVParallelLinear.__init__",
                lambda *args, **_: parent_kv_heads.append(args[4])), \
          patch(f"{mod}.get_current_vllm_config", return_value=cfg):

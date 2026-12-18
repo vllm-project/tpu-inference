@@ -18,10 +18,10 @@ import pytest
 
 # Adjust the import below to match the actual location of your function
 # For example: from my_module.moe_selector import select_moe_backend_from_fused_moe_config
-from tpu_inference.layers.common.moe import MoEBackend
+from vllm_jax.layers.common.moe import MoEBackend
 # We assume the function is in a file that can be imported.
 # If testing locally without the full repo, you might need to adjust imports.
-from tpu_inference.layers.vllm.interface.moe import \
+from vllm_jax.layers.vllm.interface.moe import \
     select_moe_backend_from_fused_moe_config
 
 
@@ -57,9 +57,9 @@ def test_select_moe_backend_logic(monkeypatch, mock_moe_config,
     """
     # Use patch as a context manager to limit the scope of the change to this block.
     # This avoids using monkeypatch and ensures the mock is cleaned up immediately.
-    with (patch("tpu_inference.envs.USE_MOE_EP_KERNEL", env_use_ep_kernel),
-          patch("tpu_inference.envs.USE_FUSED_EP_MOE_V2",
-                False), patch("tpu_inference.envs.USE_ROUTING_MOE", False)):
+    with (patch("vllm_jax.envs.USE_MOE_EP_KERNEL", env_use_ep_kernel),
+          patch("vllm_jax.envs.USE_FUSED_EP_MOE_V2",
+                False), patch("vllm_jax.envs.USE_ROUTING_MOE", False)):
         mock_moe_config.use_ep = config_use_ep
 
         result = select_moe_backend_from_fused_moe_config(mock_moe_config)
@@ -79,8 +79,8 @@ def test_select_moe_backend_logic(monkeypatch, mock_moe_config,
     ])
 def test_select_fused_ep_moe_v2(mock_moe_config, env_use_v2, env_use_ep_kernel,
                                 config_use_ep, expected_backend):
-    with (patch("tpu_inference.envs.USE_FUSED_EP_MOE_V2", env_use_v2),
-          patch("tpu_inference.envs.USE_MOE_EP_KERNEL", env_use_ep_kernel)):
+    with (patch("vllm_jax.envs.USE_FUSED_EP_MOE_V2", env_use_v2),
+          patch("vllm_jax.envs.USE_MOE_EP_KERNEL", env_use_ep_kernel)):
         mock_moe_config.use_ep = config_use_ep
         result = select_moe_backend_from_fused_moe_config(mock_moe_config)
     assert result == expected_backend
@@ -89,11 +89,11 @@ def test_select_fused_ep_moe_v2(mock_moe_config, env_use_v2, env_use_ep_kernel,
 def test_select_warns_when_both_kernels_set(mock_moe_config):
     """With both flags set, the v1 fused kernel runs and a warning says so."""
     mock_moe_config.use_ep = True
-    with (patch("tpu_inference.envs.USE_FUSED_EP_MOE_V2",
-                True), patch("tpu_inference.envs.USE_MOE_EP_KERNEL", True),
-          patch("tpu_inference.envs.USE_ROUTING_MOE",
-                False), patch("tpu_inference.layers.vllm.interface.moe.logger")
-          as logger):
+    with (patch("vllm_jax.envs.USE_FUSED_EP_MOE_V2",
+                True), patch("vllm_jax.envs.USE_MOE_EP_KERNEL", True),
+          patch("vllm_jax.envs.USE_ROUTING_MOE",
+                False), patch("vllm_jax.layers.vllm.interface.moe.logger") as
+          logger):
         result = select_moe_backend_from_fused_moe_config(mock_moe_config)
     assert result == MoEBackend.FUSED_MOE
     logger.warning_once.assert_called_once()
@@ -115,9 +115,9 @@ def test_select_warns_when_both_kernels_set(mock_moe_config):
 def test_select_routing_moe(mock_moe_config, env_use_routing, env_use_v2,
                             env_use_ep_kernel, config_use_ep,
                             expected_backend):
-    with (patch("tpu_inference.envs.USE_ROUTING_MOE", env_use_routing),
-          patch("tpu_inference.envs.USE_FUSED_EP_MOE_V2", env_use_v2),
-          patch("tpu_inference.envs.USE_MOE_EP_KERNEL", env_use_ep_kernel)):
+    with (patch("vllm_jax.envs.USE_ROUTING_MOE", env_use_routing),
+          patch("vllm_jax.envs.USE_FUSED_EP_MOE_V2", env_use_v2),
+          patch("vllm_jax.envs.USE_MOE_EP_KERNEL", env_use_ep_kernel)):
         mock_moe_config.use_ep = config_use_ep
         result = select_moe_backend_from_fused_moe_config(mock_moe_config)
     assert result == expected_backend
@@ -134,10 +134,10 @@ def test_select_warns_when_routing_moe_is_overridden(mock_moe_config,
     """With USE_ROUTING_MOE and a higher-priority kernel flag set, the other
     kernel runs and a warning names USE_ROUTING_MOE."""
     mock_moe_config.use_ep = True
-    with (patch("tpu_inference.envs.USE_ROUTING_MOE", True),
-          patch("tpu_inference.envs.USE_FUSED_EP_MOE_V2", env_use_v2),
-          patch("tpu_inference.envs.USE_MOE_EP_KERNEL", env_use_ep_kernel),
-          patch("tpu_inference.layers.vllm.interface.moe.logger") as logger):
+    with (patch("vllm_jax.envs.USE_ROUTING_MOE",
+                True), patch("vllm_jax.envs.USE_FUSED_EP_MOE_V2", env_use_v2),
+          patch("vllm_jax.envs.USE_MOE_EP_KERNEL", env_use_ep_kernel),
+          patch("vllm_jax.layers.vllm.interface.moe.logger") as logger):
         result = select_moe_backend_from_fused_moe_config(mock_moe_config)
     assert result == expected_backend
     logger.warning_once.assert_called_once()

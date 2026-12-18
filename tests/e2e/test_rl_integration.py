@@ -242,7 +242,7 @@ class TestLogprobsNoRecompilation:
         """
         prompt = "The sky is"
 
-        from tpu_inference.runner.utils import ForbidCompile
+        from vllm_jax.runner.utils import ForbidCompile
 
         with ForbidCompile(
                 "Logprobs=None path triggered unexpected recompilation"):

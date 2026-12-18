@@ -19,8 +19,7 @@ import torch
 import torch.nn.functional as F
 from jax.sharding import AxisType
 
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  MESH_AXIS_NAMES_2D)
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES, MESH_AXIS_NAMES_2D
 
 
 def get_spmd_mesh(num_devices: int = 1, enable_attn_dp: bool = False):

@@ -23,10 +23,10 @@ from jax.sharding import Mesh
 from torchax.interop import torch_view
 from vllm.v1.attention.backend import AttentionType
 
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.layers.vllm.backends.flash_attn_mla import (
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.layers.vllm.backends.flash_attn_mla import (
     PallasMLAttentionBackend, PallasMLAttentionBackendImpl)
-from tpu_inference.runner.kv_cache import get_kv_cache_shape_with_mesh
+from vllm_jax.runner.kv_cache import get_kv_cache_shape_with_mesh
 
 # ---- Test Configuration & Constants ----
 
@@ -248,7 +248,7 @@ class TestPallasMLAttentionBackendImpl:
         assert outputs is not None
         assert new_kv_cache is not None
 
-    @patch("tpu_inference.envs.MLA_TRANSPOSE_KV_CACHE", True)
+    @patch("vllm_jax.envs.MLA_TRANSPOSE_KV_CACHE", True)
     def test_forward_with_transpose_kv_cache(self, mesh):
         impl = PallasMLAttentionBackendImpl(
             num_heads=NUM_HEADS,
@@ -452,7 +452,7 @@ class TestPallasMLAttentionBackendImpl:
                                                      env=torchax.default_env())
 
             with patch(
-                    "tpu_inference.layers.vllm.backends.flash_attn_mla.envs.DISABLE_MLA_Q_ACTIVATION_QUANTIZATION",
+                    "vllm_jax.layers.vllm.backends.flash_attn_mla.envs.DISABLE_MLA_Q_ACTIVATION_QUANTIZATION",
                     True):
                 outputs, new_kv_cache = impl.forward(q, kv_c_normed, k_pe,
                                                      kv_cache, metadata, mesh,

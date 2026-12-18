@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the tpu-inference project
-"""Unit tests for tpu_inference.rl.raiden_worker_sync."""
+"""Unit tests for vllm_jax.rl.raiden_worker_sync."""
 
 import itertools
 import unittest
@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from tpu_inference.rl import raiden_worker_sync as rws
+from vllm_jax.rl import raiden_worker_sync as rws
 
 
 class MaxTextForCausalLM:

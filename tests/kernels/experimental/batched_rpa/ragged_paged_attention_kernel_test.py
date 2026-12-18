@@ -25,8 +25,7 @@ from jax import dtypes
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
 
-from tpu_inference.kernels.experimental.batched_rpa import (configs, utils,
-                                                            wrapper)
+from vllm_jax.kernels.experimental.batched_rpa import configs, utils, wrapper
 
 jax.config.parse_flags_with_absl()
 

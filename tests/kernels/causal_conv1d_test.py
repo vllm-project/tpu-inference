@@ -17,7 +17,7 @@ import jax.numpy as jnp
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.causal_conv1d import causal_conv1d
+from vllm_jax.kernels.causal_conv1d import causal_conv1d
 
 
 def reference_causal_conv1d(

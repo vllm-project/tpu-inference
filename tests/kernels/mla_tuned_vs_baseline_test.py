@@ -24,9 +24,9 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
 from tests.kernels.mla_v2_test import generate_mla_inputs
-from tpu_inference.kernels.mla.v2.kernel import mla_ragged_paged_attention
-from tpu_inference.kernels.mla.v2.tuned_params import (TunableParams,
-                                                       tuned_params_mapping)
+from vllm_jax.kernels.mla.v2.kernel import mla_ragged_paged_attention
+from vllm_jax.kernels.mla.v2.tuned_params import (TunableParams,
+                                                  tuned_params_mapping)
 
 
 def _load_xplane_pb2():

@@ -19,12 +19,12 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
-from tpu_inference.layers.common.attention_metadata import (
+from vllm_jax.layers.common.attention_metadata import (
     MAMBA_READ_OFFSET_FROM_BLOCK_TABLE, AttentionMetadata, MambaMetadata)
-from tpu_inference.layers.common.gdn_attention import (
+from vllm_jax.layers.common.gdn_attention import (
     compute_align_spec_state_indices, copy_gdn_state_slots,
     resolve_gdn_state_slots)
-from tpu_inference.layers.common.sharding import ShardingAxisName
+from vllm_jax.layers.common.sharding import ShardingAxisName
 
 BLOCK_SIZE = 16
 

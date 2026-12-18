@@ -20,10 +20,9 @@ import numpy as np
 from flax import nnx
 from jax.sharding import Mesh, PartitionSpec
 
-from tpu_inference.layers.jax.moe.moe import JaxMoE, Router
-from tpu_inference.layers.jax.moe.utils import (MoEBackend,
-                                                get_expert_parallelism)
-from tpu_inference.layers.jax.quantization.unquantized import UnquantizedConfig
+from vllm_jax.layers.jax.moe.moe import JaxMoE, Router
+from vllm_jax.layers.jax.moe.utils import MoEBackend, get_expert_parallelism
+from vllm_jax.layers.jax.quantization.unquantized import UnquantizedConfig
 
 EXPERT_AXIS_NAME = "model"
 

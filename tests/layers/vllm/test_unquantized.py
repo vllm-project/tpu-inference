@@ -38,12 +38,12 @@ from vllm.model_executor.layers.linear import (ColumnParallelLinear,
 from vllm.model_executor.model_loader import get_model as vllm_get_model
 
 from tests.layers.common import utils as test_utils
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.common.quantization.configs import QuantLinearConfig
-from tpu_inference.layers.vllm.custom_ops.fused_moe import _all_reduce_over_tp
-from tpu_inference.layers.vllm.interface.moe import FusedMoEFactory
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
-from tpu_inference.layers.vllm.quantization.unquantized import (
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.common.quantization.configs import QuantLinearConfig
+from vllm_jax.layers.vllm.custom_ops.fused_moe import _all_reduce_over_tp
+from vllm_jax.layers.vllm.interface.moe import FusedMoEFactory
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.layers.vllm.quantization.unquantized import (
     VllmQuantizedBf16LinearMethod, VllmUnquantizedConfig,
     VllmUnquantizedFusedMoEMethod, VllmUnquantizedLinearMethod,
     _host_numpy_view, _load_weight_for_layer, _load_weight_on_host,
@@ -75,7 +75,7 @@ QUANTIZED_NUM_TOKENS = 16
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+    with patch("vllm_jax.distributed.jax_parallel_state.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -519,7 +519,7 @@ def test_merged_column_parallel_linear(model, bias, num_devices, fuse_matmuls,
         merged_column_linear)
     output = merged_column_linear(input_tensor).to(dtype)
 
-    # Call tpu_inference code
+    # Call vllm_jax code
     vllm_config.model_config.dtype = dtype
     quant_config = get_tpu_quantization_config(vllm_config, mesh)
     with set_current_vllm_config(vllm_config):
@@ -808,14 +808,13 @@ def test_load_weight_for_layer_non_pathways(dtype):
 
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.bfloat16, torch.float8_e4m3fn, torch.int32])
-@patch(
-    "tpu_inference.layers.vllm.quantization.unquantized.is_pathways_dummy_load",
-    return_value=False)
+@patch("vllm_jax.layers.vllm.quantization.unquantized.is_pathways_dummy_load",
+       return_value=False)
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", True)
 def test_load_weight_for_layer_pathways_real_weights(_, dtype):
     """Under Pathways (real weights) the native dtype is transferred bit-exactly."""
-    from tpu_inference.layers.vllm.quantization.fp8 import _free_torch_storage
-    from tpu_inference.utils import to_jax_dtype
+    from vllm_jax.layers.vllm.quantization.fp8 import _free_torch_storage
+    from vllm_jax.utils import to_jax_dtype
     src = (torch.randn((4, 8)) * 4).to(dtype)
     layer = torch.nn.Module()
     layer.weight = torch.nn.Parameter(src.clone(), requires_grad=False)
@@ -834,13 +833,12 @@ def test_load_weight_for_layer_pathways_real_weights(_, dtype):
         np.asarray(result).astype(np.float32), expected)
 
 
-@patch(
-    "tpu_inference.layers.vllm.quantization.unquantized.is_pathways_dummy_load",
-    return_value=False)
+@patch("vllm_jax.layers.vllm.quantization.unquantized.is_pathways_dummy_load",
+       return_value=False)
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", True)
 def test_load_weight_for_layer_pathways_non_contiguous_falls_back(_):
     """Tensors without a zero-copy view fall back to the float32 transfer."""
-    from tpu_inference.utils import to_jax_dtype
+    from vllm_jax.utils import to_jax_dtype
     layer = torch.nn.Module()
     layer.weight = torch.randn((8, 4)).to(torch.bfloat16).t()
     mesh = test_utils.get_spmd_mesh(1)
@@ -853,9 +851,8 @@ def test_load_weight_for_layer_pathways_non_contiguous_falls_back(_):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@patch(
-    "tpu_inference.layers.vllm.quantization.unquantized.is_pathways_dummy_load",
-    return_value=True)
+@patch("vllm_jax.layers.vllm.quantization.unquantized.is_pathways_dummy_load",
+       return_value=True)
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", True)
 def test_load_weight_for_layer_pathways_dummy(_, dtype):
     """_load_weight_for_layer creates dummy weights on TPU when in pathways dummy mode."""
@@ -864,7 +861,7 @@ def test_load_weight_for_layer_pathways_dummy(_, dtype):
     sharding = NamedSharding(mesh, P(None, None))
     result = _load_weight_for_layer(layer, "weight", sharding)
     assert result.shape == (4, 8)
-    from tpu_inference.utils import to_jax_dtype
+    from vllm_jax.utils import to_jax_dtype
     assert result.dtype == to_jax_dtype(dtype)
     # The original tensor's storage should have been freed
     assert layer.weight.untyped_storage().size() == 0
@@ -966,7 +963,7 @@ def test_load_weight_on_host_falls_back_when_sharding_does_not_divide():
     assert _load_weight_on_host(torch.randn(rows, 8), sharding) is None
 
 
-@patch("tpu_inference.layers.vllm.quantization.unquantized.general_device_put",
+@patch("vllm_jax.layers.vllm.quantization.unquantized.general_device_put",
        side_effect=ValueError("cannot shard"))
 def test_load_weight_on_host_falls_back_when_the_put_is_refused(_):
     """Whatever the put objects to, staging declines instead of raising.
@@ -999,9 +996,8 @@ def test_load_weight_for_layer_stage_on_host(dtype):
     np.testing.assert_array_equal(np.asarray(result), np.asarray(expected))
 
 
-@patch(
-    "tpu_inference.layers.vllm.quantization.unquantized._load_weight_on_host",
-    return_value=None)
+@patch("vllm_jax.layers.vllm.quantization.unquantized._load_weight_on_host",
+       return_value=None)
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", False)
 def test_load_weight_for_layer_stage_on_host_falls_back_to_t2j(mock_on_host):
     """An unstageable weight still loads, just through the slower path."""
@@ -1019,8 +1015,7 @@ def test_load_weight_for_layer_stage_on_host_falls_back_to_t2j(mock_on_host):
     np.testing.assert_array_equal(np.asarray(result), np.asarray(expected))
 
 
-@patch(
-    "tpu_inference.layers.vllm.quantization.unquantized._load_weight_on_host")
+@patch("vllm_jax.layers.vllm.quantization.unquantized._load_weight_on_host")
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", False)
 def test_load_weight_for_layer_does_not_stage_on_host_by_default(mock_on_host):
     """Callers that don't ask for host staging keep the old behaviour."""
@@ -1033,11 +1028,9 @@ def test_load_weight_for_layer_does_not_stage_on_host_by_default(mock_on_host):
     mock_on_host.assert_not_called()
 
 
-@patch(
-    "tpu_inference.layers.vllm.quantization.unquantized._load_weight_on_host")
-@patch(
-    "tpu_inference.layers.vllm.quantization.unquantized.is_pathways_dummy_load",
-    return_value=False)
+@patch("vllm_jax.layers.vllm.quantization.unquantized._load_weight_on_host")
+@patch("vllm_jax.layers.vllm.quantization.unquantized.is_pathways_dummy_load",
+       return_value=False)
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", True)
 def test_load_weight_for_layer_stage_on_host_ignored_under_pathways(
         _, mock_on_host):

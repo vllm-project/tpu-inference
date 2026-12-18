@@ -14,7 +14,7 @@
 
 import pytest
 
-from tpu_inference.kernels.mla.v2.tuned_params import TunableParams
+from vllm_jax.kernels.mla.v2.tuned_params import TunableParams
 
 
 @pytest.mark.parametrize(

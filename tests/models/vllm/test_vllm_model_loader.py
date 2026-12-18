@@ -16,7 +16,7 @@
 import torch
 from vllm.model_executor.models.utils import WeightsMapper
 
-from tpu_inference.models.vllm import vllm_model_loader
+from vllm_jax.models.vllm import vllm_model_loader
 
 _LM_HEAD = "lm_head.weight"
 

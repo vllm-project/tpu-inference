@@ -33,13 +33,13 @@ from tests.layers.common.test_fused_ep_moe_v2 import (INTER, NUM_EXPERTS, TOPK,
                                                       _weights)
 from tests.layers.common.test_moe_hierarchical_dispatch import (_make_mesh,
                                                                 _mesh_id)
-from tpu_inference.layers.common import moe, routing_moe
-from tpu_inference.layers.common.moe import MoEBackend, moe_apply
-from tpu_inference.layers.common.moe_router import select_experts
-from tpu_inference.layers.common.process_weights.moe_weights import (
+from vllm_jax.layers.common import moe, routing_moe
+from vllm_jax.layers.common.moe import MoEBackend, moe_apply
+from vllm_jax.layers.common.moe_router import select_experts
+from vllm_jax.layers.common.process_weights.moe_weights import (
     FusedMoEWeights, _get_moe_weight_shardings)
-from tpu_inference.layers.common.sharding import (ShardingAxisName,
-                                                  ShardingAxisNameBase)
+from vllm_jax.layers.common.sharding import (ShardingAxisName,
+                                             ShardingAxisNameBase)
 
 requires_4_devices = pytest.mark.skipif(len(jax.devices()) < 4,
                                         reason="needs 4 devices")
@@ -150,7 +150,7 @@ def test_local_scatter_matches_dense_reference():
     x, gating = _inputs(mesh, 2048)
     w = _weights(mesh, True)
     want = _dense_reference(x, gating, *w)
-    with mock.patch("tpu_inference.envs.ROUTING_MOE_REMOTE_SCATTER", False):
+    with mock.patch("vllm_jax.envs.ROUTING_MOE_REMOTE_SCATTER", False):
         out = _run_kernel(mesh, x, gating, *w)
     assert out.sharding.is_equivalent_to(x.sharding, x.ndim)
     error = _rel_l2(out, want)
@@ -226,7 +226,7 @@ def test_unsupported_reason(case, want):
     if len(jax.devices()) < max(sizes.values(), default=1):
         pytest.skip("needs 2 devices")
     mesh = _make_mesh(**sizes)
-    with mock.patch("tpu_inference.envs.FORCE_MOE_RANDOM_ROUTING",
+    with mock.patch("vllm_jax.envs.FORCE_MOE_RANDOM_ROUTING",
                     case == "random_routing"):
         reason = routing_moe.unsupported_reason(mesh)
     if want is None:
@@ -292,7 +292,7 @@ def test_moe_apply_refuses_an_unsupported_layer():
     x, gating = _inputs(mesh, 512)
     w1, w2, s1, s2 = _weights(mesh, True)
     weights = FusedMoEWeights(w1, s1, None, w2, s2, None)
-    with (mock.patch("tpu_inference.envs.FORCE_MOE_RANDOM_ROUTING",
+    with (mock.patch("vllm_jax.envs.FORCE_MOE_RANDOM_ROUTING",
                      True), mock.patch.object(moe, "fused_moe_func") as
           gmm, pytest.raises(ValueError, match="FORCE_MOE_RANDOM_ROUTING")):
         moe_apply(_layer(), x, gating, weights, MoEBackend.ROUTING_MOE, mesh,
@@ -367,7 +367,7 @@ def test_scatter_mode_follows_the_flag(remote):
     mesh = _make_mesh()
     x, gating = _inputs(mesh, 64)
     w1, w2, s1, s2 = _weights(mesh, True)
-    with (mock.patch("tpu_inference.envs.ROUTING_MOE_REMOTE_SCATTER", remote),
+    with (mock.patch("vllm_jax.envs.ROUTING_MOE_REMOTE_SCATTER", remote),
           mock.patch.object(modular, "routing_moe", fake_kernel)):
         _run_kernel(mesh, x, gating, w1, w2, s1, s2)
     assert [p.remote_scatter for p in plans] == [remote]

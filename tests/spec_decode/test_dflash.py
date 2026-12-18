@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 from flax import nnx
 
-from tpu_inference.spec_decode.jax.dflash import DFlashProposer
+from vllm_jax.spec_decode.jax.dflash import DFlashProposer
 
 
 def _make_single_device_mesh() -> jax.sharding.Mesh:

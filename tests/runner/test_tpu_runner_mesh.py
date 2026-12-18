@@ -17,8 +17,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
-from tpu_inference.runner.tpu_runner import TPUModelRunner
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES
+from vllm_jax.runner.tpu_runner import TPUModelRunner
 
 
 class TestTPUModelRunnerMeshInit:
@@ -71,8 +71,8 @@ class TestTPUModelRunnerMeshInit:
                                                      mock_vllm_config):
         """Test 2d mesh creation without enforced device order."""
         with patch.dict(os.environ, {'NEW_MODEL_DESIGN': ''}), \
-             patch('tpu_inference.runner.tpu_runner.make_optimized_mesh') as mock_make_mesh, \
-             patch('tpu_inference.runner.tpu_runner.logger'):
+             patch('vllm_jax.runner.tpu_runner.make_optimized_mesh') as mock_make_mesh, \
+             patch('vllm_jax.runner.tpu_runner.logger'):
 
             mock_mesh = Mock()
             mock_make_mesh.return_value = mock_mesh
@@ -98,7 +98,7 @@ class TestTPUModelRunnerMeshInit:
 
         with patch.dict(os.environ, {'NEW_MODEL_DESIGN': ''}), \
              patch('jax.sharding.Mesh') as mock_jax_mesh, \
-             patch('tpu_inference.runner.tpu_runner.logger'):
+             patch('vllm_jax.runner.tpu_runner.logger'):
 
             mock_mesh = Mock()
             mock_jax_mesh.return_value = mock_mesh
@@ -119,9 +119,9 @@ class TestTPUModelRunnerMeshInit:
                                               mock_vllm_config):
         """Test new model mesh creation with single slice."""
         with patch.dict(os.environ, {'NEW_MODEL_DESIGN': '1', 'NUM_SLICES': '1'}), \
-             patch('tpu_inference.runner.tpu_runner.mesh_utils') as mock_mesh_utils, \
+             patch('vllm_jax.runner.tpu_runner.mesh_utils') as mock_mesh_utils, \
              patch('jax.sharding.Mesh') as mock_jax_mesh, \
-             patch('tpu_inference.runner.tpu_runner.logger'):
+             patch('vllm_jax.runner.tpu_runner.logger'):
 
             mock_devices_array = Mock()
             mock_mesh_utils.create_device_mesh.return_value = mock_devices_array
@@ -150,9 +150,9 @@ class TestTPUModelRunnerMeshInit:
         """Test new model mesh creation with multiple slices."""
         num_slices = 2
         with patch.dict(os.environ, {'NEW_MODEL_DESIGN': '1', 'NUM_SLICES': str(num_slices)}), \
-             patch('tpu_inference.runner.tpu_runner.mesh_utils') as mock_mesh_utils, \
+             patch('vllm_jax.runner.tpu_runner.mesh_utils') as mock_mesh_utils, \
              patch('jax.sharding.Mesh') as mock_jax_mesh, \
-             patch('tpu_inference.runner.tpu_runner.logger'):
+             patch('vllm_jax.runner.tpu_runner.logger'):
 
             mock_devices_array = Mock()
             mock_mesh_utils.create_hybrid_device_mesh.return_value = mock_devices_array
@@ -189,8 +189,7 @@ class TestTPUModelRunnerMeshInit:
                                                    num_slices,
                                                    expected_dp_inner):
         """Test dp_inner calculation for various num_slices values."""
-        with patch('tpu_inference.runner.tpu_runner.mesh_utils'
-                   ) as mock_mesh_utils:
+        with patch('vllm_jax.runner.tpu_runner.mesh_utils') as mock_mesh_utils:
             mock_mesh_utils.create_hybrid_device_mesh.return_value = Mock()
 
             runner_instance._create_multi_slice_mesh(num_slices)
@@ -226,7 +225,7 @@ class TestAttnDpRingDeviceMesh:
 
     @pytest.mark.parametrize("num_z", [1, 2, 4])
     def test_layout(self, num_z):
-        from tpu_inference.utils import attn_dp_ring_device_mesh
+        from vllm_jax.utils import attn_dp_ring_device_mesh
         devices = _v7x_devices(num_z)
         dp = 2 * num_z
         mesh_shape = (1, dp, 1, 1, 4, 1, 1)
@@ -252,7 +251,7 @@ class TestAttnDpRingDeviceMesh:
             assert len({d.core_on_chip for d in col}) == 1
 
     def test_production_v7x_32(self):
-        from tpu_inference.utils import attn_dp_ring_device_mesh
+        from vllm_jax.utils import attn_dp_ring_device_mesh
         grid = attn_dp_ring_device_mesh((1, 8, 1, 1, 4, 1, 1), MESH_AXIS_NAMES,
                                         _v7x_devices(4))
         col = [tuple(d.coords) for d in grid.reshape(8, 4)[:, 0]]
@@ -268,21 +267,21 @@ class TestAttnDpRingDeviceMesh:
             ((1, 3, 1, 1, 4, 1, 1), 2),  # odd attn_dp
         ])
     def test_unsupported_mesh(self, mesh_shape, num_z):
-        from tpu_inference.utils import attn_dp_ring_device_mesh
+        from vllm_jax.utils import attn_dp_ring_device_mesh
         with pytest.raises(ValueError):
             attn_dp_ring_device_mesh(mesh_shape, MESH_AXIS_NAMES,
                                      _v7x_devices(num_z))
 
     def test_one_host_of_a_larger_slice(self):
         # Under PP a stage gets one host's devices, here the z=2 layer.
-        from tpu_inference.utils import attn_dp_ring_device_mesh
+        from vllm_jax.utils import attn_dp_ring_device_mesh
         grid = attn_dp_ring_device_mesh((1, 2, 1, 1, 4, 1, 1), MESH_AXIS_NAMES,
                                         _v7x_devices(4)[16:24])
         assert [tuple(d.coords)
                 for d in grid.reshape(2, 4)[:, 0]] == [(0, 0, 2), (1, 0, 2)]
 
     def test_unsupported_devices(self):
-        from tpu_inference.utils import attn_dp_ring_device_mesh
+        from vllm_jax.utils import attn_dp_ring_device_mesh
 
         # A 4x2x1 grid of chips (not 2x2xZ).
         devices = _v7x_devices(1) + _v7x_devices(1)
@@ -321,8 +320,8 @@ class TestAttnDpRingDeviceMesh:
         # The ring layout takes precedence over TPU_MESH_SORT_BY_COORDS.
         runner = self._runner(8, 4, _v7x_devices(4))
         with self._env(sort_by_coords), \
-             patch('tpu_inference.runner.tpu_runner.mesh_utils') as mesh_utils, \
-             patch('tpu_inference.runner.tpu_runner.logger'):
+             patch('vllm_jax.runner.tpu_runner.mesh_utils') as mesh_utils, \
+             patch('vllm_jax.runner.tpu_runner.logger'):
             arr = TPUModelRunner._create_single_slice_mesh(runner)
         mesh_utils.create_device_mesh.assert_not_called()
         assert arr.shape == (1, 8, 1, 1, 4, 1, 1)
@@ -331,8 +330,8 @@ class TestAttnDpRingDeviceMesh:
     def test_runner_falls_back(self):
         runner = self._runner(4, 8, _v7x_devices(4))
         with self._env("0"), \
-             patch('tpu_inference.runner.tpu_runner.mesh_utils') as mesh_utils, \
-             patch('tpu_inference.runner.tpu_runner.logger') as logger:
+             patch('vllm_jax.runner.tpu_runner.mesh_utils') as mesh_utils, \
+             patch('vllm_jax.runner.tpu_runner.logger') as logger:
             mesh_utils.create_device_mesh.return_value = "default"
             assert TPUModelRunner._create_single_slice_mesh(
                 runner) == "default"
@@ -342,8 +341,8 @@ class TestAttnDpRingDeviceMesh:
     def test_runner_falls_back_to_sort_by_coords(self):
         runner = self._runner(4, 8, _v7x_devices(4)[::-1])
         with self._env("1"), \
-             patch('tpu_inference.runner.tpu_runner.mesh_utils') as mesh_utils, \
-             patch('tpu_inference.runner.tpu_runner.logger') as logger:
+             patch('vllm_jax.runner.tpu_runner.mesh_utils') as mesh_utils, \
+             patch('vllm_jax.runner.tpu_runner.logger') as logger:
             arr = TPUModelRunner._create_single_slice_mesh(runner)
         mesh_utils.create_device_mesh.assert_not_called()
         assert [d.id for d in arr.flat] == list(range(32))
@@ -353,8 +352,8 @@ class TestAttnDpRingDeviceMesh:
         runner = self._runner(8, 4, _v7x_devices(4) * 2)
         runner.vllm_config.sharding_config.model_dp_size = 2
         with self._env("0"), \
-             patch('tpu_inference.runner.tpu_runner.mesh_utils') as mesh_utils, \
-             patch('tpu_inference.runner.tpu_runner.logger') as logger:
+             patch('vllm_jax.runner.tpu_runner.mesh_utils') as mesh_utils, \
+             patch('vllm_jax.runner.tpu_runner.logger') as logger:
             TPUModelRunner._create_multi_slice_mesh(runner, 2)
         mesh_utils.create_hybrid_device_mesh.assert_called_once()
         assert "TPU_MESH_ATTN_DP_RING" in logger.warning.call_args[0][0]
@@ -362,8 +361,8 @@ class TestAttnDpRingDeviceMesh:
     def test_runner_warns_on_2d_mesh(self):
         runner = self._runner(1, 8, _v7x_devices(1))
         with self._env("0"), \
-             patch('tpu_inference.runner.tpu_runner.make_optimized_mesh') as make_mesh, \
-             patch('tpu_inference.runner.tpu_runner.logger') as logger:
+             patch('vllm_jax.runner.tpu_runner.make_optimized_mesh') as make_mesh, \
+             patch('vllm_jax.runner.tpu_runner.logger') as logger:
             TPUModelRunner._create_2d_mesh(runner)
         make_mesh.assert_called_once()
         assert "TPU_MESH_ATTN_DP_RING" in logger.warning.call_args[0][0]

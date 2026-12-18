@@ -23,9 +23,9 @@ import torchax
 from jax.sharding import Mesh
 from vllm.v1.attention.backend import AttentionType
 
-from tpu_inference.layers.vllm.custom_ops.mla_attention import (
+from vllm_jax.layers.vllm.custom_ops.mla_attention import (
     VllmMLAAttention, VllmMultiHeadLatentAttentionWrapper)
-from tpu_inference.models.vllm.vllm_model_wrapper_context import (
+from vllm_jax.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context, set_vllm_model_wrapper_context)
 
 
@@ -142,8 +142,7 @@ class TestVllmTPUMLAAttention:
             assert not attn.W_UV.requires_grad
 
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.mla_attention.get_attention_context"
-    )
+        "vllm_jax.layers.vllm.custom_ops.mla_attention.get_attention_context")
     @patch(
         "vllm.model_executor.layers.attention.mla_attention.MLAAttention.__init__",
         autospec=True)
@@ -206,8 +205,7 @@ class TestVllmTPUMLAAttention:
 
     @patch("torch.ops.vllm.maybe_calc_kv_scales", create=True)
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.mla_attention.get_attention_context"
-    )
+        "vllm_jax.layers.vllm.custom_ops.mla_attention.get_attention_context")
     @patch(
         "vllm.model_executor.layers.attention.mla_attention.MLAAttention.__init__",
         autospec=True)
@@ -255,9 +253,8 @@ class TestVllmTPUMLAAttention:
 
 class TestVllmTPUMultiHeadLatentAttentionWrapper:
 
-    @patch(
-        "tpu_inference.layers.vllm.custom_ops.mla_attention.VllmMLAAttention",
-        autospec=True)
+    @patch("vllm_jax.layers.vllm.custom_ops.mla_attention.VllmMLAAttention",
+           autospec=True)
     def test_init(self, mock_tpu_mla_attn):
         mla_modules = MagicMock()
         mla_modules.fused_qkv_a_proj = "fused_qkv_a_proj"

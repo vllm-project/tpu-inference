@@ -16,13 +16,13 @@ import sys
 from unittest.mock import MagicMock, patch
 
 # Install a mock `tpu_raiden` in sys.modules BEFORE importing pytest / vllm /
-# tpu_inference / the connector. This lets the tests run even when the real
+# vllm_jax / the connector. This lets the tests run even when the real
 # tpu_raiden is NOT installed, and is intentionally done first because:
 #   - the connector's module-level `from tpu_raiden import ...` resolves to these
 #     mocks (otherwise it caches None and raises ImportError at use time), and
-#   - tpu_inference's engine-first `import tpu_raiden.frameworks.jax._tpu_raiden_jax`
+#   - vllm_jax's engine-first `import tpu_raiden.frameworks.jax._tpu_raiden_jax`
 #     resolves through this mock (submodule import -> ModuleNotFoundError, which
-#     tpu_inference swallows) instead of loading the real engine .so -- which would
+#     vllm_jax swallows) instead of loading the real engine .so -- which would
 #     crash on a standalone import. So the mock also shadows a real install.
 mock_raiden = MagicMock()
 mock_raiden.KVCacheManager = MagicMock()
@@ -52,7 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import \
 from vllm.v1.core.sched.output import SchedulerOutput  # noqa: E402
 from vllm.v1.request import Request  # noqa: E402
 
-from tpu_inference.offload.raiden_offload_connector import (  # noqa: E402
+from vllm_jax.offload.raiden_offload_connector import (  # noqa: E402
     KVRaidenConnectorStats, RaidenConnectorMetadata, RaidenLoadSpec,
     RaidenLocator, RaidenOffloadConnector, RaidenOffloadConnectorScheduler,
     RaidenOffloadConnectorWorker, RaidenSaveSpec)
@@ -437,7 +437,7 @@ def test_worker_get_finished_unlocks_on_save_failure():
 
     # The failure path logs logger.error(...); patch the logger so the expected
     # error message doesn't pollute test output, and assert it was emitted.
-    with patch("tpu_inference.offload.raiden_offload_connector.logger") \
+    with patch("vllm_jax.offload.raiden_offload_connector.logger") \
             as mock_logger:
         worker.get_finished(set())
     mock_logger.error.assert_called_once()

@@ -18,8 +18,7 @@ from unittest.mock import MagicMock, patch
 import jax.numpy as jnp
 import pytest
 
-from tpu_inference.kernels.experimental.batched_rpa import (configs,
-                                                            tuned_params)
+from vllm_jax.kernels.experimental.batched_rpa import configs, tuned_params
 
 
 def _create_mock_tpu_info(

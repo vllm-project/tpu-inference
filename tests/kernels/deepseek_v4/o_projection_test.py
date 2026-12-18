@@ -18,7 +18,7 @@ from absl.testing import absltest, parameterized
 
 from tests.kernels.deepseek_v4.rope_test import (make_cos_sin_cache,
                                                  rope_ref_impl)
-from tpu_inference.kernels.experimental.deepseek_v4.o_projection import (
+from vllm_jax.kernels.experimental.deepseek_v4.o_projection import (
     LANE, gather_cos_sin, wo_a_projection)
 
 # DeepSeek-V4: head_dim 512, qk_rope_head_dim 64, 8 heads per group.

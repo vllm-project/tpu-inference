@@ -39,15 +39,15 @@ from vllm.model_executor.layers.linear import (ColumnParallelLinear,
                                                RowParallelLinear)
 
 from tests.layers.common import utils as test_utils
-from tpu_inference import envs
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.common.quantization.configs import QuantLinearConfig
-from tpu_inference.layers.common.sharding import ShardingAxisName
-from tpu_inference.layers.vllm.interface.moe import FusedMoEFactory
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
-from tpu_inference.layers.vllm.quantization.fp8 import (VllmFp8Config,
-                                                        VllmFp8LinearMethod,
-                                                        VllmFp8MoEMethod)
+from vllm_jax import envs
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.common.quantization.configs import QuantLinearConfig
+from vllm_jax.layers.common.sharding import ShardingAxisName
+from vllm_jax.layers.vllm.interface.moe import FusedMoEFactory
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.layers.vllm.quantization.fp8 import (VllmFp8Config,
+                                                   VllmFp8LinearMethod,
+                                                   VllmFp8MoEMethod)
 
 P = PartitionSpec
 MODELS = [
@@ -685,7 +685,7 @@ def test_fp8_moe_incremental_loading_trigger():
     fp8_config.weight_block_size = [128, 128]
 
     with patch(
-            "tpu_inference.layers.vllm.quantization.fp8.select_moe_backend_from_fused_moe_config"
+            "vllm_jax.layers.vllm.quantization.fp8.select_moe_backend_from_fused_moe_config"
     ):
         method = VllmFp8MoEMethod(fp8_config, layer, mesh)
 
@@ -735,7 +735,7 @@ def _make_fp8_moe_method_and_layer(mesh):
     fp8_config.weight_block_size = [128, 128]
 
     with patch(
-            "tpu_inference.layers.vllm.quantization.fp8.select_moe_backend_from_fused_moe_config"
+            "vllm_jax.layers.vllm.quantization.fp8.select_moe_backend_from_fused_moe_config"
     ):
         method = VllmFp8MoEMethod(fp8_config,
                                   MagicMock(moe_config=mock_moe_config), mesh)
@@ -758,9 +758,9 @@ def test_fp8_moe_weight_loads_follow_moe_stage_weights_on_host(stage_on_host):
     mesh = test_utils.get_spmd_mesh(jax.local_device_count())
     method, layer = _make_fp8_moe_method_and_layer(mesh)
 
-    with patch("tpu_inference.layers.vllm.quantization.fp8._load_weight_for_layer"
+    with patch("vllm_jax.layers.vllm.quantization.fp8._load_weight_for_layer"
                ) as mock_load, \
-         patch("tpu_inference.layers.vllm.quantization.fp8.process_quantized_moe_weights",
+         patch("vllm_jax.layers.vllm.quantization.fp8.process_quantized_moe_weights",
                side_effect=_StopAfterLoads), \
          patch.object(envs, "MOE_STAGE_WEIGHTS_ON_HOST", stage_on_host):
         with pytest.raises(_StopAfterLoads):
@@ -787,9 +787,9 @@ def test_fp8_moe_weight_loads_do_not_stage_on_host_by_default(
     mesh = test_utils.get_spmd_mesh(jax.local_device_count())
     method, layer = _make_fp8_moe_method_and_layer(mesh)
 
-    with patch("tpu_inference.layers.vllm.quantization.fp8._load_weight_for_layer"
+    with patch("vllm_jax.layers.vllm.quantization.fp8._load_weight_for_layer"
                ) as mock_load, \
-         patch("tpu_inference.layers.vllm.quantization.fp8.process_quantized_moe_weights",
+         patch("vllm_jax.layers.vllm.quantization.fp8.process_quantized_moe_weights",
                side_effect=_StopAfterLoads):
         with pytest.raises(_StopAfterLoads):
             method.process_weights_after_loading(layer)

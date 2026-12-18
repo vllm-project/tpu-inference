@@ -28,9 +28,9 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 
 # yapf: disable
 from tests.layers.common import utils as test_utils
-from tpu_inference.layers.vllm.interface.moe import FusedMoEFactory
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
-from tpu_inference.layers.vllm.quantization.compressed_tensors.compressed_tensors_moe import \
+from vllm_jax.layers.vllm.interface.moe import FusedMoEFactory
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.layers.vllm.quantization.compressed_tensors.compressed_tensors_moe import \
     VllmCompressedTensorsW8A8Fp8MoEMethod
 
 # yapf: enable
@@ -42,7 +42,7 @@ MODEL = 'BCCard/Qwen3-30B-A3B-FP8-Dynamic'
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+    with patch("vllm_jax.distributed.jax_parallel_state.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -133,7 +133,7 @@ def test_fused_moe_method(mesh, num_tokens, intermediate_size, hidden_size,
     vllm_config = engine_args.create_engine_config()
     vllm_config.additional_config["enable_sp"] = False
 
-    # Call tpu_inference code
+    # Call vllm_jax code
     vllm_config.model_config.dtype = torch.bfloat16
     quant_config = get_tpu_quantization_config(vllm_config, mesh)
     weight_quant = quant_config.target_scheme_map['Linear']['weights']

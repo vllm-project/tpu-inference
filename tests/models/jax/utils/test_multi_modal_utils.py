@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu_inference.models.jax.utils.multi_modal_utils import (
+from vllm_jax.models.jax.utils.multi_modal_utils import (
     MultiModalEmbeddings, NestedTensors, flatten_embeddings,
     flatten_pad_mm_embeds, merge_multimodal_embeddings,
     sanity_check_mm_encoder_outputs)
@@ -285,7 +285,7 @@ def test_convert_torch_bf16_tensor_is_bit_exact():
     """torch bf16 -> jax bf16 must be a bit-exact reinterpretation."""
     import torch
 
-    from tpu_inference.models.jax.utils.multi_modal_utils import \
+    from vllm_jax.models.jax.utils.multi_modal_utils import \
         convert_torch_tensor_to_jax
 
     t = torch.randn(2, 3, 14, 14, dtype=torch.float32).to(torch.bfloat16)
@@ -303,7 +303,7 @@ def test_convert_torch_bf16_tensor_is_bit_exact():
 def test_convert_torch_f32_tensor():
     import torch
 
-    from tpu_inference.models.jax.utils.multi_modal_utils import \
+    from vllm_jax.models.jax.utils.multi_modal_utils import \
         convert_torch_tensor_to_jax
 
     t = torch.arange(12, dtype=torch.float32).reshape(3, 4)

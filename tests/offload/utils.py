@@ -37,7 +37,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tpu_inference.offload.tpu_offload_connector import (
+from vllm_jax.offload.tpu_offload_connector import (  # yapf: disable
     KVOffloadConnectorStats, TPUOffloadConnector, TPUOffloadConnectorMetadata)
 
 EOS_TOKEN_ID = 50256
@@ -164,8 +164,7 @@ class TPURequestRunner:
             # vLLM resolves the connector class when VllmConfig is built, so an
             # external connector needs its module path (as in production).
             kv_connector="TPUOffloadConnector",
-            kv_connector_module_path=
-            "tpu_inference.offload.tpu_offload_connector",
+            kv_connector_module_path="vllm_jax.offload.tpu_offload_connector",
         )
         vllm_config.scheduler_config.async_scheduling = async_scheduling
         kv_cache_groups = [

@@ -22,10 +22,9 @@ from flax import nnx
 from jax.sharding import Mesh
 from transformers import Qwen3Config
 
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.models.jax.dflash import (DFlashAttention,
-                                             DFlashDecoderLayer,
-                                             DFlashForCausalLM, DFlashMLP)
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.models.jax.dflash import (DFlashAttention, DFlashDecoderLayer,
+                                        DFlashForCausalLM, DFlashMLP)
 
 
 def _make_attention_metadata(query_start_loc: list[int],
@@ -145,7 +144,7 @@ def dummy_attention(kv_cache, q, k, v, *args, **kwargs):
 
 
 @patch(
-    "tpu_inference.models.jax.dflash.attention",
+    "vllm_jax.models.jax.dflash.attention",
     side_effect=dummy_attention,
 )
 def test_dflash_attention(mock_attn, hf_config, mesh):
@@ -197,7 +196,7 @@ def test_dflash_mlp(hf_config, mesh):
 
 
 @patch(
-    "tpu_inference.models.jax.dflash.attention",
+    "vllm_jax.models.jax.dflash.attention",
     side_effect=dummy_attention,
 )
 def test_dflash_decoder_layer(mock_attn, hf_config, mesh):
@@ -235,7 +234,7 @@ def test_dflash_decoder_layer(mock_attn, hf_config, mesh):
 
 
 @patch(
-    "tpu_inference.models.jax.dflash.attention",
+    "vllm_jax.models.jax.dflash.attention",
     side_effect=dummy_attention,
 )
 def test_dflash_for_causal_lm(mock_attn, hf_config, mesh):
@@ -306,9 +305,9 @@ def test_dflash_weight_loader(hf_config, mesh):
             mesh=mesh,
         )
     with patch(
-            "tpu_inference.models.jax.dflash.load_hf_weights"
+            "vllm_jax.models.jax.dflash.load_hf_weights"
     ) as mock_load_hf, patch(
-            "tpu_inference.models.jax.utils.weight_utils.model_weights_generator"
+            "vllm_jax.models.jax.utils.weight_utils.model_weights_generator"
     ) as mock_generator:
         with jax.set_mesh(mesh):
             model.load_weights(rng_key)

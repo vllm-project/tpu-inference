@@ -18,8 +18,8 @@ from flax import nnx
 from jax.sharding import Mesh
 from vllm.config import ModelConfig, VllmConfig
 
-from tpu_inference.layers.jax.norm import JaxLayerNorm, JaxRmsNorm
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.layers.jax.norm import JaxLayerNorm, JaxRmsNorm
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
 
 
 class TestJaxRmsNorm:

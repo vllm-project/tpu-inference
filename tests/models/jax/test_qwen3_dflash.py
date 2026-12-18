@@ -24,10 +24,12 @@ from flax import nnx
 from jax.sharding import Mesh
 from transformers import Qwen3Config
 
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.models.jax.qwen3_dflash import (
-    Qwen3DFlashAttention, Qwen3DFlashDecoderLayer, Qwen3DFlashForCausalLM,
-    _build_target_layer_ids, _get_dflash_target_layer_ids)
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.models.jax.qwen3_dflash import (Qwen3DFlashAttention,
+                                              Qwen3DFlashDecoderLayer,
+                                              Qwen3DFlashForCausalLM,
+                                              _build_target_layer_ids,
+                                              _get_dflash_target_layer_ids)
 
 
 # ----- Existing Tests for Layer IDs -----
@@ -192,7 +194,7 @@ def _make_attention_metadata(query_start_loc: list[int]) -> AttentionMetadata:
 # ----- Component tests -----
 @pytest.mark.parametrize("dflash_impl", ["concat_dense", "additive_legacy"])
 @patch(
-    "tpu_inference.models.jax.qwen3_dflash.attention",
+    "vllm_jax.models.jax.qwen3_dflash.attention",
     side_effect=dummy_attention,
 )
 def test_qwen3_dflash_attention(mock_attn, dflash_impl, hf_configs, mesh):
@@ -244,7 +246,7 @@ def test_qwen3_dflash_attention(mock_attn, dflash_impl, hf_configs, mesh):
 
 
 @patch(
-    "tpu_inference.models.jax.qwen3_dflash.attention",
+    "vllm_jax.models.jax.qwen3_dflash.attention",
     side_effect=dummy_attention,
 )
 def test_qwen3_dflash_decoder_layer(mock_attn, hf_configs, mesh):
@@ -292,7 +294,7 @@ def test_qwen3_dflash_decoder_layer(mock_attn, hf_configs, mesh):
 
 
 @patch(
-    "tpu_inference.models.jax.qwen3_dflash.attention",
+    "vllm_jax.models.jax.qwen3_dflash.attention",
     side_effect=dummy_attention,
 )
 def test_qwen3_dflash_for_causal_lm(mock_attn, hf_configs, mesh):
@@ -373,9 +375,9 @@ def test_qwen3_dflash_weight_loader(hf_configs, mesh):
         )
 
     with patch(
-            "tpu_inference.models.jax.qwen3_dflash.load_hf_weights"
+            "vllm_jax.models.jax.qwen3_dflash.load_hf_weights"
     ) as mock_load_hf, patch(
-            "tpu_inference.models.jax.utils.weight_utils.model_weights_generator"
+            "vllm_jax.models.jax.utils.weight_utils.model_weights_generator"
     ) as mock_generator:
         with jax.set_mesh(mesh):
             model.load_weights(rng_key)

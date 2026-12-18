@@ -17,8 +17,8 @@ from unittest import mock
 import jax.numpy as jnp
 import pytest
 
-from tpu_inference.kernels.experimental.batched_rpa import configs
-from tpu_inference.kernels.experimental.batched_rpa.tuned_params import (
+from vllm_jax.kernels.experimental.batched_rpa import configs
+from vllm_jax.kernels.experimental.batched_rpa.tuned_params import (
     TunableParams, TuningKey, get_tuned_params)
 
 # ---------------------------------------------------------------------------
@@ -63,11 +63,11 @@ def test_get_tuned_params_fallback_to_calculate_block_sizes():
     decode_bs = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=1, batch_size=1)
     prefill_bs = configs.BlockSizes(bq_sz=2, bq_c_sz=2, bkv_sz=2, batch_size=2)
 
-    import tpu_inference.kernels.experimental.batched_rpa.tuned_params as tp_module
+    import vllm_jax.kernels.experimental.batched_rpa.tuned_params as tp_module
 
     with mock.patch.dict(tp_module.tuned_params_mapping, {}, clear=True), \
          mock.patch(
-             "tpu_inference.kernels.experimental.batched_rpa.tuned_params"
+             "vllm_jax.kernels.experimental.batched_rpa.tuned_params"
              ".calculate_block_sizes",
              return_value=(decode_bs, prefill_bs),
          ) as mock_calc:
@@ -95,14 +95,14 @@ def test_get_tuned_params_populated_mapping_hit():
     """When the key is present in tuned_params_mapping the pre-tuned
     BlockSizes should be returned without calling calculate_block_sizes."""
 
-    import tpu_inference.kernels.experimental.batched_rpa.tuned_params as tp_module
+    import vllm_jax.kernels.experimental.batched_rpa.tuned_params as tp_module
 
     key = TuningKey.from_config(_MODEL_CONFIG, _SERVE_CONFIG, case='decode')
     mapping = {key: _TUNABLE}
 
     with mock.patch.dict(tp_module.tuned_params_mapping, mapping, clear=True), \
          mock.patch(
-             "tpu_inference.kernels.experimental.batched_rpa.tuned_params"
+             "vllm_jax.kernels.experimental.batched_rpa.tuned_params"
              ".calculate_block_sizes",
          ) as mock_calc:
 

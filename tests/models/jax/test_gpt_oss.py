@@ -21,7 +21,7 @@ import numpy as np
 from jax.sharding import Mesh
 from vllm.config import AuxOutputConfig
 
-from tpu_inference.models.jax.gpt_oss import GptOss
+from vllm_jax.models.jax.gpt_oss import GptOss
 
 
 class MockHFConfigDirectTheta:

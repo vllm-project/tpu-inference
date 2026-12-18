@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from tpu_inference.layers.jax.sample.sampling_metadata import (
+from vllm_jax.layers.jax.sample.sampling_metadata import (
     DEFAULT_SAMPLING_PARAMS, TPUSupportedSamplingMetadata)
 
 ## Mocks and Fixtures
@@ -197,7 +197,7 @@ def test_from_input_batch_with_dp_sharding(mesh: Mesh):
 def test_from_input_batch_puts_sampling_params_together(mesh: Mesh):
     """temperature, top_p and top_k go to the devices in one device_array
     call, with the requested sharding."""
-    from tpu_inference.layers.jax.sample import sampling_metadata
+    from vllm_jax.layers.jax.sample import sampling_metadata
     padded_num_reqs = len(mesh.devices.flat) * 2
     mock_batch = MockInputBatch(
         all_greedy=False,

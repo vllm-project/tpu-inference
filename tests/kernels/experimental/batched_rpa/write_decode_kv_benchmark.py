@@ -32,11 +32,10 @@ import numpy as np
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
-from tpu_inference.kernels.experimental.batched_rpa.wrapper import \
+from vllm_jax.kernels.experimental.batched_rpa.wrapper import \
     get_kv_cache_shape
-from tpu_inference.kernels.experimental.batched_rpa.write_kv import \
-    write_decode_kv
-from tpu_inference.layers.common.cp_attention import merge_kv
+from vllm_jax.kernels.experimental.batched_rpa.write_kv import write_decode_kv
+from vllm_jax.layers.common.cp_attention import merge_kv
 
 # ── Config ────────────────────────────────────────────────────────────────────
 DCP_SIZE = int(os.environ.get("DCP_SIZE", 2))

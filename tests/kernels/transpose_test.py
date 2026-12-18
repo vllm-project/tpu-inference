@@ -23,8 +23,8 @@ from jax import shard_map
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
-from tpu_inference.kernels.mla.v2.transpose import (prev_closest_valid_divisor,
-                                                    xpose_full, xpose_pipeline)
+from vllm_jax.kernels.mla.v2.transpose import (prev_closest_valid_divisor,
+                                               xpose_full, xpose_pipeline)
 
 
 def benchmark_op(name, op_func, input_data, number=10):
@@ -191,8 +191,7 @@ class TestXposePipelineTiling(parameterized.TestCase):
 
         # We patch the module-level logger and force a JIT retrace so the
         # warning fires regardless of absltest's logging capture behavior.
-        with patch('tpu_inference.kernels.mla.v2.transpose.logger'
-                   ) as mock_logger:
+        with patch('vllm_jax.kernels.mla.v2.transpose.logger') as mock_logger:
             result = xpose_pipeline(input_data,
                                     transpose_axes=(1, 0, 2),
                                     n_tile=160,
@@ -232,7 +231,7 @@ class TestXposePipelineTiling(parameterized.TestCase):
         input_data = jax.random.normal(jax.random.PRNGKey(0),
                                        shape,
                                        dtype=jnp.float8_e4m3fn)
-        with self.assertNoLogs('tpu_inference.kernels.mla.v2.transpose',
+        with self.assertNoLogs('vllm_jax.kernels.mla.v2.transpose',
                                level='WARNING'):
             result = xpose_pipeline(input_data,
                                     transpose_axes=(1, 0, 2),

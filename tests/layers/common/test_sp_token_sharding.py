@@ -46,18 +46,16 @@ from vllm.model_executor.layers.linear import (ColumnParallelLinear,
                                                ReplicatedLinear,
                                                RowParallelLinear)
 
-from tpu_inference.layers.common import fused_moe_gmm
-from tpu_inference.layers.common import linear as common_linear
-from tpu_inference.layers.common import quant_methods
-from tpu_inference.layers.common import sharding as common_sharding
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  ShardingAxisName,
-                                                  ShardingAxisNameBase)
-from tpu_inference.layers.vllm.custom_ops import fused_moe as vllm_fused_moe
-from tpu_inference.layers.vllm.interface import moe as vllm_moe_interface
-from tpu_inference.layers.vllm.quantization.configs import \
-    VllmQuantLinearConfig
+from vllm_jax.layers.common import fused_moe_gmm
+from vllm_jax.layers.common import linear as common_linear
+from vllm_jax.layers.common import quant_methods
+from vllm_jax.layers.common import sharding as common_sharding
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.common.sharding import (MESH_AXIS_NAMES, ShardingAxisName,
+                                             ShardingAxisNameBase)
+from vllm_jax.layers.vllm.custom_ops import fused_moe as vllm_fused_moe
+from vllm_jax.layers.vllm.interface import moe as vllm_moe_interface
+from vllm_jax.layers.vllm.quantization.configs import VllmQuantLinearConfig
 
 requires_8_devices = pytest.mark.skipif(len(jax.devices()) < 8,
                                         reason="needs 8 devices")

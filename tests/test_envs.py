@@ -3,8 +3,8 @@
 
 import pytest
 
-import tpu_inference.envs as envs
-from tpu_inference.envs import enable_envs_cache, environment_variables
+import vllm_jax.envs as envs
+from vllm_jax.envs import enable_envs_cache, environment_variables
 
 
 def test_getattr_without_cache(monkeypatch: pytest.MonkeyPatch):

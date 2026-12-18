@@ -19,9 +19,8 @@ import torch.nn as nn
 import torchax
 from torchax.interop import jax_view, torch_view
 
-from tpu_inference.models.vllm.experimental.model_patcher import patch_mm_model
-from tpu_inference.runner.mm_encoder_jit_manager import \
-    _TorchaxEncoderModelAdapter
+from vllm_jax.models.vllm.experimental.model_patcher import patch_mm_model
+from vllm_jax.runner.mm_encoder_jit_manager import _TorchaxEncoderModelAdapter
 
 
 class _DummyEncoder(nn.Module):

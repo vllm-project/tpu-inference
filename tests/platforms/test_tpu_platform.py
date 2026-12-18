@@ -21,10 +21,10 @@ import pytest
 import torch
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 
-from tpu_inference import envs
-from tpu_inference.core.mamba_prefix_caching import (
-    mamba_prefix_caching_enabled, set_mamba_prefix_caching)
-from tpu_inference.platforms.tpu_platform import TpuPlatform
+from vllm_jax import envs
+from vllm_jax.core.mamba_prefix_caching import (mamba_prefix_caching_enabled,
+                                                set_mamba_prefix_caching)
+from vllm_jax.platforms.tpu_platform import TpuPlatform
 
 
 class TestTpuPlatform:
@@ -70,7 +70,7 @@ class TestTpuPlatform:
         mock_chip_type = MagicMock()
         mock_chip_type.name = chip_name
 
-        with patch('tpu_inference.platforms.tpu_platform.init_logger'), \
+        with patch('vllm_jax.platforms.tpu_platform.init_logger'), \
              patch('tpu_info.device.get_local_chips', return_value=(mock_chip_type, None)), \
              patch('vllm.envs.VLLM_TPU_USING_PATHWAYS', False):
             assert TpuPlatform.fp8_dtype() == expected_dtype
@@ -88,7 +88,7 @@ class TestTpuPlatform:
         assert TpuPlatform.get_lora_vocab_padding_size() == 1
         assert TpuPlatform.current_device().type == "cpu"
 
-        expected_punica = "tpu_inference.lora.torch_punica_tpu.PunicaWrapperTPU"
+        expected_punica = "vllm_jax.lora.torch_punica_tpu.PunicaWrapperTPU"
         assert TpuPlatform.get_punica_wrapper() == expected_punica
 
         expected_communicator = "vllm.distributed.device_communicators.tpu_communicator.TpuCommunicator"
@@ -167,7 +167,7 @@ class TestTpuPlatform:
         with pytest.raises(NotImplementedError):
             TpuPlatform.get_device_total_memory()
 
-    @patch('tpu_inference.platforms.tpu_platform.jax.local_devices')
+    @patch('vllm_jax.platforms.tpu_platform.jax.local_devices')
     def test_mem_get_info(self, mock_local_devices):
         mock_dev1 = MagicMock()
         mock_dev1.memory_stats.return_value = {
@@ -191,12 +191,12 @@ class TestTpuPlatform:
         assert min_val == jnp.finfo(jnp.float32).min
         assert max_val == jnp.finfo(jnp.float32).max
 
-    @patch('tpu_inference.platforms.tpu_platform.vllm_envs')
+    @patch('vllm_jax.platforms.tpu_platform.vllm_envs')
     def test_get_device_name_pathways(self, mock_envs):
         mock_envs.VLLM_TPU_USING_PATHWAYS = True
         assert TpuPlatform.get_device_name() == "TPU v6 lite"
 
-    @patch('tpu_inference.platforms.tpu_platform.vllm_envs')
+    @patch('vllm_jax.platforms.tpu_platform.vllm_envs')
     def test_get_device_name_exception(self, mock_envs):
         mock_envs.VLLM_TPU_USING_PATHWAYS = False
         mock_device = MagicMock()
@@ -225,7 +225,7 @@ class TestTpuPlatform:
 
     def test_get_attn_backend_cls_mla(self):
         with patch.dict('sys.modules',
-                        {'tpu_inference.layers.vllm.backends': MagicMock()}):
+                        {'vllm_jax.layers.vllm.backends': MagicMock()}):
             with patch(
                     "vllm.v1.attention.backends.registry.AttentionBackendEnum"
             ) as mock_attn_enum:
@@ -240,7 +240,7 @@ class TestTpuPlatform:
 
     def test_get_attn_backend_cls_fallback(self):
         with patch.dict('sys.modules',
-                        {'tpu_inference.layers.vllm.backends': MagicMock()}):
+                        {'vllm_jax.layers.vllm.backends': MagicMock()}):
             with patch(
                     "vllm.v1.attention.backends.registry.AttentionBackendEnum"
             ) as mock_attn_enum:
@@ -256,7 +256,7 @@ class TestTpuPlatform:
                 res = TpuPlatform.get_attn_backend_cls(selected, config)
                 assert res == "flash_path"
 
-    @patch('tpu_inference.platforms.tpu_platform.vllm_envs')
+    @patch('vllm_jax.platforms.tpu_platform.vllm_envs')
     def test_check_and_update_config_pathways_assert(self, mock_envs,
                                                      vllm_config):
         mock_envs.VLLM_TPU_USING_PATHWAYS = True
@@ -271,12 +271,10 @@ class TestTpuPlatform:
         ("flax_nnx", None, False),
         ("vllm", None, True),
     ])
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     def test_check_and_update_config_mm_device_do_normalize(
             self, mock_update, mock_sharding, vllm_config, impl_type, resolved,
             expected_flag):
@@ -295,9 +293,9 @@ class TestTpuPlatform:
         vllm_config.model_config.multimodal_config = mm_cfg
 
         with patch(
-                "tpu_inference.platforms.tpu_platform.envs.MODEL_IMPL_TYPE",
+                "vllm_jax.platforms.tpu_platform.envs.MODEL_IMPL_TYPE",
                 impl_type), \
-             patch("tpu_inference.models.common.model_loader."
+             patch("vllm_jax.models.common.model_loader."
                    "resolve_model_architecture",
                    return_value=resolved):
             TpuPlatform.check_and_update_config(vllm_config)
@@ -311,17 +309,14 @@ class TestTpuPlatform:
         (True, "continue_decode", True),
         (False, None, True),
     ])
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     # The real patch rewrites vLLM's Scheduler for the rest of the pytest
     # process; tests/core/test_sched_utils.py then applies it a second time.
     @patch(
-        "tpu_inference.core.sched.utils.patch_vllm_scheduler_for_continue_decode"
-    )
+        "vllm_jax.core.sched.utils.patch_vllm_scheduler_for_continue_decode")
     def test_check_and_update_config_hybrid_prefix_caching(
             self, mock_continue_decode_patch, mock_update, mock_sharding,
             vllm_config, is_hybrid, unsupported, expected_prefix_caching):
@@ -366,12 +361,10 @@ class TestTpuPlatform:
             assert not mamba_prefix_caching_enabled(vllm_config.cache_config)
             assert vllm_config.cache_config.mamba_block_size == 4096
 
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     def test_check_and_update_config_rejects_mamba_cache_mode_all(
             self, mock_update, mock_sharding, vllm_config):
         """'all' keeps a state per block of the sequence, not per request.
@@ -393,12 +386,10 @@ class TestTpuPlatform:
                            match="'all' is not supported on TPU"):
             TpuPlatform.check_and_update_config(vllm_config)
 
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     def test_check_and_update_config_hybrid_prefix_match_unit_raises(
             self, mock_update, mock_sharding, vllm_config):
         vllm_config.parallel_config.pipeline_parallel_size = 1
@@ -419,12 +410,10 @@ class TestTpuPlatform:
         ):
             TpuPlatform.check_and_update_config(vllm_config)
 
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     def test_check_and_update_config_single_host_uni(self, mock_update,
                                                      mock_sharding,
                                                      vllm_config):
@@ -444,12 +433,10 @@ class TestTpuPlatform:
         assert vllm_config.sharding_config == mock_sharding.from_vllm_config.return_value
         mock_update.assert_called_once_with(vllm_config)
 
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     def test_check_and_update_config_single_host_multiproc(
             self, mock_update, mock_sharding, vllm_config):
         vllm_config.parallel_config.pipeline_parallel_size = 2
@@ -457,39 +444,35 @@ class TestTpuPlatform:
 
         with patch.dict(
                 'sys.modules',
-            {'tpu_inference.executors.multiproc_executor': MagicMock()}):
-            from tpu_inference.executors.multiproc_executor import \
-                MultiprocExecutor
+            {'vllm_jax.executors.multiproc_executor': MagicMock()}):
+            from vllm_jax.executors.multiproc_executor import MultiprocExecutor
             TpuPlatform.check_and_update_config(vllm_config)
             assert vllm_config.parallel_config.distributed_executor_backend == MultiprocExecutor
 
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "ray")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "ray")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     def test_check_and_update_config_ray_v2(self, mock_update, mock_sharding,
                                             vllm_config):
         vllm_config.cache_config = None
 
         with patch.dict(
-                'sys.modules', {
-                    'tpu_inference.executors.ray_distributed_executor_v2':
-                    MagicMock(),
-                    'vllm.v1.executor.ray_executor_v2': MagicMock()
-                }):
-            from tpu_inference.executors.ray_distributed_executor_v2 import \
+                'sys.modules',
+            {
+                'vllm_jax.executors.ray_distributed_executor_v2': MagicMock(),
+                'vllm.v1.executor.ray_executor_v2': MagicMock()
+            }):
+            from vllm_jax.executors.ray_distributed_executor_v2 import \
                 RayDistributedExecutorV2
             TpuPlatform.check_and_update_config(vllm_config)
             assert vllm_config.parallel_config.distributed_executor_backend == RayDistributedExecutorV2
 
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
            "unknown_backend")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     def test_check_and_update_config_unknown(self, mock_update, mock_sharding,
                                              vllm_config):
         vllm_config.cache_config = None
@@ -498,13 +481,11 @@ class TestTpuPlatform:
         # Fallback behaviour defaults to `uni`
         assert vllm_config.parallel_config.distributed_executor_backend == "uni"
 
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
-    @patch("tpu_inference.platforms.tpu_platform.logger")
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
+    @patch("vllm_jax.platforms.tpu_platform.logger")
     def test_check_and_update_config_block_size(self, mock_logger, mock_update,
                                                 mock_sharding, vllm_config):
         mock_pallas = MagicMock()
@@ -518,7 +499,7 @@ class TestTpuPlatform:
 
         with patch.dict(
                 'sys.modules', {
-                    'tpu_inference.layers.vllm.backends.flash_attn':
+                    'vllm_jax.layers.vllm.backends.flash_attn':
                     MagicMock(PallasAttentionBackend=mock_pallas)
                 }):
             TpuPlatform.check_and_update_config(vllm_config)
@@ -555,7 +536,7 @@ class TestTpuPlatform:
 
         with patch.object(TpuPlatform, '_find_non_ssm_backends', return_value=[mock_backend]), \
              patch('vllm.model_executor.models.ModelRegistry.resolve_model_cls', return_value=(mock_backend, MagicMock())), \
-             patch("tpu_inference.envs.USE_BATCHED_RPA_KERNEL", enable_batch_rpa):
+             patch("vllm_jax.envs.USE_BATCHED_RPA_KERNEL", enable_batch_rpa):
             TpuPlatform.update_block_size_for_backend(vllm_config)
 
         assert vllm_config.cache_config.block_size == expected_block_size
@@ -576,7 +557,7 @@ class TestTpuPlatform:
             TpuPlatform.update_block_size_for_backend(vllm_config)
 
     @patch(
-        "tpu_inference.core.hybrid_coordinator.maybe_install_hybrid_coordinator_hooks"
+        "vllm_jax.core.hybrid_coordinator.maybe_install_hybrid_coordinator_hooks"
     )
     def test_update_block_size_for_backend_align_hooks_and_spec_limit(
             self, mock_maybe_install, vllm_config):
@@ -613,15 +594,11 @@ class TestTpuPlatform:
             ("mtp", True, 2, False),
         ],
     )
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
-    @patch(
-        "tpu_inference.core.hybrid_coordinator.install_hybrid_coordinator_hooks"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
+    @patch("vllm_jax.core.hybrid_coordinator.install_hybrid_coordinator_hooks")
     def test_align_mode_kept_for_ngram_and_mtp_spec_decode_disabled_for_others(
             self, mock_install_hooks, mock_dp_update, mock_sharding,
             vllm_config, method, batched_rpa, pp_size, expect_align):
@@ -638,10 +615,9 @@ class TestTpuPlatform:
             method=method, num_speculative_tokens=3)
 
         with patch(
-                "tpu_inference.executors.multiproc_executor.MultiprocExecutor"
-        ), patch(
-                "tpu_inference.platforms.tpu_platform.envs.USE_BATCHED_RPA_KERNEL",
-                batched_rpa):
+                "vllm_jax.executors.multiproc_executor.MultiprocExecutor"
+        ), patch("vllm_jax.platforms.tpu_platform.envs.USE_BATCHED_RPA_KERNEL",
+                 batched_rpa):
             TpuPlatform.check_and_update_config(vllm_config)
 
         assert vllm_config.cache_config.enable_prefix_caching is expect_align
@@ -663,9 +639,8 @@ class TestTpuPlatform:
             (True, None, True),
         ],
     )
-    @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
-           "")
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND", "")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     def test_ngram_spec_decode_disables_async_scheduling_before_dp_scheduler(
             self, mock_sharding, vllm_config, initial_async, method,
             expect_async):
@@ -698,12 +673,12 @@ class TestTpuPlatform:
 
         # Test both unset NEW_MODEL_DESIGN and unset additional_config to ensure they are both
         # required
-        with patch("tpu_inference.envs.NEW_MODEL_DESIGN", False):
+        with patch("vllm_jax.envs.NEW_MODEL_DESIGN", False):
             with pytest.raises(ValueError, match=expected_msg):
                 TpuPlatform.check_and_update_config(vllm_config)
 
         # Next, test set NEW_MODEL_DESIGN and unset additional_config to ensure it is required
-        with patch("tpu_inference.envs.NEW_MODEL_DESIGN", True):
+        with patch("vllm_jax.envs.NEW_MODEL_DESIGN", True):
             vllm_config.additional_config = {}
             with pytest.raises(ValueError, match=expected_msg):
                 TpuPlatform.check_and_update_config(vllm_config)
@@ -731,7 +706,7 @@ class TestTpuPlatform:
                 TpuPlatform.check_and_update_config(vllm_config)
 
         # Lastly, test both set NEW_MODEL_DESIGN and set additional_config -> success
-        with patch("tpu_inference.envs.NEW_MODEL_DESIGN", True):
+        with patch("vllm_jax.envs.NEW_MODEL_DESIGN", True):
             with patch.object(TpuPlatform, "_initialize_sharding_config"):
                 with patch("vllm.config.CompilationMode"):
                     vllm_config.additional_config = {
@@ -769,7 +744,7 @@ class TestTpuPlatform:
 
             # Neither NEW_MODEL_DESIGN nor enable_dp_attention are set
             # which should be fine since MLA is disabled
-            with patch("tpu_inference.envs.NEW_MODEL_DESIGN", False):
+            with patch("vllm_jax.envs.NEW_MODEL_DESIGN", False):
                 with patch.object(TpuPlatform, "_initialize_sharding_config"):
                     with patch("vllm.config.CompilationMode"):
                         try:
@@ -809,7 +784,7 @@ class TestTpuPlatform:
             self, monkeypatch, api_rank, dp_size, dp_attn, pathways, expected):
         monkeypatch.delenv("TPU_MULTIPROCESS_DP", raising=False)
         monkeypatch.setattr(
-            "tpu_inference.platforms.tpu_platform.vllm_envs."
+            "vllm_jax.platforms.tpu_platform.vllm_envs."
             "VLLM_TPU_USING_PATHWAYS", pathways)
         vllm_config = self._dp_config(dp_size, dp_attn, api_rank)
 
@@ -826,7 +801,7 @@ class TestTpuPlatform:
         # overwritten.
         monkeypatch.setenv("TPU_MULTIPROCESS_DP", preset)
         monkeypatch.setattr(
-            "tpu_inference.platforms.tpu_platform.vllm_envs."
+            "vllm_jax.platforms.tpu_platform.vllm_envs."
             "VLLM_TPU_USING_PATHWAYS", False)
         vllm_config = self._dp_config(data_parallel_size=2,
                                       enable_dp_attention=False,
@@ -843,7 +818,7 @@ class TestTpuPlatform:
         # not raise.
         monkeypatch.setenv("TPU_MULTIPROCESS_DP", "1")
         monkeypatch.setattr(
-            "tpu_inference.platforms.tpu_platform.vllm_envs."
+            "vllm_jax.platforms.tpu_platform.vllm_envs."
             "VLLM_TPU_USING_PATHWAYS", False)
         vllm_config = self._dp_config(data_parallel_size=2,
                                       enable_dp_attention=False,
@@ -865,7 +840,7 @@ class TestTpuPlatform:
         # must fail loudly rather than be silently downgraded.
         monkeypatch.setenv("TPU_MULTIPROCESS_DP", "1")
         monkeypatch.setattr(
-            "tpu_inference.platforms.tpu_platform.vllm_envs."
+            "vllm_jax.platforms.tpu_platform.vllm_envs."
             "VLLM_TPU_USING_PATHWAYS", pathways)
         vllm_config = self._dp_config(data_parallel_size=2,
                                       enable_dp_attention=dp_attn,
@@ -885,13 +860,11 @@ class TestTpuPlatform:
 
         TpuPlatform._resolve_multiprocess_dp(vllm_config)  # must not raise
 
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     @patch(
-        "tpu_inference.core.sched.utils.patch_vllm_scheduler_for_continue_decode"
-    )
+        "vllm_jax.core.sched.utils.patch_vllm_scheduler_for_continue_decode")
     def test_check_and_update_config_continue_decode_success(
             self, mock_patch, mock_dp_update, mock_sharding, vllm_config):
         vllm_config.additional_config = {"enable_continue_decode": True}
@@ -915,13 +888,11 @@ class TestTpuPlatform:
              "continue_decode is not supported with speculative decoding"),
         ],
     )
-    @patch("tpu_inference.platforms.tpu_platform.ShardingConfigManager")
+    @patch("vllm_jax.platforms.tpu_platform.ShardingConfigManager")
     @patch(
-        "tpu_inference.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler"
-    )
+        "vllm_jax.core.sched.dp_scheduler.update_vllm_config_for_dp_scheduler")
     @patch(
-        "tpu_inference.core.sched.utils.patch_vllm_scheduler_for_continue_decode"
-    )
+        "vllm_jax.core.sched.utils.patch_vllm_scheduler_for_continue_decode")
     def test_check_and_update_config_continue_decode_errors(
         self,
         mock_patch,
@@ -958,12 +929,12 @@ class TestTorchAcceleratorGetMemoryInfoShim:
         return device
 
     def test_shim_is_installed(self):
-        import tpu_inference.platforms.tpu_platform as tpu_platform
+        import vllm_jax.platforms.tpu_platform as tpu_platform
         assert torch.accelerator.get_memory_info is (
             tpu_platform._patched_get_memory_info)
 
     def test_jax_device_error_falls_back_to_jax_memory_stats(self):
-        import tpu_inference.platforms.tpu_platform as tpu_platform
+        import vllm_jax.platforms.tpu_platform as tpu_platform
         stats = {"bytes_limit": 1000, "bytes_in_use": 250}
         with patch.object(
                 tpu_platform,
@@ -975,7 +946,7 @@ class TestTorchAcceleratorGetMemoryInfoShim:
             assert torch.accelerator.get_memory_info() == (750, 1000)
 
     def test_missing_memory_stats_yields_zero_budget(self):
-        import tpu_inference.platforms.tpu_platform as tpu_platform
+        import vllm_jax.platforms.tpu_platform as tpu_platform
         with patch.object(
                 tpu_platform,
                 "_orig_get_memory_info",
@@ -986,7 +957,7 @@ class TestTorchAcceleratorGetMemoryInfoShim:
             assert torch.accelerator.get_memory_info() == (0, 0)
 
     def test_unrelated_runtime_error_is_reraised(self):
-        import tpu_inference.platforms.tpu_platform as tpu_platform
+        import vllm_jax.platforms.tpu_platform as tpu_platform
         with patch.object(tpu_platform,
                           "_orig_get_memory_info",
                           side_effect=RuntimeError("CUDA out of memory")), \
@@ -994,7 +965,7 @@ class TestTorchAcceleratorGetMemoryInfoShim:
             torch.accelerator.get_memory_info()
 
     def test_success_path_passes_through(self):
-        import tpu_inference.platforms.tpu_platform as tpu_platform
+        import vllm_jax.platforms.tpu_platform as tpu_platform
         with patch.object(tpu_platform,
                           "_orig_get_memory_info",
                           return_value=(1, 2)) as orig:
@@ -1023,7 +994,7 @@ class TestDisableUniprocStartupThreadCap:
         return fake, calls
 
     def test_replaces_vllm_helper_with_noop(self, monkeypatch):
-        import tpu_inference.platforms.tpu_platform as tpu_platform
+        import vllm_jax.platforms.tpu_platform as tpu_platform
         fake, calls = self._fake_engine_utils(monkeypatch)
 
         tpu_platform._disable_uniproc_startup_thread_cap()
@@ -1036,7 +1007,7 @@ class TestDisableUniprocStartupThreadCap:
         assert calls == []
 
     def test_is_idempotent(self, monkeypatch):
-        import tpu_inference.platforms.tpu_platform as tpu_platform
+        import vllm_jax.platforms.tpu_platform as tpu_platform
         fake, _ = self._fake_engine_utils(monkeypatch)
 
         tpu_platform._disable_uniproc_startup_thread_cap()
@@ -1046,7 +1017,7 @@ class TestDisableUniprocStartupThreadCap:
                 is tpu_platform._no_uniproc_startup_threads)
 
     def test_noop_when_vllm_has_no_helper(self, monkeypatch):
-        import tpu_inference.platforms.tpu_platform as tpu_platform
+        import vllm_jax.platforms.tpu_platform as tpu_platform
         fake, _ = self._fake_engine_utils(monkeypatch, with_helper=False)
 
         tpu_platform._disable_uniproc_startup_thread_cap()
@@ -1057,7 +1028,7 @@ class TestDisableUniprocStartupThreadCap:
 class TestEnvOverrideSamplingParamsCircularImport:
     """`from vllm import SamplingParams` in a fresh process loads
     `vllm.sampling_params`, which imports `vllm.config` -> `current_platform`
-    -> `tpu_inference.env_override` before `SamplingParams` is defined on
+    -> `vllm_jax.env_override` before `SamplingParams` is defined on
     `vllm.sampling_params`. `env_override` must not raise `AttributeError`
     (which `from vllm.platforms import current_platform` turns into
     `ImportError: cannot import name 'current_platform'`)."""
@@ -1068,7 +1039,7 @@ class TestEnvOverrideSamplingParamsCircularImport:
         import sys
         import types
 
-        import tpu_inference.env_override as env_override
+        import vllm_jax.env_override as env_override
 
         fake_vllm = types.ModuleType("vllm")
         partial_sampling_params = types.ModuleType("vllm.sampling_params")
@@ -1089,7 +1060,7 @@ class TestEnvOverrideSamplingParamsCircularImport:
         import importlib
         import sys
 
-        from tpu_inference import env_override
+        from vllm_jax import env_override
 
         monkeypatch.delitem(sys.modules, "vllm.sampling_params", raising=False)
         monkeypatch.delitem(sys.modules,

@@ -18,11 +18,10 @@ import numpy as np
 from absl.testing import absltest
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.experimental.batched_rpa import \
-    configs as brpa_configs
-from tpu_inference.kernels.experimental.batched_rpa.utils import (
-    align_to, get_dtype_packing)
-from tpu_inference.kernels.experimental.batched_rpa.wrapper import \
+from vllm_jax.kernels.experimental.batched_rpa import configs as brpa_configs
+from vllm_jax.kernels.experimental.batched_rpa.utils import (align_to,
+                                                             get_dtype_packing)
+from vllm_jax.kernels.experimental.batched_rpa.wrapper import \
     ragged_paged_attention
 
 _new_tokens_only_kwargs = {

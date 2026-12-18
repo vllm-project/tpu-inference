@@ -16,14 +16,14 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tpu_inference.layers.common.sharding import (
+from vllm_jax.layers.common.sharding import (
     LazyShardingAxisName, ShardingAxisName, ShardingAxisName2D,
     ShardingAxisNameBase, ShardingConfigManager, ShardingStrategy)
 
 
 class TestShardingConfigManager(unittest.TestCase):
 
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
     def test_sharding_config_manager_from_vllm_config(self):
         vllm_config = MagicMock()
         vllm_config.parallel_config.tensor_parallel_size = 8
@@ -45,7 +45,7 @@ class TestShardingConfigManager(unittest.TestCase):
         self.assertEqual(manager.attn_dp_expert_size, 1)
         self.assertEqual(manager.total_dp_size, 2)
 
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
     def test_sharding_config_manager_with_dp_attention(self):
         vllm_config = MagicMock()
         vllm_config.parallel_config.tensor_parallel_size = 8
@@ -82,7 +82,7 @@ class TestShardingConfigManager(unittest.TestCase):
         self.assertEqual(manager.expert_size, 1)
         self.assertEqual(manager.total_dp_size, 32)  # 1 * 8 * 4
 
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
     def test_sharding_config_manager_with_dp_attention_expert(self):
         vllm_config = MagicMock()
         vllm_config.parallel_config.tensor_parallel_size = 1
@@ -119,7 +119,7 @@ class TestShardingConfigManager(unittest.TestCase):
         self.assertEqual(manager.expert_size, 4)
         self.assertEqual(manager.total_dp_size, 2)  # 1 * 1 * 2
 
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
     def test_sharding_config_manager_with_dp_attention_expert_model(self):
         vllm_config = MagicMock()
         vllm_config.parallel_config.tensor_parallel_size = 8
@@ -156,7 +156,7 @@ class TestShardingConfigManager(unittest.TestCase):
         self.assertEqual(manager.expert_size, 1)
         self.assertEqual(manager.total_dp_size, 8)  # 4 * 2 * 1
 
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
     def test_sharding_config_manager_with_dp_attention_expert_model_partial(
             self):
         vllm_config = MagicMock()
@@ -194,7 +194,7 @@ class TestShardingConfigManager(unittest.TestCase):
         self.assertEqual(manager.expert_size, 2)
         self.assertEqual(manager.total_dp_size, 8)  # 8 * 1 * 1
 
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", True)
     def test_sharding_config_manager_with_dp_attention_expert_model_exact(
             self):
         vllm_config = MagicMock()
@@ -325,15 +325,15 @@ class TestLazyShardingAxisName(unittest.TestCase):
         lazy = LazyShardingAxisName()
         self.assertIsNone(lazy._cls)
 
-    @patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP", True)
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
+    @patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP", True)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
     def test_use_2d_tp_selects_base(self):
         lazy = LazyShardingAxisName()
         _ = lazy.SEQUENCE
         self.assertIs(lazy._cls, ShardingAxisNameBase)
 
-    @patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP", False)
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
+    @patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP", False)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
     def test_both_false_selects_2d(self):
         lazy = LazyShardingAxisName()
         _ = lazy.SEQUENCE
@@ -341,17 +341,17 @@ class TestLazyShardingAxisName(unittest.TestCase):
 
     def test_cls_cached_after_first_access(self):
         lazy = LazyShardingAxisName()
-        with patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP",
+        with patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP",
                    False), \
-             patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN",
+             patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN",
                    False):
             _ = lazy.SEQUENCE
             first_cls = lazy._cls
 
         # Even with different env vars, _cls should not change
-        with patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP",
+        with patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP",
                    True), \
-             patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN",
+             patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN",
                    True):
             _ = lazy.SEQUENCE
             self.assertIs(lazy._cls, first_cls)
@@ -361,16 +361,16 @@ class TestLazyShardingAxisName(unittest.TestCase):
         # then USE_2D_TP changes to True before the first attribute access.
         # It should pick up the value at initialization time (first access),
         # not at construction time.
-        with patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP",
+        with patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP",
                    False), \
-             patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN",
+             patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN",
                    False):
             lazy = LazyShardingAxisName()
             self.assertIsNone(lazy._cls)  # not yet initialized
 
-        with patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP",
+        with patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP",
                    True), \
-             patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN",
+             patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN",
                    False):
             _ = lazy.SEQUENCE  # initialized here, after env changed
             self.assertIs(lazy._cls, ShardingAxisNameBase)
@@ -386,8 +386,8 @@ class TestApplyVisionSharding(unittest.TestCase):
         ShardingAxisName.reset()
         ShardingAxisName._cls = None
 
-    @patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP", False)
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
+    @patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP", False)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
     def test_data_mode_tp_gt1_2d_sharding(self):
         manager = ShardingConfigManager(
             ShardingStrategy(tensor_parallelism=4),
@@ -397,8 +397,8 @@ class TestApplyVisionSharding(unittest.TestCase):
         self.assertEqual(ShardingAxisName.VIT_BATCH, ('data', 'model'))
         self.assertIsNone(ShardingAxisName.VIT_MODEL)
 
-    @patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP", True)
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
+    @patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP", True)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
     def test_data_mode_tp_gt1_base_sharding(self):
         manager = ShardingConfigManager(
             ShardingStrategy(tensor_parallelism=4),
@@ -409,8 +409,8 @@ class TestApplyVisionSharding(unittest.TestCase):
                          ('data', 'attn_dp', 'attn_dp_expert', 'model'))
         self.assertIsNone(ShardingAxisName.VIT_MODEL)
 
-    @patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP", False)
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
+    @patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP", False)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
     def test_weights_mode_does_not_override_axes(self):
         manager = ShardingConfigManager(
             ShardingStrategy(tensor_parallelism=4),
@@ -422,8 +422,8 @@ class TestApplyVisionSharding(unittest.TestCase):
         self.assertEqual(ShardingAxisName.VIT_MODEL,
                          ShardingAxisName2D.VIT_MODEL)
 
-    @patch("tpu_inference.layers.common.sharding.envs.USE_2D_TP", False)
-    @patch("tpu_inference.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
+    @patch("vllm_jax.layers.common.sharding.envs.USE_2D_TP", False)
+    @patch("vllm_jax.layers.common.sharding.envs.NEW_MODEL_DESIGN", False)
     def test_data_mode_tp1_does_not_override_axes(self):
         manager = ShardingConfigManager(
             ShardingStrategy(tensor_parallelism=1),
