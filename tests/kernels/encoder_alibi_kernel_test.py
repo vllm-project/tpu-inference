@@ -26,10 +26,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
+from jax.sharding import Mesh
 
 from tpu_inference.kernels.flash_attention.kernel import (
     BlockSizes, SegmentIds, _encoder_default_block_sizes,
     encoder_only_flash_attention, flash_attention)
+from tpu_inference.layers.common.attention_interface import \
+    encoder_only_attention
+from tpu_inference.layers.common.attention_metadata import AttentionMetadata
 
 jax.config.parse_flags_with_absl()
 
@@ -81,10 +85,9 @@ def _assert_close(out: np.ndarray, ref: np.ndarray) -> None:
     The kernel's f32 dots use default MXU precision (bf16 multiply passes),
     while the reference runs at Precision.HIGHEST — that alone yields ~1e-3
     to ~1e-2 elementwise noise after softmax (the no-alibi path shows the
-    same). The tile-indexing logic is verified exactly (1e-6) in Pallas
-    interpret mode. A real bias/indexing bug shifts logits by O(slope *
-    block) and craters cosine similarity, so the cosine gate below is the
-    functional check; the elementwise bound just caps outliers.
+    same). A real bias/indexing bug shifts logits by O(slope * block) and
+    craters cosine similarity, so the cosine gate below is the functional
+    check; the elementwise bound just caps outliers.
     """
     a, b = out.ravel(), ref.ravel()
     cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
@@ -96,14 +99,15 @@ def _assert_close(out: np.ndarray, ref: np.ndarray) -> None:
 class EncoderAlibiKernelTest(parameterized.TestCase):
 
     @parameterized.named_parameters(
-        ("multi_step_ragged", 512, 8, 64, (200, 180, 100), 128, 128),
-        ("single_step_full", 512, 8, 64, (512, ), 128, 512),
-        ("multi_step_six_heads", 384, 6, 64, (131, 97), 128, 128),
-        ("long_context", 8192, 8, 64, (5000, 3000), 512, 512),
+        ("multi_step_ragged", 512, 8, 64, (200, 180, 100), 128, 128, 128),
+        ("multi_step_split_k", 512, 8, 64, (200, 180, 100), 128, 256, 128),
+        ("single_step_full", 512, 8, 64, (512, ), 128, 512, 512),
+        ("multi_step_six_heads", 384, 6, 64, (131, 97), 128, 128, 128),
+        ("long_context", 8192, 8, 64, (5000, 3000), 512, 512, 512),
     )
     def test_alibi_matches_dense_reference(self, total_len, num_heads,
                                            head_dim, seq_lens, block_q,
-                                           block_k):
+                                           block_k_major, block_k):
         rng = np.random.default_rng(0)
         q = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
                         dtype=jnp.float32)
@@ -114,7 +118,7 @@ class EncoderAlibiKernelTest(parameterized.TestCase):
         slopes = jnp.asarray(_alibi_slopes(num_heads), dtype=jnp.float32)
         sm_scale = head_dim**-0.5
         block_sizes = BlockSizes(block_q=block_q,
-                                 block_k_major=block_k,
+                                 block_k_major=block_k_major,
                                  block_k=block_k,
                                  block_b=1)
 
@@ -195,25 +199,94 @@ class EncoderAlibiKernelTest(parameterized.TestCase):
         self.assertTrue(np.all(np.isfinite(np.asarray(out))))
         _assert_close(np.asarray(out[:num_real]), np.asarray(ref[:num_real]))
 
-    def test_empty_warmup_step_is_finite_zero(self):
-        rng = np.random.default_rng(3)
-        q = jnp.asarray(rng.standard_normal((2048, 8, 64)), dtype=jnp.float32)
-        k = jnp.asarray(rng.standard_normal((2048, 8, 64)), dtype=jnp.float32)
-        v = jnp.asarray(rng.standard_normal((2048, 8, 64)), dtype=jnp.float32)
-        slopes = jnp.asarray(_alibi_slopes(8), dtype=jnp.float32)
-        for seq_lens in (jnp.zeros(
-            (8, ), dtype=jnp.int32), jnp.zeros((0, ), dtype=jnp.int32)):
-            out = encoder_only_flash_attention(q,
+    def test_encoder_only_attention_alibi_sharded_wrapper(self):
+        """encoder_only_attention must shard alibi_slopes along the model axis
+        and match encoder_only_flash_attention with and without slopes."""
+        rng = np.random.default_rng(6)
+        total_len, num_heads, head_dim = 512, 8, 64
+        q = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
+                        dtype=jnp.float32)
+        k = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
+                        dtype=jnp.float32)
+        v = jnp.asarray(rng.standard_normal((total_len, num_heads, head_dim)),
+                        dtype=jnp.float32)
+        seq_lens = jnp.asarray([200, 180, 100], dtype=jnp.int32)
+        slopes = jnp.asarray(_alibi_slopes(num_heads), dtype=jnp.float32)
+        sm_scale = head_dim**-0.5
+        md = AttentionMetadata(
+            input_positions=jnp.arange(total_len, dtype=jnp.int32),
+            seq_lens=seq_lens,
+        )
+        devices = jax.devices()
+        mesh_sizes = [1, 2] if len(devices) >= 2 else [1]
+        num_real = int(jnp.sum(seq_lens))
+        for size in mesh_sizes:
+            mesh = Mesh(np.array(devices[:size]), axis_names=("model", ))
+            out_alibi = encoder_only_attention(q,
                                                k,
                                                v,
-                                               seq_lens,
-                                               slopes,
-                                               causal=False,
-                                               sm_scale=64**-0.5,
-                                               block_sizes=None)
-            out_np = np.asarray(out)
-            self.assertTrue(np.all(np.isfinite(out_np)))
-            np.testing.assert_array_equal(out_np, 0.0)
+                                               md,
+                                               mesh,
+                                               sm_scale=sm_scale,
+                                               alibi_slopes=slopes)
+            ref_alibi = encoder_only_flash_attention(q,
+                                                     k,
+                                                     v,
+                                                     seq_lens,
+                                                     slopes,
+                                                     causal=False,
+                                                     sm_scale=sm_scale)
+            np.testing.assert_allclose(np.asarray(out_alibi[:num_real]),
+                                       np.asarray(ref_alibi[:num_real]),
+                                       atol=1e-5,
+                                       rtol=1e-5)
+            out_no_alibi = encoder_only_attention(q,
+                                                  k,
+                                                  v,
+                                                  md,
+                                                  mesh,
+                                                  sm_scale=sm_scale,
+                                                  alibi_slopes=None)
+            ref_no_alibi = encoder_only_flash_attention(q,
+                                                        k,
+                                                        v,
+                                                        seq_lens,
+                                                        None,
+                                                        causal=False,
+                                                        sm_scale=sm_scale)
+            np.testing.assert_allclose(np.asarray(out_no_alibi[:num_real]),
+                                       np.asarray(ref_no_alibi[:num_real]),
+                                       atol=1e-5,
+                                       rtol=1e-5)
+
+    def test_empty_warmup_step_is_finite_zero(self):
+        rng = np.random.default_rng(3)
+        slopes = jnp.asarray(_alibi_slopes(8), dtype=jnp.float32)
+        for q_len, expect_zero in ((256, False), (2048, True)):
+            q = jnp.asarray(rng.standard_normal((q_len, 8, 64)),
+                            dtype=jnp.float32)
+            k = jnp.asarray(rng.standard_normal((q_len, 8, 64)),
+                            dtype=jnp.float32)
+            v = jnp.asarray(rng.standard_normal((q_len, 8, 64)),
+                            dtype=jnp.float32)
+            for seq_lens in (jnp.zeros(
+                (8, ), dtype=jnp.int32), jnp.zeros((0, ), dtype=jnp.int32)):
+                out = encoder_only_flash_attention(q,
+                                                   k,
+                                                   v,
+                                                   seq_lens,
+                                                   slopes,
+                                                   causal=False,
+                                                   sm_scale=64**-0.5,
+                                                   block_sizes=None)
+                out_np = np.asarray(out)
+                self.assertTrue(np.all(np.isfinite(out_np)))
+                if expect_zero:
+                    # Multi-step path skips every KV block via kv_block_bounds
+                    # and writes the zero-initialized output accumulator. The
+                    # single-step path (q_len=256, block_k == kv_seq_len) runs
+                    # softmax over uniformly masked logits, which is finite.
+                    np.testing.assert_array_equal(out_np, 0.0)
 
     def test_sliding_window_and_causal_with_smem_bounds(self):
         rng = np.random.default_rng(5)

@@ -1,8 +1,7 @@
 # Kernel-side symmetric ALiBi for encoder-only attention
 
-How `encoder_only_flash_attention` supports symmetric (encoder) ALiBi — used
-by JinaBert / `jina-embeddings-v2` — without materializing an O(heads × T²)
-bias tensor. Validated on TPU v6e at the full 8192-token context.
+How `encoder_only_flash_attention` supports symmetric (encoder) ALiBi without
+materializing an O(heads × T²) bias tensor.
 
 ## Motivation
 
@@ -65,25 +64,20 @@ encoder_only_flash_attention(q, k, v, seq_lens, alibi_slopes, ...)
 
 `flash_attention(..., alibi_slopes=None)` accepts the same optional argument;
 `attention_interface.encoder_only_attention(..., alibi_slopes=...)` is the
-model-facing entry point (see `models/jax/jina_bert.py` for usage, including
-the standard `2^(-8(h+1)/n)` slope schedule with the non-power-of-two head
-extension).
+model-facing entry point.
 
 ## Validation
 
-- **Exactness of tile indexing:** Pallas interpret mode (CPU, exact f32
-  arithmetic) matches a dense reference to ~1e-6 across multi-step,
-  single-step, ragged multi-sequence, and non-power-of-two-head cases.
-- **On TPU:** `tests/kernels/encoder_alibi_kernel_test.py` compares against a
-  `Precision.HIGHEST` dense reference. The kernel's f32 dots run at default
-  MXU precision (bf16 multiply passes), which alone yields ~1e-3..1e-2
-  elementwise noise after softmax — the no-ALiBi control case shows the same
-  deltas. Tests therefore gate on cosine similarity > 0.9999 and
-  mean |diff| < 2e-3, with a 2e-2 elementwise outlier cap. A real indexing
-  bug shifts logits by O(slope × block_size) and fails these immediately.
-- **End to end:** JinaBert model parity vs the official ONNX export
-  (`tests/models/jax/test_jina_bert.py`, cosine > 0.999) and serving at
-  `--max-model-len 8192` (see `docs/models/jina_embeddings_v2.md`).
+- **On TPU:** `tests/kernels/encoder_alibi_kernel_test.py` compares
+  `encoder_only_flash_attention` (multi-step, single-step, split `block_k`,
+  ragged multi-sequence, non-power-of-two heads, and 8192-token sequences) and
+  the `encoder_only_attention` sharded wrapper against a `Precision.HIGHEST`
+  dense reference. The kernel's f32 dots run at default MXU precision (bf16
+  multiply passes), which alone yields ~1e-3..1e-2 elementwise noise after
+  softmax — the no-ALiBi control case shows the same deltas. Tests therefore
+  gate on cosine similarity > 0.9999 and mean |diff| < 2e-3, with a 2e-2
+  elementwise outlier cap. A real indexing bug shifts logits by
+  O(slope × block_size) and fails these immediately.
 
 ## Serving note: `--max-num-batched-tokens`
 
