@@ -83,10 +83,13 @@ class VllmCompressedTensorsConfig(CompressedTensorsConfig, VllmQuantConfig):
                 targets=self.target_scheme_map.keys(),
                 fused_mapping=self.packed_modules_mapping,
             )
-
-            scheme_dict = self.target_scheme_map[matched_target]
-            weight_quant = scheme_dict.get("weights")
-            input_quant = scheme_dict.get("input_activations")
+            # Layers no config group targets (e.g. a checkpoint that only
+            # quantizes MoE experts, with an empty `ignore` list) stay
+            # unquantized, as in vLLM's CompressedTensorsConfig.get_scheme.
+            if matched_target is not None:
+                scheme_dict = self.target_scheme_map[matched_target]
+                weight_quant = scheme_dict.get("weights")
+                input_quant = scheme_dict.get("input_activations")
 
         if weight_quant is None:
             logger.warning_once("Acceleration for non-quantized schemes is "
