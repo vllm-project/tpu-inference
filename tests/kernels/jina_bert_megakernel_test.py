@@ -17,11 +17,9 @@ Covers input validation (including the hard T <= 2048 limit), the per-step
 tile metadata, weight packing, the VMEM budget, and numerics against the dense
 pure-JAX reference (`reference.py`). Numerics run the compiled kernel on TPU
 and the Pallas TPU interpreter elsewhere (small sizes only).
-
-The model-level kernel-vs-XLA comparison lives in
-tests/models/jax/test_jina_bert_megakernel.py.
 """
 
+from types import SimpleNamespace
 from unittest import mock
 
 import jax
@@ -30,6 +28,7 @@ import numpy as np
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh
 
 from tpu_inference.kernels.jina_bert_megakernel import kernel as mk
 from tpu_inference.kernels.jina_bert_megakernel import kernel_v2 as mk_v2
@@ -150,6 +149,79 @@ class JinaBertMegakernelTest(jtu.JaxTestCase):
             call(x, seq_lens, packed, alibi_slopes=SLOPES, version="v3")
         with self.assertRaises(NotImplementedError):  # head_dim != 64.
             call(x, seq_lens, packed, alibi_slopes=SLOPES[:4])
+        with self.assertRaisesRegex(ValueError, "head_dim"):
+            mk.pack_jina_bert_weights(self.layers, head_dim=32)
+
+    def test_mesh_single_and_multi_device(self):
+        """mesh= with 1 device matches mesh=None; mesh.size > 1 raises."""
+        packed = self._packed("default")
+        x = jax.random.normal(jax.random.key(41), (16, D), jnp.float32)
+        seq_lens = jnp.array([5, 7], jnp.int32)
+        interpret = not _on_tpu()
+        devices = jax.devices()
+        mesh_1 = Mesh(np.array(devices[:1]), axis_names=("data", ))
+        for version in mk.KERNEL_VERSIONS:
+            try:
+                want = mk.jina_bert_encoder_megakernel(x,
+                                                       seq_lens,
+                                                       packed,
+                                                       alibi_slopes=SLOPES,
+                                                       interpret=interpret,
+                                                       version=version)
+                got = mk.jina_bert_encoder_megakernel(x,
+                                                      seq_lens,
+                                                      packed,
+                                                      alibi_slopes=SLOPES,
+                                                      mesh=mesh_1,
+                                                      interpret=interpret,
+                                                      version=version)
+                want_np, got_np = np.asarray(want), np.asarray(got)
+            finally:
+                if interpret:
+                    pltpu.reset_tpu_interpret_mode_state()
+            np.testing.assert_allclose(got_np[:12],
+                                       want_np[:12],
+                                       atol=1e-5,
+                                       rtol=1e-5)
+
+        multi_mesh = (Mesh(np.array(devices[:2]), axis_names=("data", ))
+                      if len(devices) >= 2 else SimpleNamespace(size=2))
+        with self.assertRaisesRegex(NotImplementedError, "single TPU chip"):
+            mk.jina_bert_encoder_megakernel(x,
+                                            seq_lens,
+                                            packed,
+                                            alibi_slopes=SLOPES,
+                                            mesh=multi_mesh,
+                                            interpret=interpret)
+
+    @parameterized.parameters(*mk.KERNEL_VERSIONS)
+    def test_zero_alibi_slopes_preserve_segment_mask(self, version):
+        """Zero ALiBi slopes must still isolate cross-request tokens."""
+        zero_slopes = (0.0, ) * H
+        packed = self._packed("highest")
+        x = jax.random.normal(jax.random.key(73), (256, D), jnp.float32)
+        seq_lens = jnp.array([130, 70, 40], jnp.int32)
+        interpret = not _on_tpu()
+        try:
+            got = mk.jina_bert_encoder_megakernel(x,
+                                                  seq_lens,
+                                                  packed,
+                                                  alibi_slopes=zero_slopes,
+                                                  precision="highest",
+                                                  tile=128,
+                                                  interpret=interpret,
+                                                  version=version)
+            got = np.asarray(got)
+        finally:
+            if interpret:
+                pltpu.reset_tpu_interpret_mode_state()
+        want = ref.reference_jina_bert_encoder(x,
+                                               seq_lens,
+                                               self.layers,
+                                               alibi_slopes=zero_slopes)
+        max_abs, cos, _ = _errors(got, want, [130, 70, 40])
+        self.assertLess(max_abs, 2e-3)
+        self.assertGreater(cos, 0.99999)
 
     def test_kernel_versions(self):
         self.assertEqual(mk.DEFAULT_KERNEL_VERSION, "v2")
@@ -211,12 +283,13 @@ class JinaBertMegakernelTest(jtu.JaxTestCase):
 
     def test_v1_checks_v1_vmem_budget(self):
         # Guards against _encoder_megakernel validating against v2's VMEM
-        # budget when version="v1" is selected. On TPU use T=2048 / 78 MiB
-        # (85% = 66.3 MiB: v2 needs 64.2 MiB -> fails; v1 needs 33.4 MiB ->
-        # passes with full +32 MiB Mosaic headroom); on CPU interpret mode use
-        # T=512 / 34 MiB (fast).
+        # budget when version="v1" is selected, and verifies version=None
+        # (auto) falls back from v2 to v1 on 64 MiB chips (e.g. v7x).
+        # On TPU use T=2048 / 64 MiB (85% = 54.4 MiB: v2 needs 64.2 MiB ->
+        # fails; v1 needs 33.4 MiB -> fits with +21 MiB Mosaic headroom);
+        # on CPU interpret mode use T=512 / 34 MiB (fast).
         interpret = not _on_tpu()
-        num_tokens, cap_mib = (512, 34) if interpret else (2048, 78)
+        num_tokens, cap_mib = (512, 34) if interpret else (2048, 64)
         with mock.patch.object(mk, "_vmem_capacity_bytes",
                                lambda: cap_mib * 1024 * 1024):
             self.assertIsNone(
@@ -227,6 +300,20 @@ class JinaBertMegakernelTest(jtu.JaxTestCase):
                 mk.unsupported_vmem_reason(num_tokens,
                                            precision="default",
                                            version="v2"))
+            self.assertEqual(
+                mk.resolve_kernel_version(None,
+                                          mk.default_tile_size(num_tokens),
+                                          num_tokens=num_tokens,
+                                          precision="default"),
+                "v1",
+            )
+            self.assertEqual(
+                mk.resolve_kernel_version("v2",
+                                          mk.default_tile_size(num_tokens),
+                                          num_tokens=num_tokens,
+                                          precision="default"),
+                "v2",
+            )
             packed = self._packed("default")
             x = jnp.zeros((num_tokens, D), jnp.float32)
             seq_lens = jnp.array([16], jnp.int32)
@@ -243,15 +330,24 @@ class JinaBertMegakernelTest(jtu.JaxTestCase):
                                                 interpret=interpret,
                                                 version="v2")
             try:
-                got = mk.jina_bert_encoder_megakernel(x,
-                                                      seq_lens,
-                                                      packed,
-                                                      alibi_slopes=SLOPES,
-                                                      eps=1e-11,
-                                                      precision="default",
-                                                      interpret=interpret,
-                                                      version="v1")
-                self.assertEqual(got.shape, (num_tokens, D))
+                got_v1 = mk.jina_bert_encoder_megakernel(x,
+                                                         seq_lens,
+                                                         packed,
+                                                         alibi_slopes=SLOPES,
+                                                         eps=1e-11,
+                                                         precision="default",
+                                                         interpret=interpret,
+                                                         version="v1")
+                got_auto = mk.jina_bert_encoder_megakernel(x,
+                                                           seq_lens,
+                                                           packed,
+                                                           alibi_slopes=SLOPES,
+                                                           eps=1e-11,
+                                                           precision="default",
+                                                           interpret=interpret,
+                                                           version=None)
+                self.assertEqual(got_v1.shape, (num_tokens, D))
+                self.assertEqual(got_auto.shape, (num_tokens, D))
             finally:
                 if interpret:
                     pltpu.reset_tpu_interpret_mode_state()
@@ -368,6 +464,17 @@ class JinaBertMegakernelTest(jtu.JaxTestCase):
         if interpret and not interpretable:
             self.skipTest("Large case: TPU only (too slow for the "
                           "interpreter).")
+        vmem_reason = mk.unsupported_vmem_reason(num_tokens,
+                                                 hidden_size=D,
+                                                 num_heads=H,
+                                                 intermediate_size=F,
+                                                 num_layers=L,
+                                                 precision=precision,
+                                                 tile=tile,
+                                                 version=version)
+        if vmem_reason is not None:
+            self.skipTest(f"Exceeds chip VMEM ({version}/{precision}): "
+                          f"{vmem_reason}")
         x = jax.random.normal(jax.random.key(num_tokens), (num_tokens, D),
                               jnp.float32)
         sl = jnp.array(seq_lens, jnp.int32)
@@ -429,7 +536,9 @@ class JinaBertMegakernelTest(jtu.JaxTestCase):
         finally:
             if interpret:
                 pltpu.reset_tpu_interpret_mode_state()
+        # No-crash / no-NaN check for empty warmup steps (n_active == 0).
         self.assertEqual(got.shape, (32, D))
+        self.assertTrue(np.all(np.isfinite(got)))
 
 
 if __name__ == "__main__":

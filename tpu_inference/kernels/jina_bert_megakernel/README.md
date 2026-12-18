@@ -3,20 +3,18 @@
 All encoder layers of `jinaai/jina-embeddings-v2-small-en` (4 layers,
 hidden 512, 8 heads of 64, GeGLU MLP with intermediate 2048, post-LN,
 symmetric ALiBi) run as one Pallas TPU kernel: one launch per step for the
-whole encoder. `JinaBertEncoder` in `tpu_inference/models/jax/jina_bert.py`
-uses it by default; embeddings and mean pooling stay outside the kernel.
+whole encoder.
 
-| Environment variable             | Default   | Meaning                                        |
-| -------------------------------- | --------- | ---------------------------------------------- |
-| `USE_JINA_BERT_MEGAKERNEL`       | `1`       | `0` selects the per-layer path                 |
-| `JINA_BERT_MEGAKERNEL_PRECISION` | `default` | matmul precision, see below                    |
-| `JINA_BERT_MEGAKERNEL_VERSION`   | `v2`      | `v1` selects the first kernel                  |
+## Public API
 
-The per-layer path (XLA matmuls and the encoder flash-attention kernel) is
-kept unchanged. The model also falls back to it, with a warning, where the
-megakernel does not apply: see [Known limits](#known-limits). The pooling
-switches (`TPU_POOLING_FAST_PATH`, `JINA_BERT_DEVICE_POOLING`) are described
-in `docs/models/jina_embeddings_v2.md`.
+- `pack_jina_bert_weights(layers, *, precision="default", head_dim=64)`:
+  packs per-layer encoder weights into `JinaBertPackedWeights` (fused QKV
+  with `1/sqrt(64)` folded into Q, stacked across layers).
+- `jina_bert_encoder_megakernel(x, seq_lens, weights, *, alibi_slopes, eps=1e-12, precision="default", mesh=None, tile=None, interpret=False, version=None)`:
+  runs all layers in one grid-less `pallas_call`.
+- `resolve_kernel_version`, `estimate_vmem_bytes`,
+  `unsupported_geometry_reason`, `unsupported_vmem_reason`: kernel version
+  selection and geometry/VMEM checks.
 
 ## Design
 
@@ -74,13 +72,12 @@ Static bundle counts from the compiled v6e LLO at 2048 tokens (`default`;
 not a runtime measurement): an unmasked KV step drops from 2273 to 1659
 bundles, a masked one to 1832, and an MLP tile from 6331 to 5946. v2 needs
 tiles of 128 or 256 rows (other `tile` overrides run v1) and more VMEM for
-the bias tables (see below).
+the bias tables (see below). When `version=None` (auto), if v2's buffers do
+not fit the chip's VMEM but v1's do, `resolve_kernel_version` selects v1.
 
-The packed weight layout (`pack_jina_bert_weights`) is built once after
-checkpoint loading, in `JinaBertForMaskedLM.load_weights`. It is a derived
-copy; the checkpoint params and their loading are unchanged. If
-`load_weights` was bypassed (e.g. `--load-format dummy`), the weights are
-packed inside the step instead.
+Weights are packed into `JinaBertPackedWeights` by
+`pack_jina_bert_weights` as a derived copy; caller parameter tensors are not
+modified.
 
 ## Matmul precision
 
@@ -135,26 +132,23 @@ tile offsets x 256 x 256). The kernel asks Mosaic for
 - **At most 2048 tokens per megakernel call.** A single
   `jina_bert_encoder_megakernel` call raises `ValueError` at trace time above
   2048 tokens.
-- **Where the model falls back to the per-layer path**, with a warning:
-  - a mesh with more than one device (the kernel is single-chip, TP=1);
-  - a model dtype other than float32;
-  - head geometries other than an even number of 64-wide heads, or an
-    intermediate size that is not a multiple of 512;
-  - models whose buffers would not fit VMEM at 2048 tokens.
-- If v2's buffers do not fit VMEM but v1's do, the model uses v1 (with a
-  warning).
+- **Single-chip only (`mesh.size == 1`).** Passing a multi-device `mesh`
+  raises `NotImplementedError`.
+- **Float32 activations only.** Non-float32 `x` raises `TypeError`.
+- **Supported geometries.** Requires an even number of 64-wide heads
+  (`num_heads % 2 == 0` and `num_heads * 64 == hidden_size`) and
+  `intermediate_size % 512 == 0` (`unsupported_geometry_reason`).
+- **VMEM budget.** When `version=None` (auto), if v2 does not fit VMEM on
+  the current chip (e.g. 64 MiB/core chips at 2048 tokens) but v1 does,
+  `resolve_kernel_version` falls back to v1; explicit `version="v2"` or
+  geometries that exceed VMEM raise `ValueError`.
 - Attention work is still quadratic within a request; only tile pairs from
   different requests are skipped.
 
 ## Tests
 
 - `tests/kernels/jina_bert_megakernel_test.py`: kernel vs the dense
-  reference for both kernel versions, input validation, tile metadata,
-  packing, VMEM. Small cases also run on CPU in the Pallas interpreter.
-- `tests/models/jax/test_jina_bert_megakernel.py`: megakernel vs the
-  per-layer path on the real checkpoint, with the same weights and inputs,
-  for both kernel versions and both precisions. It covers single sequences
-  of 1 to 2048 tokens and packed steps, and reports max abs error and min
-  per-token and pooled cosine (TPU only).
-- `tests/models/jax/test_jina_bert.py`: ONNX parity. It now runs through the
-  megakernel by default.
+  reference (`reference.py`) for both kernel versions and both precisions,
+  input validation, `mesh=` sharding/rejection, zero-slope masking, tile
+  metadata, weight packing, and VMEM budget/fallback checks. Small cases also
+  run on CPU in the Pallas interpreter.

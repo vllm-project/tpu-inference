@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""JinaBert v2 encoder megakernel, version 2 (`JINA_BERT_MEGAKERNEL_VERSION`).
+"""JinaBert v2 encoder megakernel, version 2.
 
 Same contract, packed weights (`JinaBertPackedWeights`), MXU operand
 rounding and float32 numerics as version 1 (`kernel.py`), and the same
@@ -422,9 +422,8 @@ def encoder_megakernel_v2(x, seq_lens, weights: v1.JinaBertPackedWeights, *,
             f"The JinaBert encoder megakernel (v2) needs ~"
             f"{needed / v1._MIB:.1f} MiB of VMEM for {num_tokens} tokens "
             f"(precision={precision!r}), more than the "
-            f"{vmem_limit / v1._MIB:.0f} MiB available. Set "
-            "JINA_BERT_MEGAKERNEL_VERSION=v1, or USE_JINA_BERT_MEGAKERNEL=0 "
-            "to use the XLA path.")
+            f"{vmem_limit / v1._MIB:.0f} MiB available. Pass version='v1' "
+            "or use a smaller step size.")
 
     w_bytes = sum(
         v1._nbytes(w.shape, w.dtype)

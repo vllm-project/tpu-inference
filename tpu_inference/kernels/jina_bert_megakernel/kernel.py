@@ -67,18 +67,17 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 # Hard upper bound on tokens per single megakernel call (and per prompt,
-# since a request is never split across calls). Larger multi-request steps
-# whose prompts are each <= MAX_TOKENS_PER_CALL run via
-# `jina_bert_encoder_megakernel_chunked`.
+# since a request is never split across calls).
 MAX_TOKENS_PER_CALL = 2048
 MAX_TOKENS = MAX_TOKENS_PER_CALL
 
 PRECISIONS = ("default", "highest")
 
-# Kernel implementations (`JINA_BERT_MEGAKERNEL_VERSION`): "v1" is the kernel
-# in this file; "v2" (`kernel_v2.py`) keeps the same contract, weights and
-# float32 numerics with a cheaper attention inner loop. `version=None`
-# selects DEFAULT_KERNEL_VERSION.
+# Kernel implementations: "v1" is the kernel in this file; "v2"
+# (`kernel_v2.py`) keeps the same contract, weights and float32 numerics with
+# a cheaper attention inner loop. `version=None` selects
+# DEFAULT_KERNEL_VERSION (falling back to "v1" when v2 does not support the
+# tile size or does not fit the chip's VMEM).
 KERNEL_VERSIONS = ("v1", "v2")
 DEFAULT_KERNEL_VERSION = "v2"
 
@@ -94,10 +93,10 @@ NUM_VEC_ROWS = 16  # 9 used rows, padded to a multiple of 8 sublanes.
 _MIB = 1024 * 1024
 # Finite initial running max: avoids inf - inf in the first rescale.
 _M_INIT = -1e30
-# "-distance" used for pairs in different sequences. After scaling by the
-# smallest slope (2^-8) this is still ~-4e6, far below any real logit, so
-# exp() underflows to exactly 0.
-_MASKED_NEG_DIST = -(2**30)
+# Added to scores of token pairs in different sequences (independent of
+# alibi_slopes, so zero/tiny slopes preserve the segment mask). More negative
+# than _M_INIT so exp(masked - running_max) underflows to 0.
+_MASK_NEG = -2e30
 
 
 class JinaBertPackedWeights(NamedTuple):
@@ -130,20 +129,24 @@ def pack_jina_bert_weights(layers: Sequence[Mapping[str, jax.Array]],
     """Re-lays out per-layer JinaBert weights for the megakernel.
 
     Args:
-      layers: one mapping per encoder layer with the model's (post-load)
-        weights, in the layouts used by `jina_bert.py`:
+      layers: one mapping per encoder layer with per-layer weights:
         ``q_w/k_w/v_w`` [D, N, H] (or [D, D]), ``q_b/k_b/v_b`` [N, H] (or
         [D]), ``o_w`` [N, H, D] (or [D, D]), ``o_b`` [D], ``ln1_g/ln1_b``
         [D], ``gate_w`` [D, 2F], ``down_w`` [F, D], ``down_b`` [D],
         ``ln2_g/ln2_b`` [D].
       precision: one of `PRECISIONS`; selects the matmul weight dtype.
-      head_dim: attention head size (the softmax scale is folded into Q).
+      head_dim: attention head size (must be `HEAD_DIM` = 64; the softmax
+        scale 1/sqrt(64) = 2^-3 is folded into Q).
 
     Returns:
       `JinaBertPackedWeights`. Matmul weights are cast to `mxu_dtype_for(
       precision)`; vectors stay float32. Folding 1/sqrt(64) = 2^-3 into Q is
       exact in floating point.
     """
+    if head_dim != HEAD_DIM:
+        raise ValueError(
+            f"The JinaBert megakernel only supports head_dim={HEAD_DIM}, "
+            f"got {head_dim}.")
     wdt = mxu_dtype_for(precision)
     sm_scale = head_dim**-0.5
     f32 = jnp.float32
@@ -199,21 +202,44 @@ def default_tile_size(num_tokens: int) -> int:
     return NUM_LANES if num_tokens <= NUM_LANES else 2 * NUM_LANES
 
 
-def resolve_kernel_version(version: str | None, tile: int) -> str:
-    """Kernel version that runs for `version` (None: the default) at `tile`.
+def resolve_kernel_version(
+    version: str | None,
+    tile: int,
+    *,
+    num_tokens: int | None = None,
+    hidden_size: int = 512,
+    num_heads: int = 8,
+    intermediate_size: int = 2048,
+    num_layers: int = 4,
+    precision: str = "default",
+) -> str:
+    """Kernel version that runs for `version` (None: auto) at `tile`.
 
     v2 supports the default tile sizes (128 and 256 rows); other tile
-    overrides run v1.
+    overrides run v1. When `version` is None and `num_tokens` is provided,
+    also falls back to v1 if v2 exceeds the chip's VMEM budget while v1 fits.
     """
-    version = DEFAULT_KERNEL_VERSION if version is None else version
-    if version not in KERNEL_VERSIONS:
-        raise ValueError(f"Unknown megakernel version {version!r}; expected "
+    explicit = version is not None
+    resolved = DEFAULT_KERNEL_VERSION if version is None else version
+    if resolved not in KERNEL_VERSIONS:
+        raise ValueError(f"Unknown megakernel version {resolved!r}; expected "
                          f"one of {KERNEL_VERSIONS}.")
-    if version == "v2":
+    if resolved == "v2":
         from tpu_inference.kernels.jina_bert_megakernel import kernel_v2
         if not kernel_v2.supports_tile(tile):
             return "v1"
-    return version
+        if not explicit and num_tokens is not None:
+            geom = dict(hidden_size=hidden_size,
+                        num_heads=num_heads,
+                        intermediate_size=intermediate_size,
+                        num_layers=num_layers,
+                        precision=precision,
+                        tile=tile)
+            if (unsupported_vmem_reason(num_tokens, version="v2", **geom)
+                    is not None and unsupported_vmem_reason(
+                        num_tokens, version="v1", **geom) is None):
+                return "v1"
+    return resolved
 
 
 def build_tile_metadata(seq_lens: jax.Array, num_tokens: int,
@@ -400,13 +426,12 @@ def _megakernel(
             acc_scr[...] = jnp.zeros(acc_scr.shape, f32)
 
             def kv_step(kj, carry):
-                # ALiBi distance and segment mask for this (q, kv) tile pair,
-                # shared by all heads.
+                # ALiBi distance and additive segment mask for this (q, kv)
+                # tile pair, shared by all heads.
                 same_seq = lane_tile(seg_q_ref[qi]) == seg_k_ref[kj, 0:1, :]
                 dist = rc_scr[...] + (qi - kj) * tile  # i - j
-                neg_dist = jnp.minimum(dist, -dist)  # -|i - j|
-                nd_scr[...] = jnp.where(same_seq, neg_dist,
-                                        _MASKED_NEG_DIST).astype(f32)
+                nd_scr[...] = jnp.minimum(dist, -dist).astype(f32)  # -|i - j|
+                mask_bias = jnp.where(same_seq, 0.0, _MASK_NEG)
                 even = even_head_lanes()
                 for p in range(n_pairs):
                     lanes = slice(p * NUM_LANES, (p + 1) * NUM_LANES)
@@ -417,7 +442,7 @@ def _megakernel(
                         # Q is pre-scaled by 1/sqrt(64) and zero outside
                         # head h's lanes, so this is head h's q.k only.
                         s = mm_nt(q_scr[qi, h], k_pair)
-                        s = s + alibi_slopes[h] * nd_scr[...]
+                        s = s + alibi_slopes[h] * nd_scr[...] + mask_bias
                         m_prev = m_scr[h]
                         m_new = jnp.maximum(m_prev,
                                             jnp.max(s, axis=1, keepdims=True))
@@ -536,7 +561,14 @@ def estimate_vmem_bytes(num_tokens: int,
     tile = tile or default_tile_size(num_tokens)
     padded = -(-num_tokens // tile) * tile
     n_tiles = padded // tile
-    if resolve_kernel_version(version, tile) == "v2":
+    if resolve_kernel_version(version,
+                              tile,
+                              num_tokens=num_tokens,
+                              hidden_size=hidden_size,
+                              num_heads=num_heads,
+                              intermediate_size=intermediate_size,
+                              num_layers=num_layers,
+                              precision=precision) == "v2":
         from tpu_inference.kernels.jina_bert_megakernel import kernel_v2
         return kernel_v2.estimate_vmem_bytes(
             n_tiles,
@@ -614,8 +646,7 @@ def _check_inputs(x,
     if max_tokens is not None and num_tokens > max_tokens:
         raise ValueError(
             f"The JinaBert encoder megakernel supports at most {max_tokens} "
-            f"tokens per step, got {num_tokens}. Run longer steps on the "
-            "per-layer XLA path (JinaBertEncoder does this automatically).")
+            f"tokens per call, got {num_tokens}.")
     if num_tokens < 1:
         raise ValueError("x must contain at least one token.")
     if x.dtype != jnp.float32:
@@ -688,8 +719,7 @@ def _encoder_megakernel(x, seq_lens, weights: JinaBertPackedWeights, *,
     reason = unsupported_vmem_reason(num_tokens, **geometry)
     if reason is not None:
         raise ValueError(
-            f"The JinaBert encoder megakernel can't run: {reason}. "
-            "Set USE_JINA_BERT_MEGAKERNEL=0 to use the XLA path.")
+            f"The JinaBert encoder megakernel can't run: {reason}.")
     vmem_limit = vmem_limit_bytes(estimate_vmem_bytes(num_tokens, **geometry))
 
     w_bytes = sum(
@@ -735,12 +765,21 @@ def _encoder_megakernel(x, seq_lens, weights: JinaBertPackedWeights, *,
     return out.reshape(padded, d)[:num_tokens]
 
 
-def _single_call_impl(*, num_tokens: int, alibi_slopes: tuple[float, ...],
-                      eps: float, precision: str, tile: int | None,
-                      interpret: Any, version: str | None):
+def _single_call_impl(*, num_tokens: int, hidden_size: int,
+                      intermediate_size: int, num_layers: int,
+                      alibi_slopes: tuple[float,
+                                          ...], eps: float, precision: str,
+                      tile: int | None, interpret: Any, version: str | None):
     """Returns the un-sharded single-call megakernel callable."""
     tile_size = tile or default_tile_size(num_tokens)
-    if resolve_kernel_version(version, tile_size) == "v2":
+    if resolve_kernel_version(version,
+                              tile_size,
+                              num_tokens=num_tokens,
+                              hidden_size=hidden_size,
+                              num_heads=len(alibi_slopes),
+                              intermediate_size=intermediate_size,
+                              num_layers=num_layers,
+                              precision=precision) == "v2":
         from tpu_inference.kernels.jina_bert_megakernel import kernel_v2
         return functools.partial(kernel_v2.encoder_megakernel_v2,
                                  alibi_slopes=alibi_slopes,
@@ -769,16 +808,13 @@ def jina_bert_encoder_megakernel(x: jax.Array,
                                  version: str | None = None) -> jax.Array:
     """Runs all JinaBert encoder layers in one Pallas TPU kernel.
 
-    Drop-in for `JinaBertEncoder.__call__`'s XLA path.
-
     Args:
-      x: float32 [T, D] encoder input (output of `JinaBertEmbeddings`),
-        T <= `MAX_TOKENS`.
+      x: float32 [T, D] encoder input embeddings, T <= `MAX_TOKENS`.
       seq_lens: int [max_num_seqs] per-request token counts; requests are
         packed back to back from token 0, tokens past sum(seq_lens) are
         padding, zero entries are unused slots.
       weights: output of `pack_jina_bert_weights` for the same `precision`.
-      alibi_slopes: per-head ALiBi slopes (`get_alibi_slopes(num_heads)`).
+      alibi_slopes: per-head ALiBi slopes (length `num_heads`).
       eps: LayerNorm epsilon.
       precision: matmul precision, one of `PRECISIONS` (see module doc).
       mesh: if given, the kernel runs under `shard_map` on this mesh, which
@@ -801,6 +837,9 @@ def jina_bert_encoder_megakernel(x: jax.Array,
     if interpret is True:
         interpret = pltpu.InterpretParams()
     impl = _single_call_impl(num_tokens=x.shape[0],
+                             hidden_size=x.shape[1],
+                             intermediate_size=weights.wd.shape[1],
+                             num_layers=weights.wqkv.shape[0],
                              alibi_slopes=alibi_slopes,
                              eps=eps,
                              precision=precision,
@@ -812,8 +851,7 @@ def jina_bert_encoder_megakernel(x: jax.Array,
     if mesh.size != 1:
         raise NotImplementedError(
             "The JinaBert encoder megakernel runs on a single TPU chip "
-            f"(TP=1); got a mesh with {mesh.size} devices. Set "
-            "USE_JINA_BERT_MEGAKERNEL=0 to use the XLA path.")
+            f"(TP=1); got a mesh with {mesh.size} devices.")
     return jax.shard_map(impl,
                          mesh=mesh,
                          in_specs=(P(), P(), P()),
