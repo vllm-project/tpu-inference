@@ -90,6 +90,13 @@ class ContinuousFreeQueue:
                 self.free_blocks.add(b.block_id)
                 self._add_to_intervals(b.block_id)
 
+    def prepend_n(self, blocks: List):
+        # vLLM's BlockPool.free_blocks() puts blocks it wants reused first at
+        # the front of the queue. Free blocks here are kept as sorted id
+        # intervals rather than an ordered list, so there is no front to put
+        # them at; returning them to the intervals is all that is needed.
+        self.append_n(blocks)
+
     def remove(self, block):
         if block.block_id in self.free_blocks:
             self.free_blocks.remove(block.block_id)
