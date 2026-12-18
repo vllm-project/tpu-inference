@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from tpu_inference import JINA_BERT_COMPAT_ARCHS
+
 # Mapping of architecture name -> "module:ClassName" for the TPU-specific
 # vLLM/torchax model implementations that should override vLLM's built-in
 # ones. Values use the lazy string form so the (torch/tilelang) model module
@@ -20,6 +22,7 @@ _TPU_VLLM_MODELS = {
     "DeepseekV4ForCausalLM":
     "tpu_inference.models.vllm.experimental.deepseek_v4:DeepseekV4ForCausalLM",
     "LlamaForCausalLM": "vllm.model_executor.models.llama:LlamaForCausalLM",
+    **JINA_BERT_COMPAT_ARCHS,
 }
 
 
@@ -31,5 +34,8 @@ def register_models():
     """
     from vllm import ModelRegistry
 
+    existing = set(ModelRegistry.get_supported_archs())
     for arch, model_cls in _TPU_VLLM_MODELS.items():
+        if arch in JINA_BERT_COMPAT_ARCHS and arch in existing:
+            continue
         ModelRegistry.register_model(arch, model_cls)
