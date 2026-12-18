@@ -151,3 +151,6 @@ def _handle_disable_jax_cache_marker(request):
     else:
         # If the marker is not present, just run the test normally
         yield
+
+
+# Rehearsal only: touch this file so a manual build runs the kernel tests.
