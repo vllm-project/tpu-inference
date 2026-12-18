@@ -151,7 +151,10 @@ class VllmModelWrapper:
         self.is_draft_model = is_draft_model
         self._mm_encoder_jit_manager: MMEncoderJITManager | None = None
 
-        self.vllm_config.quant_config = get_tpu_quantization_config(
+        # Keep the TPU quantization config scoped to load_weights() so
+        # self.vllm_config.quant_config stays intact for downstream vLLM
+        # consumers (e.g., vllm.v1.metrics.perf.ModelMetrics).
+        self._tpu_quant_config = get_tpu_quantization_config(
             self.vllm_config, self.mesh)
         self._apply_pp_patch()
 
@@ -190,73 +193,78 @@ class VllmModelWrapper:
         )
         self.vllm_config.compilation_config.static_all_moe_layers.clear()
 
-        vllm_config_for_load = copy.deepcopy(self.vllm_config)
-        self.vllm_config.compilation_config.static_forward_context.update(
-            cached_static_forward_context)
-        self.vllm_config.compilation_config.static_all_moe_layers.extend(
-            cached_static_all_moe_layers)
-        if modified_slice_config:
-            self.vllm_config.device_config.slice = slice_config
-        assert self.vllm_config.model_config.dtype in TORCH_DTYPE_TO_JAX, "The model_config.dtype must be a PyTorch dtype."
-        vllm_config_for_load.device_config.device = "cpu"
-        # Remove the dynamically added sharding_config attribute to avoid errors
-        # when vLLM's replace() function checks for dataclass fields.
-        # This is safe because vllm_config_for_load is only used for model loading
-        # which doesn't need sharding_config, and self.vllm_config still has it.
-        if hasattr(vllm_config_for_load, 'sharding_config'):
-            delattr(vllm_config_for_load, 'sharding_config')
-        # Clearing the cached compilation config, otherwise vllm model init will fail
+        original_quant_config = self.vllm_config.quant_config
+        self.vllm_config.quant_config = self._tpu_quant_config
+        try:
+            vllm_config_for_load = copy.deepcopy(self.vllm_config)
+            self.vllm_config.compilation_config.static_forward_context.update(
+                cached_static_forward_context)
+            self.vllm_config.compilation_config.static_all_moe_layers.extend(
+                cached_static_all_moe_layers)
+            if modified_slice_config:
+                self.vllm_config.device_config.slice = slice_config
+            assert self.vllm_config.model_config.dtype in TORCH_DTYPE_TO_JAX, "The model_config.dtype must be a PyTorch dtype."
+            vllm_config_for_load.device_config.device = "cpu"
+            # Remove the dynamically added sharding_config attribute to avoid errors
+            # when vLLM's replace() function checks for dataclass fields.
+            # This is safe because vllm_config_for_load is only used for model loading
+            # which doesn't need sharding_config, and self.vllm_config still has it.
+            if hasattr(vllm_config_for_load, 'sharding_config'):
+                delattr(vllm_config_for_load, 'sharding_config')
+            # Clearing the cached compilation config, otherwise vllm model init will fail
 
-        # When expert parallelism is enabled, vLLM loads weight in sharding
-        # aware manner. Since tpu-inference has its own sharding logic, this
-        # may casue errors. Therefore, we disable it during weight loading.
-        vllm_config_for_load.parallel_config.enable_expert_parallel = False
+            # When expert parallelism is enabled, vLLM loads weight in sharding
+            # aware manner. Since tpu-inference has its own sharding logic, this
+            # may casue errors. Therefore, we disable it during weight loading.
+            vllm_config_for_load.parallel_config.enable_expert_parallel = False
 
-        use_random_weights = (
-            vllm_config_for_load.load_config.load_format == "dummy")
-        use_pathways_dummy = (use_random_weights
-                              and vllm_envs.VLLM_TPU_USING_PATHWAYS)
-        if use_pathways_dummy:
-            logger.info("Pathways dummy mode: will generate random weights "
-                        "directly on TPU, skipping CPU allocation.")
-            vllm_config_for_load.load_config.load_format = "pathways_dummy"
-        elif use_random_weights:
-            logger.info(
-                "Initializing vLLM model with random weights, weight loading skipped."
-            )
-        # The DummyModelLoader in vLLM calls torch._sync for torch_xla path when
-        # it detects the tpu platform, but we don't need it and it causes crash
-        # without proper setup.  Not needed for pathways_dummy since it skips
-        # DummyModelLoader entirely.
-        load_context = patch("torch._sync", return_value=None) if (
-            use_random_weights and not use_pathways_dummy) else nullcontext()
+            use_random_weights = (
+                vllm_config_for_load.load_config.load_format == "dummy")
+            use_pathways_dummy = (use_random_weights
+                                  and vllm_envs.VLLM_TPU_USING_PATHWAYS)
+            if use_pathways_dummy:
+                logger.info("Pathways dummy mode: will generate random weights "
+                            "directly on TPU, skipping CPU allocation.")
+                vllm_config_for_load.load_config.load_format = "pathways_dummy"
+            elif use_random_weights:
+                logger.info(
+                    "Initializing vLLM model with random weights, weight loading skipped."
+                )
+            # The DummyModelLoader in vLLM calls torch._sync for torch_xla path when
+            # it detects the tpu platform, but we don't need it and it causes crash
+            # without proper setup.  Not needed for pathways_dummy since it skips
+            # DummyModelLoader entirely.
+            load_context = patch("torch._sync", return_value=None) if (
+                use_random_weights and not use_pathways_dummy) else nullcontext()
 
-        # By default load weights to the CPU device first. If we are running
-        # under Pathways, this would cause weights to be loaded on a CPU-only
-        # node, so we'll need to remove this context.
-        jax_context = jax.default_device(
-            jax.devices("cpu")
-            [0]) if not vllm_envs.VLLM_TPU_USING_PATHWAYS else nullcontext()
-        # Load the vLLM model and wrap it into a new model whose forward
-        # function can calculate the hidden_state and logits.
+            # By default load weights to the CPU device first. If we are running
+            # under Pathways, this would cause weights to be loaded on a CPU-only
+            # node, so we'll need to remove this context.
+            jax_context = jax.default_device(
+                jax.devices("cpu")
+                [0]) if not vllm_envs.VLLM_TPU_USING_PATHWAYS else nullcontext()
+            # Load the vLLM model and wrap it into a new model whose forward
+            # function can calculate the hidden_state and logits.
 
-        # global_view(): vLLM's Transformers modeling backend otherwise sizes
-        # its attention and fused-QKV splits per TP shard, which does not match
-        # the global arrays tpu-inference runs on (see transformers_backend).
-        with load_context, jax_context, set_current_vllm_config(
-                self.vllm_config), transformers_backend.global_view():
-            model_config_for_load = vllm_config_for_load.speculative_config.draft_model_config if self.is_draft_model else vllm_config_for_load.model_config
-            vllm_model = vllm_get_model(vllm_config=vllm_config_for_load,
-                                        model_config=model_config_for_load)
-        lora_manager = None
-        if vllm_config_for_load.lora_config is not None:
-            # Replace layers in the model with LoRA layers.
-            with torchax.default_env():
-                # Argument "device" in load_lora_model is used to set the device
-                # used in punica wrapper.
-                lora_manager, vllm_model = load_lora_model(
-                    vllm_model, vllm_config_for_load, device="jax")
-            replace_set_lora(vllm_model)
+            # global_view(): vLLM's Transformers modeling backend otherwise sizes
+            # its attention and fused-QKV splits per TP shard, which does not match
+            # the global arrays tpu-inference runs on (see transformers_backend).
+            with load_context, jax_context, set_current_vllm_config(
+                    self.vllm_config), transformers_backend.global_view():
+                model_config_for_load = vllm_config_for_load.speculative_config.draft_model_config if self.is_draft_model else vllm_config_for_load.model_config
+                vllm_model = vllm_get_model(vllm_config=vllm_config_for_load,
+                                            model_config=model_config_for_load)
+            lora_manager = None
+            if vllm_config_for_load.lora_config is not None:
+                # Replace layers in the model with LoRA layers.
+                with torchax.default_env():
+                    # Argument "device" in load_lora_model is used to set the device
+                    # used in punica wrapper.
+                    lora_manager, vllm_model = load_lora_model(
+                        vllm_model, vllm_config_for_load, device="jax")
+                replace_set_lora(vllm_model)
+        finally:
+            self.vllm_config.quant_config = original_quant_config
 
         static_forward_context = vllm_config_for_load.compilation_config.static_forward_context
         if self.is_draft_model:
