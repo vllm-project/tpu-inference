@@ -33,17 +33,18 @@ for _mod in ("_tpu_raiden_jax", "_weight_synchronizer_ffi",
 # other modules are imported.
 import vllm_jax.env_override  # noqa: F401,E402
 from vllm_jax import _legacy_alias  # noqa: E402
+
+# Make the package's former name resolve to this package
+# (vllm_jax/_legacy_alias.py). Before the imports below: a vLLM from before the
+# rename can ask for tpu_inference.* while this module is still importing, and
+# the one-file tpu_inference package cannot answer that by itself.
+_legacy_alias.install()
+
 from vllm_jax import envs  # noqa: E402
 from vllm_jax import tpu_info as ti  # noqa: E402
 from vllm_jax.logger import init_logger  # noqa: E402
 
 logger = init_logger(__name__)
-
-# Make the package's former name resolve to this package
-# (vllm_jax/_legacy_alias.py). Before the Pathways branch below: it resolves
-# vLLM's platform class right away, and a vLLM from before the rename asks for
-# that class by the former name while this module is still importing.
-_legacy_alias.install()
 
 if "proxy" in envs.JAX_PLATFORMS:
     logger.info("Running vLLM on TPU via Pathways proxy.")
