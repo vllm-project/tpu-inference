@@ -85,6 +85,8 @@ def _get_model_architecture(config: PretrainedConfig) -> nnx.Module:
         Gemma4ForConditionalGeneration
     from tpu_inference.models.jax.gemma4_mtp import Gemma4MTPForCausalLM
     from tpu_inference.models.jax.gpt_oss import GptOss
+    from tpu_inference.models.jax.jina_bert import (
+        JinaBertForMaskedLM, JinaBertForSequenceClassification)
     from tpu_inference.models.jax.llama3 import LlamaForCausalLM
     from tpu_inference.models.jax.llama4 import Llama4ForCausalLM
     from tpu_inference.models.jax.llama_eagle3 import EagleLlama3ForCausalLM
@@ -111,6 +113,13 @@ def _get_model_architecture(config: PretrainedConfig) -> nnx.Module:
     _MODEL_REGISTRY["Gemma4MTPModel"] = Gemma4MTPForCausalLM
     _MODEL_REGISTRY["DFlashForCausalLM"] = DFlashForCausalLM
     _MODEL_REGISTRY["DFlashDraftModel"] = DFlashForCausalLM
+    # Encoder-only embedding model (runner="pooling"); "JinaBertModel" is the
+    # arch string when the checkpoint is exported without the MLM head.
+    _MODEL_REGISTRY["JinaBertForMaskedLM"] = JinaBertForMaskedLM
+    _MODEL_REGISTRY["JinaBertModel"] = JinaBertForMaskedLM
+    # JinaBert + mean pooling + linear head (runner="pooling", classify).
+    _MODEL_REGISTRY[
+        "JinaBertForSequenceClassification"] = JinaBertForSequenceClassification
 
     architectures = getattr(config, "architectures", [])
     for arch in architectures:

@@ -381,6 +381,17 @@ class TpuPlatform(Platform):
                     os.environ["TPU_MULTIPROCESS_DP"])
 
     @classmethod
+    def pre_register_and_update(cls, parser=None) -> None:
+        """Register TPU-only compat architectures before ModelConfig validation.
+
+        Runs after `vllm.platforms` has finished initializing (avoiding
+        circular imports during `import tpu_inference`) and before
+        `create_model_config` in both API-server and offline engine processes.
+        """
+        from tpu_inference import _register_vllm_compat_archs
+        _register_vllm_compat_archs()
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
 
         cls._resolve_multiprocess_dp(vllm_config)

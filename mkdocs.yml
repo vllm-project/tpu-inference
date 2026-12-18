@@ -74,6 +74,8 @@ nav:
     - 'Code Examples':
       - 'Multi Modal Inference': api_and_code_examples/multi_modal_inference.md
       - 'Offline LoRA': api_and_code_examples/offline_lora_inference.md
+    - 'Model Guides':
+      - 'jina-embeddings-v2 (JinaBert)': models/jina_embeddings_v2.md
     - 'Out-of-Tree Usage': getting_started/out-of-tree.md
   - 'Developers Guides':
     - 'Contributing to vLLM JAX': developers_guide/contributing.md
