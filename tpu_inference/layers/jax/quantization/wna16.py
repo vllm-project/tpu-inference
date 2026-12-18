@@ -27,7 +27,10 @@ At apply time grouped weights go through the gmm_v2 kernel, which dequantizes
 each int4 tile in VMEM and multiplies it with the unquantized activation, so
 the full-precision weight never exists in HBM. Groups at least as wide as the
 MXU, channelwise included, use the XLA reference path instead, which is only
-supported on layers whose input dim is not sharded.
+supported on layers whose input dim is not sharded. With
+``ENABLE_WNA16_MATMUL_KERNEL=1`` those wide groups use the fused
+``wna16_matmul`` kernel instead (weights repacked once at load), which also
+supports a sharded input dim.
 """
 
 import functools
@@ -36,13 +39,20 @@ from typing import Optional
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import nnx
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 
-from tpu_inference.layers.common.linear import sharded_quantized_matmul
+from tpu_inference import envs
+from tpu_inference.kernels.wna16_matmul import kernel as wna16_kernel
+from tpu_inference.layers.common.linear import (_pad_sharded_activation,
+                                                sharded_quantized_matmul)
 from tpu_inference.layers.common.process_weights.linear_weights import (
     LinearWeights, shard_linear_weights)
 from tpu_inference.layers.common.quantization import unpack_wna16_linear_weight
+from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.layers.common.utils import (
     cpu_mesh, cpu_mesh_context, reorder_concatenated_tensor_for_sharding,
     slice_sharded_tensor_for_concatenation)
@@ -54,6 +64,7 @@ from tpu_inference.layers.jax.quantization.configs import QuantLinearConfig
 from tpu_inference.models.jax.utils.weight_utils import (
     assign_and_shard_param, jax_array_from_reshaped_torch,
     load_nnx_param_from_reshaped_torch)
+from tpu_inference.utils import get_mesh_shape_product
 
 # The three tensors a compressed-tensors pack-quantized linear layer ships.
 _CHECKPOINT_PARAMS = ("weight_packed", "weight_scale", "weight_shape")
@@ -81,6 +92,33 @@ def _uses_kernel(group_size: int) -> bool:
     return group_size < _mxu_column_size()
 
 
+def _fused_kernel_config(group_size: int, num_groups: int, in_features: int,
+                         out_features: int, linear_config: QuantLinearConfig):
+    """(kernel group size, tk, tn) for the fused wna16_matmul kernel, or None
+    to keep the default path.
+
+    The kernel runs per device inside a shard_map, so its tiles are chosen for
+    the local weight shard; packing tiles never cross a shard boundary, so the
+    weight packed once on the host shards like the unpacked one.
+    """
+    if (not envs.ENABLE_WNA16_MATMUL_KERNEL
+            or group_size < _mxu_column_size()):
+        return None
+    kernel_group = 0 if num_groups == 1 else group_size
+    in_axis, out_axis = linear_config.weight_sharding
+    mesh = linear_config.mesh or jax.sharding.get_abstract_mesh()
+    in_shards = get_mesh_shape_product(mesh, in_axis)
+    out_shards = get_mesh_shape_product(mesh, out_axis)
+    if in_features % in_shards or out_features % out_shards:
+        return None
+    if kernel_group and (in_features // in_shards) % kernel_group:
+        return None
+    tiles = wna16_kernel.get_tile_sizes(in_features // in_shards,
+                                        out_features // out_shards,
+                                        kernel_group)
+    return None if tiles is None else (kernel_group, *tiles)
+
+
 class WNA16LinearMethod(QuantizeMethodBase):
     """Symmetric int4 weight, unquantized activation, for ``JaxEinsum``."""
 
@@ -104,9 +142,17 @@ class WNA16LinearMethod(QuantizeMethodBase):
                 f"multiple of group_size {group_size}.")
         self.group_size = group_size
         self.num_groups = self.in_features // group_size
-        self.use_kernel = _uses_kernel(group_size)
+        # Groups at least as wide as the MXU (channelwise included) can take
+        # the fused kernel; narrower ones keep gmm_v2.
+        self.fused_kernel = _fused_kernel_config(group_size, self.num_groups,
+                                                 self.in_features,
+                                                 self.out_features,
+                                                 linear_config)
+        self.use_kernel = (self.fused_kernel is None
+                           and _uses_kernel(group_size))
         in_sharding = getattr(linear_config, "in_features_sharding", (None, ))
-        if not self.use_kernel and in_sharding[0] is not None:
+        if (not self.use_kernel and self.fused_kernel is None
+                and in_sharding[0] is not None):
             # The XLA path's scale is [in // group_size, out] and inherits the
             # weight's sharding; with few groups (one, for channelwise) the
             # contracting axis cannot be split across the mesh.
@@ -201,6 +247,15 @@ class WNA16LinearMethod(QuantizeMethodBase):
                 # [in // group_size, 1, out] is the scale layout that routes
                 # sharded_quantized_matmul to the gmm_v2 kernel.
                 scale = scale[:, None, :]
+            elif self.fused_kernel is not None:
+                kernel_group, tk, tn = self.fused_kernel
+                weight = jnp.asarray(
+                    wna16_kernel.pack_weight(
+                        np.asarray(weight.astype(jnp.int8)), tk, tn))
+                # [in / tk, tk / group_size, out], or [1, 1, out] per channel;
+                # 3D so shard_linear_weights shards only the K-tile axis.
+                scale = (wna16_kernel.pack_scale(scale, tk, kernel_group)
+                         if kernel_group else scale[None])
         for name in _CHECKPOINT_PARAMS:
             delattr(layer, name)
 
@@ -217,19 +272,59 @@ class WNA16LinearMethod(QuantizeMethodBase):
         layer.weight_scale = nnx.Param(weights.weight_scale)
         return True
 
+    def _fused_matmul(self, x: jax.Array, w: jax.Array,
+                      s: jax.Array) -> jax.Array:
+        kernel_group, tk, tn = self.fused_kernel
+        mesh = self.linear_config.mesh
+        in_axis, out_axis = self.linear_config.weight_sharding
+        x_spec = P(ShardingAxisName.ATTN_DATA, in_axis)
+        s_spec = P(in_axis if s.shape[0] > 1 else None, None, out_axis)
+        x, orig_len = _pad_sharded_activation(x, mesh, x_spec[0], axis_idx=0)
+        x = jax.lax.with_sharding_constraint(
+            x,
+            NamedSharding(mesh, x_spec) if mesh else x_spec)
+
+        def wrapper(x, w, s):
+            out = wna16_kernel.wna16_matmul(
+                x,
+                w,
+                s if kernel_group else s.reshape(1, -1),
+                group_size=kernel_group,
+                tk=tk,
+                tn=tn)
+            if in_axis and not self.linear_config.defer_all_reduce:
+                out = jax.lax.psum(out, axis_name=in_axis)
+            return out
+
+        out = jax.shard_map(
+            wrapper,
+            mesh=mesh,
+            in_specs=(x_spec, P(in_axis, out_axis), s_spec),
+            out_specs=P(ShardingAxisName.ATTN_DATA, out_axis),
+            check_vma=False,
+        )(x, w, s)
+        if out.shape[0] != orig_len:
+            out = jax.lax.slice_in_dim(out, 0, orig_len, axis=0)
+        return out
+
     def apply_jax(self, layer: JaxModule, x: jax.Array) -> jax.Array:
         if len(x.shape) > 2:
             x = x.reshape(-1, self.in_features)
-        # A 3D scale selects the gmm_v2 kernel, a 2D one xla_quantized_matmul;
-        # maybe_quantize_x=False keeps the activation in its own dtype in both.
-        out = sharded_quantized_matmul(
-            x,
-            layer.weight[...],
-            layer.weight_scale[...],
-            self.linear_config.weight_sharding,
-            mesh=self.linear_config.mesh,
-            defer_all_reduce=self.linear_config.defer_all_reduce,
-            maybe_quantize_x=False)
+        if self.fused_kernel is not None:
+            out = self._fused_matmul(x, layer.weight[...],
+                                     layer.weight_scale[...])
+        else:
+            # A 3D scale selects the gmm_v2 kernel, a 2D one
+            # xla_quantized_matmul; maybe_quantize_x=False keeps the
+            # activation in its own dtype in both.
+            out = sharded_quantized_matmul(
+                x,
+                layer.weight[...],
+                layer.weight_scale[...],
+                self.linear_config.weight_sharding,
+                mesh=self.linear_config.mesh,
+                defer_all_reduce=self.linear_config.defer_all_reduce,
+                maybe_quantize_x=False)
         if len(self.linear_config.output_sizes) > 1:
             out = jnp.concatenate(slice_sharded_tensor_for_concatenation(
                 out, self.linear_config.output_sizes,
