@@ -131,6 +131,15 @@ class TestTpuPlatform:
         assert "USE_FULL_KVCACHE_FOR_SLIDING_WINDOW" in envs.environment_variables
 
     @pytest.mark.parametrize(
+        "name", ["MAX_MM_PRECOMPILE_TOKENS", "TPU_POST_KV_HEADROOM_GB"])
+    def test_additional_env_vars_covers_headroom_and_mm_precompile_cap(
+            self, name):
+        """Workers size KV headroom and precompile MM buckets, so they need
+        both env vars."""
+        assert name in TpuPlatform.additional_env_vars
+        assert name in envs.environment_variables
+
+    @pytest.mark.parametrize(
         "name", ["MOE_TC_PERMUTE", "MOE_TC_PERMUTE_CAPACITY_FACTOR"])
     def test_additional_env_vars_covers_moe_tc_permute(self, name):
         """Workers trace the TensorCore permute, so they need both env vars."""
