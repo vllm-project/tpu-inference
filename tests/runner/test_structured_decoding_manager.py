@@ -227,3 +227,117 @@ class TestStructuredDecodingManager:
             # Logits for req-3 (index 2) should be masked for tokens 0-31
             assert np.all(modified_logits_cpu[2, :32] == -np.inf)
             assert np.all(modified_logits_cpu[2, 32:] == 1.0)
+
+    def _add_dummy_requests(self, req_ids: list[str]) -> None:
+        mock_sampling_params = MagicMock()
+        mock_sampling_params.sampling_type = SamplingType.GREEDY
+        mock_sampling_params.temperature = 0.0
+        mock_sampling_params.top_p = 1.0
+        mock_sampling_params.top_k = -1
+        mock_sampling_params.min_tokens = 0
+        mock_sampling_params.logprobs = None
+        mock_sampling_params.logit_bias = None
+        mock_sampling_params.allowed_token_ids = set()
+        mock_sampling_params.bad_words_token_ids = None
+        mock_sampling_params.all_stop_token_ids = set()
+        for idx, rid in enumerate(req_ids):
+            req = CachedRequestState(
+                req_id=rid,
+                prompt_token_ids=[idx + 1],
+                prefill_token_ids=[idx + 1],
+                output_token_ids=[],
+                sampling_params=mock_sampling_params,
+                block_ids=([idx + 1], ),
+                num_computed_tokens=1,
+                lora_request=None,
+                mm_features=[],
+                pooling_params=None,
+                generator=None,
+            )
+            self.runner.input_batch.add_request(req)
+
+    def test_dirty_row_clearing_and_arange_caching_across_steps(self):
+        """Dirty-row clearing resets previous steps and caches device arange."""
+        self.runner.model_config.get_vocab_size = MagicMock(return_value=70)
+        self.runner._init_inputs()
+        self._add_dummy_requests(["r0", "r1", "r2"])
+
+        # Seed non-zero stale state prior to first call to verify initial wipe.
+        self.runner.grammar_bitmask_cpu[:] = np.int32(0x55555555)
+        self.runner.require_structured_out_cpu[:] = True
+
+        arange_transfers = 0
+
+        def mock_device_array(mesh, *args, sharding=None, **kwargs):
+            nonlocal arange_transfers
+            del mesh, sharding, kwargs
+            if len(args) == 1 and isinstance(args[0], tuple):
+                return tuple(np.array(x, copy=True) for x in args[0])
+            if len(args) == 1:
+                arange_transfers += 1
+                return np.array(args[0], copy=True)
+            return args
+
+        mgr = self.runner.structured_decoding_manager
+        logits = jnp.ones((3, 70), dtype=jnp.float32)
+
+        with patch(
+                'tpu_inference.runner.structured_decoding_manager.device_array',
+                side_effect=mock_device_array):
+            # Step 1: activate r0 (bit 31 only via INT32_MIN) and r2 (all 0s).
+            out1 = MagicMock()
+            out1.structured_output_request_ids = ["r0", "r2"]
+            out1.grammar_bitmask = np.array([[-2147483648, -1, -1], [0, 0, 0]],
+                                            dtype=np.int32)
+            req1, bm1, ar1 = mgr.prepare_structured_decoding_input(
+                logits, out1)
+            np.testing.assert_array_equal(req1,
+                                          np.array([[True], [False], [True]]))
+            np.testing.assert_array_equal(bm1[1], np.zeros(3, dtype=np.int32))
+            res1 = np.array(mgr.structured_decode_fn(req1, bm1, logits, ar1))
+            assert np.all(res1[0, :31] == -np.inf)
+            assert res1[0, 31] == 1.0
+            assert np.all(res1[0, 32:] == 1.0)
+            assert np.all(res1[1] == 1.0)
+            assert np.all(res1[2] == -np.inf)
+
+            # Step 2: only r1 active -> r0 and r2 must be cleared.
+            out2 = MagicMock()
+            out2.structured_output_request_ids = ["r1"]
+            out2.grammar_bitmask = np.array([[-1, 0, -1]], dtype=np.int32)
+            req2, bm2, ar2 = mgr.prepare_structured_decoding_input(
+                logits, out2)
+            np.testing.assert_array_equal(req2,
+                                          np.array([[False], [True], [False]]))
+            np.testing.assert_array_equal(bm2[0], np.zeros(3, dtype=np.int32))
+            np.testing.assert_array_equal(bm2[2], np.zeros(3, dtype=np.int32))
+            res2 = np.array(mgr.structured_decode_fn(req2, bm2, logits, ar2))
+            assert np.all(res2[0] == 1.0)
+            assert np.all(res2[1, :32] == 1.0)
+            assert np.all(res2[1, 32:64] == -np.inf)
+            assert np.all(res2[1, 64:] == 1.0)
+            assert np.all(res2[2] == 1.0)
+
+            # Step 3: no structured requests -> all cleared & arange still cached.
+            out3 = MagicMock()
+            out3.structured_output_request_ids = []
+            out3.grammar_bitmask = np.zeros((0, 3), dtype=np.int32)
+            req3, bm3, ar3 = mgr.prepare_structured_decoding_input(
+                logits, out3)
+            assert not np.any(req3)
+            np.testing.assert_array_equal(bm3, np.zeros((3, 3),
+                                                        dtype=np.int32))
+            assert ar3 is ar1
+            assert arange_transfers == 1
+
+            # Re-initializing runner buffers must trigger fresh wipe & re-cache.
+            self.runner._init_inputs()
+            self.runner.grammar_bitmask_cpu[:] = np.int32(0x55555555)
+            self.runner.require_structured_out_cpu[:] = True
+            req4, bm4, ar4 = mgr.prepare_structured_decoding_input(
+                logits, out3)
+            assert not np.any(req4)
+            np.testing.assert_array_equal(bm4, np.zeros((3, 3),
+                                                        dtype=np.int32))
+            assert ar4 is not ar1
+            assert arange_transfers == 2
