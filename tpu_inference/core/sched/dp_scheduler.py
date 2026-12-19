@@ -43,6 +43,7 @@ from vllm.v1.core.sched.output import (CachedRequestData, GrammarOutput,
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.metrics.perf import DebugPerfStats, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -594,6 +595,7 @@ class DPScheduler(SchedulerInterface):
 
         # DP state
         self.dp_size = vllm_config.sharding_config.total_dp_size
+        self.model_dp_size = vllm_config.sharding_config.model_dp_size
         self.assigned_dp_rank: Dict[str, int] = {}  # req_id -> dp_rank
         self.cached_schedulers_output = deque()
         self._create_per_rank_configs(kv_cache_config)
@@ -1455,6 +1457,93 @@ class DPScheduler(SchedulerInterface):
             kv_str,
         )
 
+    def _combine_perf_stats(
+        self,
+        rank_stats_list: List[Optional[SchedulerStats]],
+    ) -> Optional[PerfStats]:
+        """Combine per-rank PerfStats for Pure Model DP (`dp_size == model_dp_size`).
+
+        Under Pure Model DP (`attn_dp == 1`), each rank owns distinct `tp_size`
+        chips reading its own weights, so `sum(ranks) // self.dp_size` is exact
+        for both FLOPs and weight/KV read/write bytes (idle ranks with
+        `perf_stats=None` contribute 0, matching `avg_kv_cache_usage`).
+
+        Under Attention DP (`self.dp_size != self.model_dp_size`, i.e.,
+        `attn_dp > 1`), ranks share the same weights across the same chips, and
+        vLLM's `ModelMetrics` includes constant model-weight read bytes
+        (`W / tp_size`) in every rank's `num_read_bytes_per_gpu`. Summing across
+        Attention DP ranks would overcount HBM weight reads by `attn_dp`x, while
+        dividing by `total_dp_size` would undercount FLOPs by `attn_dp`x. Return
+        `None` so downstream MFU/MBU metrics stay absent rather than misleading.
+        """
+        if self.dp_size <= 0 or self.dp_size != self.model_dp_size:
+            return None
+        total_flops_per_gpu = 0
+        total_read_bytes_per_gpu = 0
+        total_write_bytes_per_gpu = 0
+        has_perf_stats = False
+        has_debug_stats = False
+        total_calc_duration = 0.0
+        total_prefill_reqs = 0
+        total_decode_reqs = 0
+        total_ctx_breakdown: Dict[str, int] = {}
+        total_flops_breakdown: Dict[str, int] = {}
+        total_read_breakdown: Dict[str, int] = {}
+        total_write_breakdown: Dict[str, int] = {}
+        for rank_stats in rank_stats_list:
+            if rank_stats is not None and rank_stats.perf_stats is not None:
+                ps = rank_stats.perf_stats
+                total_flops_per_gpu += ps.num_flops_per_gpu
+                total_read_bytes_per_gpu += ps.num_read_bytes_per_gpu
+                total_write_bytes_per_gpu += ps.num_write_bytes_per_gpu
+                has_perf_stats = True
+                if ps.debug_stats is not None:
+                    ds = ps.debug_stats
+                    has_debug_stats = True
+                    total_calc_duration += ds.calc_duration
+                    total_prefill_reqs += ds.num_prefill_requests
+                    total_decode_reqs += ds.num_decode_requests
+                    for dst, src in (
+                        (total_ctx_breakdown, ds.context_breakdown),
+                        (total_flops_breakdown,
+                         ds.num_flops_per_gpu_breakdown),
+                        (total_read_breakdown,
+                         ds.num_read_bytes_per_gpu_breakdown),
+                        (total_write_breakdown,
+                         ds.num_write_bytes_per_gpu_breakdown),
+                    ):
+                        if src:
+                            for k, v in src.items():
+                                dst[k] = dst.get(k, 0) + v
+        if not has_perf_stats:
+            return None
+        combined_debug_stats: Optional[DebugPerfStats] = None
+        if has_debug_stats:
+            combined_debug_stats = DebugPerfStats(
+                calc_duration=total_calc_duration,
+                num_prefill_requests=total_prefill_reqs,
+                num_decode_requests=total_decode_reqs,
+                context_breakdown=total_ctx_breakdown,
+                num_flops_per_gpu_breakdown={
+                    k: v // self.dp_size
+                    for k, v in total_flops_breakdown.items()
+                },
+                num_read_bytes_per_gpu_breakdown={
+                    k: v // self.dp_size
+                    for k, v in total_read_breakdown.items()
+                },
+                num_write_bytes_per_gpu_breakdown={
+                    k: v // self.dp_size
+                    for k, v in total_write_breakdown.items()
+                },
+            )
+        return PerfStats(
+            num_flops_per_gpu=total_flops_per_gpu // self.dp_size,
+            num_read_bytes_per_gpu=total_read_bytes_per_gpu // self.dp_size,
+            num_write_bytes_per_gpu=total_write_bytes_per_gpu // self.dp_size,
+            debug_stats=combined_debug_stats,
+        )
+
     def _combine_scheduler_stats(
         self,
         rank_stats_list: List[Optional[SchedulerStats]],
@@ -1557,6 +1646,7 @@ class DPScheduler(SchedulerInterface):
             prefix_cache_stats=combined_prefix_cache_stats,
             connector_prefix_cache_stats=combined_connector_prefix_cache_stats,
             spec_decoding_stats=combined_spec_decoding_stats,
+            perf_stats=self._combine_perf_stats(rank_stats_list),
         )
 
     def get_grammar_bitmask(
@@ -1978,6 +2068,7 @@ class DPScheduler(SchedulerInterface):
             spec_decoding_stats=spec_decoding_stats,
             kv_connector_stats=kv_connector_stats.data
             if kv_connector_stats else None,
+            perf_stats=self._combine_perf_stats(rank_stats_list),
         )
 
     def update_draft_token_ids(self, draft_token_ids) -> None:
