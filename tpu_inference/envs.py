@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     AGGREGATED_STATS_DIR: str = ""
     PYTHON_TRACER_LEVEL: int = 1
     USE_MOE_EP_KERNEL: bool = False
+    USE_MOE_EP_SCO_KERNEL: bool = False
     RAGGED_GATHER_REDUCE_VERSION: str = "v3"
     USE_UNFUSED_MEGABLOCKS: bool = False
     USE_DENSE_MOE: bool = False
@@ -305,6 +306,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use custom expert-parallel kernel for MoE (Mixture of Experts)
     "USE_MOE_EP_KERNEL":
     env_bool("USE_MOE_EP_KERNEL", default=False),
+    # Use SparseCore-orchestrated fused MoE v1 EP kernel (falls back to v1 when
+    # unsupported)
+    "USE_MOE_EP_SCO_KERNEL":
+    env_bool("USE_MOE_EP_SCO_KERNEL", default=False),
     # Version of ragged gather reduce kernel to use for SparseCore combine ("v2", "v3")
     "RAGGED_GATHER_REDUCE_VERSION":
     env_with_choices("RAGGED_GATHER_REDUCE_VERSION", "v3", ["v2", "v3"]),

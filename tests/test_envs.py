@@ -69,6 +69,7 @@ def test_boolean_env_vars(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("NEW_MODEL_DESIGN", "0")
     monkeypatch.setenv("ENABLE_QUANTIZED_MATMUL_KERNEL", "0")
     monkeypatch.setenv("USE_MOE_EP_KERNEL", "0")
+    monkeypatch.setenv("USE_MOE_EP_SCO_KERNEL", "0")
     monkeypatch.setenv("LAYOUT_Q_PROJ_AS_NDH", "0")
     monkeypatch.setenv("USE_BATCHED_RPA_KERNEL", "0")
     monkeypatch.setenv("DISABLE_WEIGHT_REQUANTIZATION", "0")
@@ -103,6 +104,13 @@ def test_boolean_env_vars(monkeypatch: pytest.MonkeyPatch):
     assert envs.USE_MOE_EP_KERNEL is False
     monkeypatch.setenv("USE_MOE_EP_KERNEL", "1")
     assert envs.USE_MOE_EP_KERNEL is True
+
+    # Test USE_MOE_EP_SCO_KERNEL (default False)
+    assert envs.USE_MOE_EP_SCO_KERNEL is False
+    monkeypatch.setenv("USE_MOE_EP_SCO_KERNEL", "1")
+    assert envs.USE_MOE_EP_SCO_KERNEL is True
+    monkeypatch.setenv("USE_MOE_EP_SCO_KERNEL", "0")
+    assert envs.USE_MOE_EP_SCO_KERNEL is False
 
     # Test ENABLE_QUANTIZED_MATMUL_KERNEL (default False)
     assert envs.ENABLE_QUANTIZED_MATMUL_KERNEL is False
