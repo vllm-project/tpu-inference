@@ -106,6 +106,141 @@ class TestIsWeight(unittest.TestCase):
         self.assertEqual(kept_arrays, [])
 
 
+class _RngModel(nnx.Module):
+    """A flax_nnx model that keeps its nnx.Rngs, as llama3 does (`self.rng`)."""
+
+    def __init__(self):
+        self.rng = nnx.Rngs(jax.random.key(0))
+        self.proj = nnx.Linear(4, 4, rngs=self.rng)
+        # A 0-d float weight (say, a per-tensor scale): unbindable, but real.
+        self.scale = nnx.Param(jnp.float32(2.0))
+
+
+def _bindable_off_tpu(arr):
+    """`_bindable` minus its tpu platform check: CPU arrays stand in."""
+    return arr.ndim >= 1 and jnp.issubdtype(arr.dtype, jnp.floating)
+
+
+class TestFilterBindableRngState(unittest.TestCase):
+    """The nnx.Rngs key and counter in a flax_nnx state are 0-d and never
+    bindable, but they are not weights: dropping them is not a partial sync
+    and must not be reported as one on every bind()."""
+
+    def test_rng_state_is_dropped_without_a_warning(self):
+        _, state = nnx.split(_RngModel())
+        names, arrays = rws.flatten_weights(state)
+        self.assertTrue(any("['rng']" in n for n in names))
+        with unittest.mock.patch.object(rws, "_bindable", _bindable_off_tpu), \
+             unittest.mock.patch.object(rws.logger, "info") as info, \
+             unittest.mock.patch.object(rws.logger, "warning") as warning:
+            kept, _ = rws._filter_bindable(names, arrays)
+        self.assertEqual(
+            kept, ["['proj']['bias'].value", "['proj']['kernel'].value"])
+        # Only the 0-d float weight is reported as not synced.
+        warning.assert_called_once()
+        self.assertEqual(warning.call_args.args[1:4],
+                         (1, 3, ["['scale'].value"]))
+        # The RNG key and counter count as non-weight leaves.
+        info.assert_called_once()
+        self.assertEqual(info.call_args.args[1], 2)
+
+    def test_is_rng_state(self):
+        self.assertTrue(rws._is_rng_state(jax.random.key(0)))
+        self.assertTrue(rws._is_rng_state(jnp.uint32(0)))
+        not_rng_state = [
+            jnp.float32(2.0),
+            # The stream counter is unsigned; a 0-d signed int is not one.
+            jnp.int32(0),
+            jnp.zeros((2, ), jnp.uint32),
+            jnp.zeros((2, 2), jnp.int8),
+            object(),
+        ]
+        for leaf in not_rng_state:
+            self.assertFalse(rws._is_rng_state(leaf))
+
+
+class TestFilterBindableWarnsOnDroppedWeights(unittest.TestCase):
+    """A weight leaf that cannot be bound is a silent partial sync, so
+    `_filter_bindable` logs it, with counts that leave out non-weight
+    state."""
+
+    def _filter(self, names, arrays):
+        with unittest.mock.patch.object(rws, "_bindable", _bindable_off_tpu), \
+             unittest.mock.patch.object(rws.logger, "warning") as warning:
+            kept, _ = rws._filter_bindable(names, arrays)
+        return kept, warning
+
+    def test_warns_with_counts_when_some_weights_are_dropped(self):
+        names = ["['w']", "['q']", "['attention']['cache']['k']"]
+        arrays = [
+            jnp.zeros((2, 2)),
+            jnp.zeros((2, 2), jnp.int8),
+            jnp.zeros((2, 2)),
+        ]
+        kept, warning = self._filter(names, arrays)
+        self.assertEqual(kept, ["['w']"])
+        warning.assert_called_once()
+        # 1 of 2 weight leaves (the cache leaf is not a weight) is dropped.
+        self.assertEqual(warning.call_args.args[1:], (1, 2, ["['q']"], ""))
+
+    def test_warning_lists_the_first_eight_dropped_weights(self):
+        names = [f"['q{i}']" for i in range(10)]
+        arrays = [jnp.zeros((2, ), jnp.int8)] * 10
+        kept, warning = self._filter(names, arrays)
+        self.assertEqual(kept, [])
+        self.assertEqual(warning.call_args.args[1:],
+                         (10, 10, names[:8], " ..."))
+
+    def test_no_warning_when_every_weight_binds(self):
+        names = ["['w']", "['attention']['cache']['k']"]
+        kept, warning = self._filter(names, [jnp.zeros((2, 2))] * 2)
+        self.assertEqual(kept, ["['w']"])
+        warning.assert_not_called()
+
+
+class TestBindWithNothingBindable(unittest.TestCase):
+    """bind() raises instead of binding nothing, which would register fine
+    and then sync zero bytes every round."""
+
+    def _bind_error(self, state):
+        mock_ws_cls = unittest.mock.MagicMock()
+        # CI runs this file on a TPU host, where these arrays would be on TPU
+        # and bindable. Turning off only the platform check keeps the real
+        # ndim and dtype checks and gives the same result on CPU and TPU.
+        with unittest.mock.patch.object(
+                rws, "_ws_lib",
+                SimpleNamespace(WeightSynchronizer=mock_ws_cls)), \
+             unittest.mock.patch.object(rws, "_on_tpu", lambda _arr: False):
+            sync = rws.RaidenWorkerSync("rollout", bind_ip="10.0.0.1")
+            with self.assertRaises(RuntimeError) as ctx:
+                sync.bind(state)
+        mock_ws_cls.assert_not_called()
+        return str(ctx.exception)
+
+    def test_raises_naming_the_unbindable_weight_leaves(self):
+        # With the platform check off, neither leaf is bindable.
+        message = self._bind_error({
+            "w": jnp.zeros((2, 2), jnp.float32),
+            "q": jnp.zeros((4, ), jnp.int8),
+        })
+        self.assertIn("found 2 weight array leaves", message)
+        self.assertIn("none are bindable", message)
+        self.assertIn("['q']: type=", message)
+        self.assertIn("dtype=int8 shape=(4,)", message)
+        self.assertIn("['w']: type=", message)
+        self.assertIn("dtype=float32 shape=(2, 2)", message)
+
+    def test_kv_cache_only_state_raises_too(self):
+        message = self._bind_error(
+            {"attention": {
+                "cache": {
+                    "k": jnp.zeros((2, 2))
+                }
+            }})
+        self.assertIn("found 0 weight array leaves", message)
+        self.assertIn("<no array leaves at all>", message)
+
+
 class TestWaitUntilSettled(unittest.TestCase):
 
     def _sync_with_digests(self, digests):
