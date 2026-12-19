@@ -9,9 +9,9 @@ Feature,CorrectnessTest,PerformanceTest
 "Single Program Multi Data",✅ Passing,✅ Passing
 "Speculative Decoding: DFlash",❓ Untested,❓ Untested
 "Speculative Decoding: Eagle3",✅ Passing,✅ Passing
-"Speculative Decoding: Ngram",✅ Passing,✅ Passing
+"Speculative Decoding: Ngram",✅ Passing,❓ Untested
 "Step Pooling (Embedding)",✅ Passing,❓ Untested
-"async scheduler",✅ Passing,✅ Passing
+"async scheduler",✅ Passing,❓ Untested
 "hybrid kv cache",✅ Passing,❓ Untested
 "multi-host",❓ Untested,❓ Untested
 "runai_model_streamer_loader",✅ Passing,❓ Untested
