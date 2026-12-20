@@ -343,7 +343,7 @@ class TestPersistentBatchManager(unittest.TestCase):
         self.assertEqual(input_batch.num_reqs, 1)
         resumed = requests[req.req_id]
         self.assertIsNot(resumed, req)
-        self.assertEqual(resumed.block_ids, [[2]])
+        self.assertEqual(resumed.block_ids, ([2],))
         self.assertEqual(resumed.mamba_read_offset,
                          MAMBA_READ_OFFSET_FROM_BLOCK_TABLE)
         self.assertEqual(resumed.mamba_state_slot,
