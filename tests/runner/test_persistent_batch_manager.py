@@ -32,7 +32,7 @@ def _create_cached_request(req_id: str) -> CachedRequestState:
         mm_features=[],
         sampling_params=SamplingParams(temperature=0.0),
         pooling_params=None,
-        block_ids=[[1]],
+        packed_block_ids=[[1]],
         num_computed_tokens=0,
         prefill_token_ids=[1, 2, 3],
         lora_request=None,
@@ -51,7 +51,7 @@ def _make_new_request_data(req_id: str, prefill_token_ids, block_ids):
     new_req.mm_features = []
     new_req.sampling_params = SamplingParams(temperature=0.0)
     new_req.pooling_params = None
-    new_req.block_ids = block_ids
+    new_req.packed_block_ids = block_ids
     new_req.num_computed_tokens = 0
     new_req.lora_request = None
     return new_req

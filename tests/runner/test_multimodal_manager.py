@@ -110,7 +110,7 @@ class TestMultiModalManager:
             prefill_token_ids=[1, 2, 3],
             output_token_ids=[],
             sampling_params=MagicMock(),
-            block_ids=(),
+            packed_block_ids=(),
             num_computed_tokens=0,
             mm_features=[
                 MultiModalFeatureSpec(data=mm_item,
@@ -191,7 +191,7 @@ class TestMultiModalManager:
             prefill_token_ids=[],
             output_token_ids=[],
             sampling_params=MagicMock(),
-            block_ids=(),
+            packed_block_ids=(),
             num_computed_tokens=0,
             mm_features=[
                 MultiModalFeatureSpec(data=mm_item_1,
@@ -219,7 +219,7 @@ class TestMultiModalManager:
             prefill_token_ids=[],
             output_token_ids=[],
             sampling_params=MagicMock(),
-            block_ids=(),
+            packed_block_ids=(),
             num_computed_tokens=0,
             mm_features=[
                 MultiModalFeatureSpec(data=mm_item_2,
@@ -300,7 +300,7 @@ class TestMultiModalManager:
             prefill_token_ids=list(range(prompt_token_len)),
             output_token_ids=[],
             sampling_params=mock_sampling_params,
-            block_ids=([], ),
+            packed_block_ids=([], ),
             num_computed_tokens=0,  # This will be updated per step
             mm_features=[
                 MultiModalFeatureSpec(data=None,
@@ -433,7 +433,7 @@ class TestMultiModalManager:
             prefill_token_ids=list(range(prompt_len)),
             output_token_ids=[],
             sampling_params=mock_sampling_params,
-            block_ids=([], ),
+            packed_block_ids=([], ),
             num_computed_tokens=num_computed,
             mm_features=[],
             lora_request=None,
@@ -509,7 +509,7 @@ class TestMultiModalManager:
                 prefill_token_ids=list(range(20)),
                 output_token_ids=[],
                 sampling_params=mock_sampling_params,
-                block_ids=([], ),
+                packed_block_ids=([], ),
                 num_computed_tokens=0,
                 mm_features=[
                     MultiModalFeatureSpec(
@@ -603,7 +603,7 @@ class TestMultiModalManager:
                 prefill_token_ids=list(range(prompt_len)),
                 output_token_ids=[],
                 sampling_params=mock_sampling_params,
-                block_ids=([], ),
+                packed_block_ids=([], ),
                 num_computed_tokens=0,
                 mm_features=[],
                 lora_request=None,
