@@ -22,7 +22,8 @@ import torchax
 from compressed_tensors.quantization import QuantizationArgs
 from jax.sharding import PartitionSpec
 from vllm.config import set_current_vllm_config
-from vllm.distributed.parallel_state import (ensure_model_parallel_initialized,
+from vllm.distributed.parallel_state import (destroy_model_parallel,
+                                             ensure_model_parallel_initialized,
                                              init_distributed_environment)
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -75,6 +76,7 @@ def setup_environment():
             local_rank=0,
             distributed_init_method=f"file://{temp_file}",
             backend="gloo")
+        destroy_model_parallel()
         ensure_model_parallel_initialized(1, 1)
 
 
