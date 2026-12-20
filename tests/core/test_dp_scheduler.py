@@ -43,7 +43,7 @@ from vllm.v1.metrics.stats import (PrefixCacheStats, SchedulerIterationDetails,
                                    SchedulerStats)
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
 
 from tpu_inference.core.mamba_prefix_caching import set_mamba_prefix_caching
 from tpu_inference.core.sched import dp_scheduler as dp_scheduler_module
