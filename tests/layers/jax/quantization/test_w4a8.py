@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tests for JAX-native compressed-tensors W4A8 linear and fused-MoE methods."""
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import jax
 import jax.numpy as jnp
@@ -21,13 +21,14 @@ import numpy as np
 import pytest
 import torch
 from flax import nnx
-from jax.sharding import Mesh
+from jax.sharding import AbstractMesh, Mesh
 
 from tpu_inference.layers.common.moe import MoEBackend
 from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
 from tpu_inference.layers.jax.linear import (JaxLinear,
                                              JaxMergedColumnParallelLinear)
 from tpu_inference.layers.jax.moe.moe import JaxMoE, JaxRoutedExperts
+from tpu_inference.layers.jax.quantization import wna16
 from tpu_inference.layers.jax.quantization.compressed_tensors import \
     CompressedTensorsConfig
 from tpu_inference.layers.jax.quantization.unquantized import (
@@ -35,6 +36,9 @@ from tpu_inference.layers.jax.quantization.unquantized import (
 from tpu_inference.layers.jax.quantization.w4a8 import (W4A8FusedMoEMethod,
                                                         W4A8LinearMethod,
                                                         W4A8MergedLinearMethod)
+from tpu_inference.layers.jax.quantization.wna16 import (
+    WNA16LinearMethod, WNA16MergedLinearMethod)
+from tpu_inference.models.jax.utils.weight_utils import JaxDummyModelLoader
 
 GROUP_SIZE = 128
 
@@ -60,7 +64,7 @@ def _w4a8_config(group_size=GROUP_SIZE,
                     "dynamic": False,
                     "actorder": None,
                 },
-                "input_activations": {
+                "input_activations": None if act_type is None else {
                     "num_bits": 8,
                     "type": act_type,
                     "symmetric": True,
@@ -303,6 +307,61 @@ class TestW4A8LinearForward:
         assert _rel_err(y, expected) < 0.04
 
 
+class TestW4A8ActivationQuantization:
+    """apply_jax must ask the matmul to quantize activations for W4A8 only.
+
+    The forward tests compare against unquantized activations with a loose
+    tolerance, so they cannot tell W4A8 from W4A16 serving.
+    """
+
+    @pytest.mark.parametrize("act_type,merged,method_cls,expected", [
+        ("float", False, W4A8LinearMethod, True),
+        ("int", False, W4A8LinearMethod, True),
+        ("float", True, W4A8MergedLinearMethod, True),
+        (None, False, WNA16LinearMethod, False),
+        (None, True, WNA16MergedLinearMethod, False),
+    ])
+    def test_apply_passes_maybe_quantize_x(self, rngs, mesh, act_type, merged,
+                                           method_cls, expected):
+        n_in, sizes = 256, [128, 128]
+        config = CompressedTensorsConfig(_w4a8_config(act_type=act_type))
+        rng = np.random.default_rng(12)
+        with jax.set_mesh(mesh):
+            if merged:
+                layer = JaxMergedColumnParallelLinear(n_in,
+                                                      sizes,
+                                                      rngs,
+                                                      use_bias=False,
+                                                      quant_config=config,
+                                                      prefix="mlp.gate_proj")
+                for shard_id, size in enumerate(sizes):
+                    _load(layer,
+                          _random_w4(rng, size, n_in)[0],
+                          shard_id=shard_id)
+            else:
+                layer = JaxLinear(n_in,
+                                  sum(sizes),
+                                  rngs,
+                                  use_bias=False,
+                                  quant_config=config,
+                                  prefix="mlp.down_proj")
+                _load(layer, _random_w4(rng, sum(sizes), n_in)[0])
+            assert type(layer.quant_method) is method_cls
+            assert layer.quant_method.process_weights_after_loading(layer)
+            x = jnp.zeros((4, n_in), dtype=jnp.bfloat16)
+
+            def fake_matmul(x, w_q, w_s, weight_sharding, **kwargs):
+                return jnp.zeros((x.shape[0], w_q.shape[1]), x.dtype)
+
+            with patch.object(wna16,
+                              "sharded_quantized_matmul",
+                              side_effect=fake_matmul) as matmul:
+                y = layer(x)
+        assert y.shape == (4, sum(sizes))
+        matmul.assert_called_once()
+        assert matmul.call_args.kwargs["maybe_quantize_x"] is expected
+
+
 class _StubRoutedExperts(JaxRoutedExperts):
 
     def __init__(self, **kwargs):
@@ -349,6 +408,28 @@ class TestW4A8FusedMoE:
                           dtype=jnp.bfloat16)),
         )
 
+    @staticmethod
+    def _random_checkpoint(rng, prefix, E, D, F, group_size):
+        """Per-expert compressed-tensors tensors and their dequantized refs."""
+        gs_13 = group_size or D
+        gs_2 = group_size or F
+        refs = ([], [], [])
+        checkpoint_items = []
+        for e in range(E):
+            g_t, g_d = _random_w4(rng, F, D, gs_13)
+            u_t, u_d = _random_w4(rng, F, D, gs_13)
+            d_t, d_d = _random_w4(rng, D, F, gs_2)
+            for ref, d in zip(refs, (g_d, u_d, d_d)):
+                ref.append(d)
+            for proj, tensors in (("gate_proj", g_t), ("up_proj", u_t),
+                                  ("down_proj", d_t)):
+                for suffix, tensor in tensors.items():
+                    checkpoint_items.append((
+                        f"{prefix}.{e}.{proj}.{suffix}",
+                        tensor,
+                    ))
+        return checkpoint_items, refs
+
     @pytest.mark.parametrize("moe_backend",
                              [MoEBackend.GMM_TP, MoEBackend.GMM_EP])
     @pytest.mark.parametrize("group_size", [128, None])
@@ -366,24 +447,9 @@ class TestW4A8FusedMoE:
         layer.quant_method = method
         method.create_weights_jax(layer, rngs=rngs)
 
-        gs_13 = group_size or D
-        gs_2 = group_size or F
-        w_gate_ref, w_up_ref, w_down_ref = [], [], []
-        checkpoint_items = []
-        for e in range(E):
-            g_t, g_d = _random_w4(rng, F, D, gs_13)
-            u_t, u_d = _random_w4(rng, F, D, gs_13)
-            d_t, d_d = _random_w4(rng, D, F, gs_2)
-            w_gate_ref.append(g_d)
-            w_up_ref.append(u_d)
-            w_down_ref.append(d_d)
-            for proj, tensors in (("gate_proj", g_t), ("up_proj", u_t),
-                                  ("down_proj", d_t)):
-                for suffix, tensor in tensors.items():
-                    checkpoint_items.append((
-                        f"{layer.prefix}.{e}.{proj}.{suffix}",
-                        tensor,
-                    ))
+        checkpoint_items, (w_gate_ref, w_up_ref,
+                           w_down_ref) = self._random_checkpoint(
+                               rng, layer.prefix, E, D, F, group_size)
 
         # Partial load must wait for all experts.
         method.load_weights(layer=layer,
@@ -434,3 +500,93 @@ class TestW4A8FusedMoE:
                 original_load_weights_fn=None,
                 weights=[(f"{layer.prefix}.0.gate_proj.weight_shape",
                           torch.tensor([128, 256], dtype=torch.int64))])
+
+    @staticmethod
+    def _tp_mesh(tp_size):
+        sizes = tuple(tp_size if name == "model" else 1
+                      for name in MESH_AXIS_NAMES)
+        return AbstractMesh(sizes, MESH_AXIS_NAMES)
+
+    @pytest.mark.parametrize(
+        "intermediate_size,group_size,tp_size",
+        [
+            (768, 128, 8),  # 6 down_proj groups over 8 shards
+            (768, 128, 4),  # 6 groups over 4 shards
+            (256, 128, 4),  # 2 groups over 4 shards
+            (768, None, 5),  # channelwise, but F itself does not split
+        ])
+    def test_gmm_tp_rejects_shards_that_split_down_proj_groups(
+            self, rngs, intermediate_size, group_size, tp_size):
+        layer = self._make_routed_experts(self._tp_mesh(tp_size),
+                                          intermediate_size=intermediate_size)
+        method = W4A8FusedMoEMethod(group_size)
+        with pytest.raises(NotImplementedError, match="GMM_TP"):
+            method.create_weights_jax(layer, rngs=rngs)
+        # Rejected before any staging buffer is allocated or expert loaded.
+        assert not hasattr(layer, "w_down_weight_scale")
+
+    @pytest.mark.parametrize(
+        "intermediate_size,group_size,tp_size,moe_backend",
+        [
+            (768, 128, 2, MoEBackend.GMM_TP),
+            (1024, 128, 8, MoEBackend.GMM_TP),
+            (768, None, 4, MoEBackend.GMM_TP),  # channelwise replicates scale
+            (768, 128, 8, MoEBackend.GMM_EP),  # EP does not split F
+        ])
+    def test_gmm_tp_accepts_shards_holding_whole_groups(
+            self, rngs, intermediate_size, group_size, tp_size, moe_backend):
+        layer = self._make_routed_experts(self._tp_mesh(tp_size),
+                                          intermediate_size=intermediate_size,
+                                          moe_backend=moe_backend)
+        W4A8FusedMoEMethod(group_size).create_weights_jax(layer, rngs=rngs)
+        gs_2 = group_size or intermediate_size
+        assert layer.w_down_weight_scale.shape == (4, 256,
+                                                   intermediate_size // gs_2)
+
+    @pytest.mark.parametrize("moe_backend",
+                             [MoEBackend.GMM_TP, MoEBackend.GMM_EP])
+    def test_jax_dummy_load_matches_checkpoint_load(self, rngs, mesh,
+                                                    moe_backend):
+        """load_format=dummy fills the checkpoint-layout staging buffers
+        (including the 2D weight_shape) per expert without transposing them,
+        and processing yields the same layout as a real checkpoint load."""
+        E, D, F = 4, 256, 256
+        rng = np.random.default_rng(21)
+
+        def make_layer():
+            layer = self._make_routed_experts(mesh,
+                                              num_experts=E,
+                                              hidden_size=D,
+                                              intermediate_size=F,
+                                              moe_backend=moe_backend)
+            layer.quant_method = W4A8FusedMoEMethod(128)
+            layer.quant_method.create_weights_jax(layer, rngs=rngs)
+            return layer
+
+        ref = make_layer()
+        items, _ = self._random_checkpoint(rng, ref.prefix, E, D, F, 128)
+        ref.quant_method.load_weights(layer=ref,
+                                      original_load_weights_fn=None,
+                                      weights=items)
+        staged = {
+            name: [w.shape for w in getattr(ref, name)._weights_to_load]
+            for name in ref.quant_method._staging_param_names()
+        }
+        assert ref.quant_method.process_weights_after_loading(ref)
+
+        layer = make_layer()
+        loader = JaxDummyModelLoader.__new__(JaxDummyModelLoader)
+        with jax.set_mesh(mesh), patch.object(
+                loader, "_process_weights_after_loading"):
+            loader.load_weights(layer, model_config=None)
+        for name, shapes in staged.items():
+            assert [w.shape for w in getattr(layer, name)._weights_to_load
+                    ] == shapes, name
+        assert layer.quant_method.process_weights_after_loading(layer)
+
+        for name in ("kernel_gating_upproj_EDF",
+                     "kernel_gating_upproj_EDF_weight_scale",
+                     "kernel_down_proj_EFD",
+                     "kernel_down_proj_EFD_weight_scale"):
+            got, want = getattr(layer, name)[...], getattr(ref, name)[...]
+            assert (got.shape, got.dtype) == (want.shape, want.dtype), name
