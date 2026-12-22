@@ -45,11 +45,26 @@ The response holds a 512-dimensional, L2-normalized embedding.
 
 ## Sequence classification
 
-A fine-tuned classifier (encoder, mean pooling, linear head) is a checkpoint
-whose `config.json` sets `"architectures":
+A fine-tuned classifier (encoder, mean pooling, and linear or multi-layer MLP
+head) is a checkpoint whose `config.json` sets `"architectures":
 ["JinaBertForSequenceClassification"]` and `num_labels` (`id2label` is
-optional), with the head stored as `classifier.weight` `[num_labels, hidden]`
-and `classifier.bias` `[num_labels]` next to the encoder weights.
+optional).
+
+- **Default single linear head** (`cls_hidden_dims` unset): stores
+  `classifier.weight` `[num_labels, hidden]` and `classifier.bias`
+  `[num_labels]` next to the encoder weights.
+- **Optional multi-layer MLP head**: configure in `config.json` with
+  `cls_hidden_dims` (list of positive hidden layer widths),
+  `classifier_activation` (`"relu"`, `"gelu"`, `"tanh"`, `"silu"`, or `"none"`;
+  default `"relu"`), `classifier_use_layer_norm` (default `true`),
+  `classifier_layer_norm_eps` (default `1e-5`), and `classifier_use_residual`
+  (default `false`). Checkpoint weights are stored as
+  `classifier_hidden.{i}.linear.{weight,bias}`, optional
+  `classifier_hidden.{i}.layer_norm.{weight,bias}`, optional
+  `classifier_residual_proj.{weight,bias}` (when `classifier_use_residual` is
+  `true` and the final hidden width differs from `hidden_size`), and
+  `classifier.{weight,bias}` (`[num_labels, last_hidden_dim]` and
+  `[num_labels]`).
 
 ```bash
 vllm serve /path/to/jina-classifier \
@@ -70,7 +85,8 @@ requests with `"use_activation": false` get the raw logits instead.
 
 The head is kept in float32 and applied at `HIGHEST` matmul precision
 whatever `--dtype` is. Mean pooling, the head and activation run on the TPU,
-fused into the model step for steps with at most 32 requests, so only
+fused into the model step for steps with at most 64 requests
+(`FUSED_CLASSIFY_MAX_REQS`), so only
 `[num_requests, num_labels]` is copied to the host. Steps the device path
 does not handle (pooler configs with `logit_mean` / `logit_sigma`
 calibration, non-`PoolerClassify` activations such as multi-label or
@@ -130,10 +146,13 @@ Every speed-up has a switch; unset means the default.
 | `TPU_POOLING_FAST_PATH`          | `1`       | `0`: build sampling metadata every step and run vLLM's CPU pooler under torchax's dispatch modes  |
 
 With device pooling, per-request mean pooling (and the L2 normalization of
-embeddings) runs on the TPU and only `[num_requests, hidden]` is copied to
-the host instead of `[num_tokens, hidden]`. With fused pooling, that
-reduction runs inside the model step's XLA program for steps with at most
-32 requests, so a step needs a single dispatch. With
+embeddings, or the classification head and activation) runs on the TPU, so
+only `[num_requests, hidden]` (or `[num_requests, num_labels]` for
+classification) is copied to the host instead of `[num_tokens, hidden]`. With
+fused pooling, that reduction runs inside the model step's XLA program for
+steps with at most 32 requests for embeddings (`FUSED_POOLING_MAX_REQS`) and
+at most 64 requests for classification (`FUSED_CLASSIFY_MAX_REQS`), so a step
+needs a single dispatch. With
 `JINA_BERT_DEVICE_POOLING=0`, `TPU_POOLING_FAST_PATH=1` still runs vLLM's
 pooler as plain torch on the host copy (bitwise identical, about 1.4 ms less
 per step).

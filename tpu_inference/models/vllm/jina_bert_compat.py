@@ -70,7 +70,7 @@ class JinaBertForMaskedLM(torch.nn.Module):
 
 
 class JinaBertForSequenceClassification(JinaBertForMaskedLM):
-    """Registry stub for JinaBert + mean pooling + linear head.
+    """Registry stub for JinaBert + mean pooling + linear/MLP head.
 
     Serve with `--runner pooling --convert classify`: this stub is a
     registered pooling model, so vLLM resolves `--convert auto` to "none"

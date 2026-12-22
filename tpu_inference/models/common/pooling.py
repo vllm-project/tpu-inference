@@ -30,16 +30,18 @@ vLLM's pooler on CPU. Three optional speed-ups live here:
   turns it off.
 * `DeviceSeqClassifier`: the `classify` counterpart for models that declare
   `supports_device_classifier` (JinaBertForSequenceClassification): mean
-  pooling, the linear head and activation (sigmoid for 1 label, softmax
-  otherwise) all run on the TPU and only [num_reqs, num_labels] is copied to
-  the host.
+  pooling, the classification head (single linear or multi-layer MLP with
+  optional LayerNorm and residual skip), and activation (sigmoid for 1 label,
+  softmax otherwise) all run on the TPU and only [num_reqs, num_labels] is
+  copied to the host.
 
 Steps the device paths cannot serve (other tasks, partial prefills, more
 requests than they handle) fall back to vLLM's CPU pooler.
 """
 
 import dataclasses
-from typing import Any, Optional, Sequence
+import math
+from typing import Any, NamedTuple, Optional, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -61,6 +63,69 @@ MAX_DEVICE_POOLING_REQS = 256
 # (`JINA_BERT_FUSED_POOLING=1`); steps with more requests fall back to the
 # standalone jitted reduction in `DeviceMeanPooler`.
 FUSED_POOLING_MAX_REQS = 32
+# Maximum requests per step computed by the in-model fused classification
+# output. Outputs are [R, num_labels] (~512 bytes for 64x2), so fusing up to
+# 64 requests/step avoids standalone XLA dispatch, H2D bounds transfer, and
+# standalone precompile buckets under `--max-num-seqs 64`.
+FUSED_CLASSIFY_MAX_REQS = 64
+
+_VALID_CLASSIFIER_ACTIVATIONS = ("relu", "gelu", "tanh", "silu", "none")
+
+
+class ClassifierHiddenStage(NamedTuple):
+    """Parameters for one hidden stage of an MLP classification head.
+
+    Executed as `Linear(weight, bias) -> [LayerNorm(norm_weight, norm_bias)] ->
+    Activation`. Stored as a NamedTuple so JAX treats it as a standard pytree.
+    """
+    weight: jax.Array  # [in_dim, out_dim]
+    bias: jax.Array  # [out_dim]
+    norm_weight: Optional[jax.Array] = None  # [out_dim]
+    norm_bias: Optional[jax.Array] = None  # [out_dim]
+
+
+class ClassifierResidualProj(NamedTuple):
+    """Linear projection for a residual skip connection across MLP stages."""
+    weight: jax.Array  # [in_dim, last_hidden_dim]
+    bias: jax.Array  # [last_hidden_dim]
+
+
+class ClassifierHeadParams(NamedTuple):
+    """JAX arrays parameterizing a linear or multi-layer MLP classifier head."""
+    kernel: jax.Array  # [last_dim, num_labels]
+    bias: jax.Array  # [num_labels]
+    hidden_stages: tuple[ClassifierHiddenStage, ...] = ()
+    residual_proj: Optional[ClassifierResidualProj] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ClassifierHeadConfig:
+    """Static configuration for a sequence classification head.
+
+    Frozen and hashable so it can be passed via `static_argnames` to `jax.jit`.
+    """
+    activation: str = "relu"
+    layer_norm_eps: float = 1e-5
+    use_residual: bool = False
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.activation, str)
+                or self.activation not in _VALID_CLASSIFIER_ACTIVATIONS):
+            raise ValueError(
+                f"Unsupported classifier activation {self.activation!r}; "
+                f"expected one of {_VALID_CLASSIFIER_ACTIVATIONS}.")
+        if (isinstance(self.layer_norm_eps, (bool, np.bool_))
+                or not isinstance(self.layer_norm_eps,
+                                  (int, float, np.integer, np.floating))
+                or not math.isfinite(self.layer_norm_eps)
+                or self.layer_norm_eps <= 0.0):
+            raise ValueError(
+                "layer_norm_eps must be a finite float > 0, got "
+                f"{self.layer_norm_eps!r}.")
+        object.__setattr__(self, "layer_norm_eps", float(self.layer_norm_eps))
+        if not isinstance(self.use_residual, bool):
+            raise ValueError(
+                f"use_residual must be a bool, got {self.use_residual!r}.")
 
 
 def _per_request_list(outputs: Any) -> Any:
@@ -100,9 +165,8 @@ def pool_on_host(pooler: Any, hidden_states: jax.Array, pooling_metadata: Any,
     return _per_request_list(pooler(torch_states, pooling_metadata))
 
 
-def _segment_means_and_norm(hidden: jax.Array,
-                            bounds: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Per-request mean and L2-normalized mean of `hidden` rows.
+def _segment_means(hidden: jax.Array, bounds: jax.Array) -> jax.Array:
+    """Per-request mean of `hidden` rows.
 
     Args:
       hidden: [T, D] hidden states of the step.
@@ -110,7 +174,7 @@ def _segment_means_and_norm(hidden: jax.Array,
         unused slots have an empty range.
 
     Returns:
-      (means, normed_means), each float32 [R, D]; zeros for unused slots.
+      float32 [R, D] means; zeros for unused slots.
     """
     num_tokens = hidden.shape[0]
     starts, ends = bounds[0][:, None], bounds[1][:, None]  # [R, 1]
@@ -128,15 +192,42 @@ def _segment_means_and_norm(hidden: jax.Array,
                    precision=lax.Precision.HIGHEST,
                    preferred_element_type=jnp.float32)
     counts = (bounds[1] - bounds[0]).astype(jnp.float32)[:, None]
-    means = sums / jnp.maximum(counts, 1.0)
+    return sums / jnp.maximum(counts, 1.0)
+
+
+def _segment_means_and_norm(hidden: jax.Array,
+                            bounds: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Per-request mean and L2-normalized mean of `hidden` rows.
+
+    Args:
+      hidden: [T, D] hidden states of the step.
+      bounds: int32 [2, R]: request r owns rows [bounds[0, r], bounds[1, r]);
+        unused slots have an empty range.
+
+    Returns:
+      (means, normed_means), each float32 [R, D]; zeros for unused slots.
+    """
+    means = _segment_means(hidden, bounds)
     norms = jnp.linalg.norm(means, axis=-1, keepdims=True)
     normed = means / jnp.maximum(norms, 1e-12)
     return means, normed
 
 
-def _segment_means(hidden: jax.Array, bounds: jax.Array) -> jax.Array:
-    """Per-request mean of `hidden` rows."""
-    return _segment_means_and_norm(hidden, bounds)[0]
+def _bounds_from_seq_lens(seq_lens: jax.Array, max_reqs: int) -> jax.Array:
+    r = min(max_reqs, seq_lens.shape[0])
+    lens = jnp.maximum(seq_lens[:r].astype(jnp.int32), 0)
+    ends = jnp.cumsum(lens, dtype=jnp.int32)
+    starts = ends - lens
+    return jnp.stack([starts, ends], axis=0)
+
+
+def _mean_pool_unnorm_from_seq_lens(
+    hidden: jax.Array,
+    seq_lens: jax.Array,
+    max_reqs: int = FUSED_CLASSIFY_MAX_REQS,
+) -> jax.Array:
+    """Per-request unnormalized mean of `hidden` from `seq_lens`."""
+    return _segment_means(hidden, _bounds_from_seq_lens(seq_lens, max_reqs))
 
 
 def mean_pool_from_seq_lens(
@@ -151,12 +242,8 @@ def mean_pool_from_seq_lens(
     reduction and L2 normalization run in the same XLA launch as the encoder
     without a second dispatch or H2D bounds transfer.
     """
-    r = min(max_reqs, seq_lens.shape[0])
-    lens = jnp.maximum(seq_lens[:r].astype(jnp.int32), 0)
-    ends = jnp.cumsum(lens, dtype=jnp.int32)
-    starts = ends - lens
-    bounds = jnp.stack([starts, ends], axis=0)
-    return _segment_means_and_norm(hidden, bounds)
+    return _segment_means_and_norm(hidden,
+                                   _bounds_from_seq_lens(seq_lens, max_reqs))
 
 
 def _req_bucket(num_reqs: int) -> int:
@@ -308,17 +395,84 @@ class DeviceMeanPooler:
             reqs *= 2
 
 
-def classifier_logits_and_probs(
-        means: jax.Array, kernel: jax.Array,
-        bias: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """float32 [R, L] logits and activated scores of a linear head.
+def _layer_norm_f32(x: jax.Array, weight: jax.Array, bias: jax.Array,
+                    eps: float) -> jax.Array:
+    """Two-pass float32 LayerNorm matching PyTorch `nn.LayerNorm`."""
+    x = x.astype(jnp.float32)
+    mean = jnp.mean(x, axis=-1, keepdims=True)
+    var = jnp.mean(jnp.square(x - mean), axis=-1, keepdims=True)
+    return ((x - mean) * lax.rsqrt(var + jnp.float32(eps)) *
+            weight.astype(jnp.float32) + bias.astype(jnp.float32))
 
-    `kernel` is [hidden, L], `bias` [L]. Applies sigmoid when L == 1
+
+def _apply_classifier_activation(x: jax.Array, activation: str) -> jax.Array:
+    if activation == "relu":
+        return jax.nn.relu(x)
+    if activation == "gelu":
+        return jax.nn.gelu(x, approximate=False)
+    if activation == "tanh":
+        return jnp.tanh(x)
+    if activation == "silu":
+        return jax.nn.silu(x)
+    if activation == "none":
+        return x
+    raise ValueError(
+        f"Unsupported classifier activation {activation!r}; "
+        f"expected one of {_VALID_CLASSIFIER_ACTIVATIONS}.")
+
+
+def classifier_logits_and_probs(
+    means: jax.Array,
+    kernel: jax.Array,
+    bias: jax.Array,
+    hidden_stages: Sequence[ClassifierHiddenStage] = (),
+    head_config: ClassifierHeadConfig = ClassifierHeadConfig(),
+    residual_proj: Optional[ClassifierResidualProj] = None,
+) -> tuple[jax.Array, jax.Array]:
+    """float32 [R, L] logits and activated scores of a linear or MLP head.
+
+    Runs optional `hidden_stages` (`Linear -> [LayerNorm] -> Activation`),
+    optional residual skip from the pooled input (projected via `residual_proj`
+    if provided, else identity), and the final linear projection (`kernel`
+    `[last_dim, L]`, `bias` `[L]`). Applies sigmoid when `L == 1`
     (single-label / cross-encoder heads) and softmax otherwise, matching
     vLLM's `PoolerClassify`. HIGHEST precision keeps the head in true float32
     on the MXU so scores near a decision threshold match the PyTorch reference.
     """
-    logits = lax.dot(means.astype(jnp.float32),
+    x = means.astype(jnp.float32)
+    x_in = x
+    for idx, stage in enumerate(hidden_stages):
+        x = (lax.dot(x,
+                     stage.weight.astype(jnp.float32),
+                     precision=lax.Precision.HIGHEST,
+                     preferred_element_type=jnp.float32) +
+             stage.bias.astype(jnp.float32))
+        if (stage.norm_weight is None) != (stage.norm_bias is None):
+            raise ValueError(
+                f"ClassifierHiddenStage[{idx}] must provide both "
+                "norm_weight and norm_bias or neither.")
+        if stage.norm_weight is not None and stage.norm_bias is not None:
+            x = _layer_norm_f32(x, stage.norm_weight, stage.norm_bias,
+                                head_config.layer_norm_eps)
+        x = _apply_classifier_activation(x, head_config.activation)
+
+    if head_config.use_residual and hidden_stages:
+        if residual_proj is not None:
+            res = (lax.dot(x_in,
+                           residual_proj.weight.astype(jnp.float32),
+                           precision=lax.Precision.HIGHEST,
+                           preferred_element_type=jnp.float32) +
+                   residual_proj.bias.astype(jnp.float32))
+            x = x + res
+        else:
+            if x_in.shape[-1] != x.shape[-1]:
+                raise ValueError(
+                    "Residual connection without residual_proj requires "
+                    f"input dim ({x_in.shape[-1]}) == final hidden dim "
+                    f"({x.shape[-1]}).")
+            x = x + x_in
+
+    logits = lax.dot(x,
                      kernel.astype(jnp.float32),
                      precision=lax.Precision.HIGHEST,
                      preferred_element_type=jnp.float32)
@@ -328,11 +482,24 @@ def classifier_logits_and_probs(
     return logits, probs
 
 
-def _segment_classify(hidden: jax.Array, bounds: jax.Array, kernel: jax.Array,
-                      bias: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Per-request (logits, probs) of a linear head on segment means."""
-    return classifier_logits_and_probs(_segment_means(hidden, bounds), kernel,
-                                       bias)
+def _segment_classify(
+    hidden: jax.Array,
+    bounds: jax.Array,
+    kernel: jax.Array,
+    bias: jax.Array,
+    hidden_stages: Sequence[ClassifierHiddenStage] = (),
+    head_config: ClassifierHeadConfig = ClassifierHeadConfig(),
+    residual_proj: Optional[ClassifierResidualProj] = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Per-request (logits, probs) of a linear/MLP head on segment means."""
+    return classifier_logits_and_probs(
+        _segment_means(hidden, bounds),
+        kernel,
+        bias,
+        hidden_stages=hidden_stages,
+        head_config=head_config,
+        residual_proj=residual_proj,
+    )
 
 
 def classify_from_seq_lens(
@@ -340,19 +507,30 @@ def classify_from_seq_lens(
     seq_lens: jax.Array,
     kernel: jax.Array,
     bias: jax.Array,
-    max_reqs: int = FUSED_POOLING_MAX_REQS,
+    max_reqs: int = FUSED_CLASSIFY_MAX_REQS,
+    hidden_stages: Sequence[ClassifierHiddenStage] = (),
+    head_config: ClassifierHeadConfig = ClassifierHeadConfig(),
+    residual_proj: Optional[ClassifierResidualProj] = None,
 ) -> tuple[jax.Array, jax.Array]:
     """(logits, probs) [max_reqs, L], fused into the model step's XLA program.
 
     Same role as `mean_pool_from_seq_lens` for the classify task: the mean
-    pooling, head and activation run in the encoder's XLA launch.
+    pooling, head (linear or MLP) and activation run in the encoder's XLA
+    launch.
     """
-    means, _ = mean_pool_from_seq_lens(hidden, seq_lens, max_reqs)
-    return classifier_logits_and_probs(means, kernel, bias)
+    means = _mean_pool_unnorm_from_seq_lens(hidden, seq_lens, max_reqs)
+    return classifier_logits_and_probs(
+        means,
+        kernel,
+        bias,
+        hidden_stages=hidden_stages,
+        head_config=head_config,
+        residual_proj=residual_proj,
+    )
 
 
 class DeviceSeqClassifier:
-    """Mean pooling + linear head + activation on the device (`classify` task).
+    """Mean pooling + linear/MLP head + activation on the device (`classify`).
 
     Drop-in for `DeviceMeanPooler` (same `__call__` / `precompile`), selected
     for models with `supports_device_classifier`. Returns, per request, the
@@ -363,27 +541,41 @@ class DeviceSeqClassifier:
     applied here: steps that need it are left to the CPU pooler.
     """
 
-    def __init__(self,
-                 kernel: jax.Array,
-                 bias: jax.Array,
-                 max_num_reqs: int,
-                 fused_max_reqs: int = 0):
+    def __init__(
+        self,
+        kernel: jax.Array,
+        bias: jax.Array,
+        max_num_reqs: int,
+        fused_max_reqs: int = 0,
+        hidden_stages: Sequence[ClassifierHiddenStage] = (),
+        head_config: ClassifierHeadConfig = ClassifierHeadConfig(),
+        residual_proj: Optional[ClassifierResidualProj] = None,
+    ):
         self.kernel = kernel
         self.bias = bias
+        self.hidden_stages = tuple(hidden_stages)
+        self.head_config = head_config
+        self.residual_proj = residual_proj
         self.max_reqs = min(MAX_DEVICE_POOLING_REQS,
                             _req_bucket(max(max_num_reqs, 1)))
         self.fused_max_reqs = min(max(fused_max_reqs, 0), self.max_reqs)
-        self._classify = jax.jit(_segment_classify)
+        self._classify = jax.jit(_segment_classify,
+                                 static_argnames=("head_config", ))
 
     @classmethod
-    def maybe_create(cls,
-                     kernel: jax.Array,
-                     bias: jax.Array,
-                     mesh: Mesh,
-                     max_num_reqs: int,
-                     fused_max_reqs: int = 0,
-                     calibrated: bool = False,
-                     pooler: Any = None) -> Optional["DeviceSeqClassifier"]:
+    def maybe_create(
+        cls,
+        kernel: jax.Array,
+        bias: jax.Array,
+        mesh: Mesh,
+        max_num_reqs: int,
+        fused_max_reqs: int = 0,
+        calibrated: bool = False,
+        pooler: Any = None,
+        hidden_stages: Sequence[ClassifierHiddenStage] = (),
+        head_config: ClassifierHeadConfig = ClassifierHeadConfig(),
+        residual_proj: Optional[ClassifierResidualProj] = None,
+    ) -> Optional["DeviceSeqClassifier"]:
         if mesh.size != 1:
             logger.warning(
                 "Device classification supports a single-device mesh only "
@@ -413,11 +605,24 @@ class DeviceSeqClassifier:
                     "(got pooler=%r, activation=%r); using vLLM's CPU pooler.",
                     classify, activation)
                 return None
-        obj = cls(kernel, bias, max_num_reqs, fused_max_reqs=fused_max_reqs)
+        obj = cls(
+            kernel,
+            bias,
+            max_num_reqs,
+            fused_max_reqs=fused_max_reqs,
+            hidden_stages=hidden_stages,
+            head_config=head_config,
+            residual_proj=residual_proj,
+        )
         logger.info(
             "Mean pooling + classifier head run on the device (up to %d "
-            "requests per step, fused_max_reqs=%d, num_labels=%d).",
-            obj.max_reqs, obj.fused_max_reqs, int(bias.shape[0]))
+            "requests per step, fused_max_reqs=%d, num_labels=%d, "
+            "hidden_stages=%d).",
+            obj.max_reqs,
+            obj.fused_max_reqs,
+            int(bias.shape[0]),
+            len(obj.hidden_stages),
+        )
         return obj
 
     def __call__(
@@ -448,8 +653,15 @@ class DeviceSeqClassifier:
             bounds = np.zeros((2, _req_bucket(num_reqs)), np.int32)
             bounds[0, :num_reqs] = ends - lens
             bounds[1, :num_reqs] = ends
-            logits_dev, probs_dev = self._classify(hidden_states, bounds,
-                                                   self.kernel, self.bias)
+            logits_dev, probs_dev = self._classify(
+                hidden_states,
+                bounds,
+                self.kernel,
+                self.bias,
+                hidden_stages=self.hidden_stages,
+                head_config=self.head_config,
+                residual_proj=self.residual_proj,
+            )
 
         # Same rule as vLLM's ClassifierPoolerHead: activation iff
         # bool(use_activation) (the serving layer resolves None to the
@@ -480,5 +692,13 @@ class DeviceSeqClassifier:
                 if reqs > self.fused_max_reqs:
                     bounds = np.zeros((2, reqs), np.int32)
                     jax.block_until_ready(
-                        self._classify(hidden, bounds, self.kernel, self.bias))
+                        self._classify(
+                            hidden,
+                            bounds,
+                            self.kernel,
+                            self.bias,
+                            hidden_stages=self.hidden_stages,
+                            head_config=self.head_config,
+                            residual_proj=self.residual_proj,
+                        ))
                 reqs *= 2

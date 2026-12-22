@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, Tuple
 
 import jax
 import numpy as np
@@ -47,6 +47,10 @@ from tpu_inference.models.jax.utils.weight_utils import (BaseWeightLoader,
 from tpu_inference.runner.mm_encoder_jit_manager import \
     maybe_create_mm_encoder_jit_manager
 from tpu_inference.utils import to_jax_dtype, to_torch_dtype
+
+if TYPE_CHECKING:
+    from tpu_inference.models.common.pooling import (ClassifierHeadConfig,
+                                                     ClassifierHeadParams)
 
 logger = init_logger(__name__)
 
@@ -117,7 +121,7 @@ def _get_model_architecture(config: PretrainedConfig) -> nnx.Module:
     # arch string when the checkpoint is exported without the MLM head.
     _MODEL_REGISTRY["JinaBertForMaskedLM"] = JinaBertForMaskedLM
     _MODEL_REGISTRY["JinaBertModel"] = JinaBertForMaskedLM
-    # JinaBert + mean pooling + linear head (runner="pooling", classify).
+    # JinaBert + mean pooling + linear/MLP head (runner="pooling", classify).
     _MODEL_REGISTRY[
         "JinaBertForSequenceClassification"] = JinaBertForSequenceClassification
 
@@ -336,23 +340,132 @@ def _not_support(*args, **kwargs):
     raise NotImplementedError("The action on this path is not supported yet.")
 
 
+def _get_classifier_head(
+    model: Any,
+) -> tuple["ClassifierHeadParams", "ClassifierHeadConfig"]:
+    """Return `(ClassifierHeadParams, ClassifierHeadConfig)` for `model`."""
+    from tpu_inference.models.common.pooling import (ClassifierHeadConfig,
+                                                     ClassifierHeadParams)
+
+    if hasattr(model, "classifier_head_params"):
+        head_params = model.classifier_head_params()
+        head_config = (model.classifier_head_config() if hasattr(
+            model, "classifier_head_config") else ClassifierHeadConfig())
+        return head_params, head_config
+    kernel, bias = model.classifier_params()
+    return ClassifierHeadParams(kernel=kernel,
+                                bias=bias), ClassifierHeadConfig()
+
+
+def _torch_classifier_activation(name: str) -> torch.nn.Module:
+    if name == "relu":
+        return torch.nn.ReLU()
+    if name == "gelu":
+        return torch.nn.GELU()
+    if name == "tanh":
+        return torch.nn.Tanh()
+    if name == "silu":
+        return torch.nn.SiLU()
+    if name == "none":
+        return torch.nn.Identity()
+    raise ValueError(f"Unsupported classifier activation {name!r}.")
+
+
+class _TorchMLPClassifierHead(torch.nn.Module):
+    """CPU fallback MLP classification head mirroring `classifier_logits_and_probs`."""
+
+    def __init__(
+        self,
+        head_params: "ClassifierHeadParams",
+        head_config: "ClassifierHeadConfig",
+    ):
+        super().__init__()
+        self.use_residual = head_config.use_residual
+        self.activation = _torch_classifier_activation(head_config.activation)
+        self.stages = torch.nn.ModuleList()
+        for idx, stage in enumerate(head_params.hidden_stages):
+            w = np.asarray(stage.weight, dtype=np.float32)
+            b = np.asarray(stage.bias, dtype=np.float32)
+            linear = torch.nn.Linear(w.shape[0], w.shape[1])
+            with torch.no_grad():
+                linear.weight.copy_(torch.from_numpy(w.T.copy()))
+                linear.bias.copy_(torch.from_numpy(b.copy()))
+            if (stage.norm_weight is None) != (stage.norm_bias is None):
+                raise ValueError(
+                    f"ClassifierHiddenStage[{idx}] must provide both "
+                    "norm_weight and norm_bias or neither.")
+            stage_modules: Dict[str, torch.nn.Module] = {"linear": linear}
+            if stage.norm_weight is not None and stage.norm_bias is not None:
+                nw = np.asarray(stage.norm_weight, dtype=np.float32)
+                nb = np.asarray(stage.norm_bias, dtype=np.float32)
+                norm = torch.nn.LayerNorm(w.shape[1],
+                                          eps=head_config.layer_norm_eps)
+                with torch.no_grad():
+                    norm.weight.copy_(torch.from_numpy(nw.copy()))
+                    norm.bias.copy_(torch.from_numpy(nb.copy()))
+                stage_modules["norm"] = norm
+            self.stages.append(torch.nn.ModuleDict(stage_modules))
+
+        if head_config.use_residual and head_params.residual_proj is not None:
+            rw = np.asarray(head_params.residual_proj.weight, dtype=np.float32)
+            rb = np.asarray(head_params.residual_proj.bias, dtype=np.float32)
+            self.residual_proj: Optional[torch.nn.Linear] = torch.nn.Linear(
+                rw.shape[0], rw.shape[1])
+            with torch.no_grad():
+                self.residual_proj.weight.copy_(torch.from_numpy(rw.T.copy()))
+                self.residual_proj.bias.copy_(torch.from_numpy(rb.copy()))
+        else:
+            self.residual_proj = None
+
+        kernel = np.asarray(head_params.kernel, dtype=np.float32)
+        bias = np.asarray(head_params.bias, dtype=np.float32)
+        self.classifier = torch.nn.Linear(kernel.shape[0], kernel.shape[1])
+        with torch.no_grad():
+            self.classifier.weight.copy_(torch.from_numpy(kernel.T.copy()))
+            self.classifier.bias.copy_(torch.from_numpy(bias.copy()))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.float()
+        x_in = x
+        for stage in self.stages:
+            x = stage["linear"](x)
+            if "norm" in stage:
+                x = stage["norm"](x)
+            x = self.activation(x)
+        if self.use_residual and len(self.stages) > 0:
+            if self.residual_proj is not None:
+                x = x + self.residual_proj(x_in)
+            else:
+                if x_in.shape[-1] != x.shape[-1]:
+                    raise ValueError(
+                        "Residual connection without residual_proj requires "
+                        f"input dim ({x_in.shape[-1]}) == final hidden dim "
+                        f"({x.shape[-1]}).")
+                x = x + x_in
+        return self.classifier(x)
+
+
 def _build_seq_cls_pooler(pooler_config: Any, jit_model: Any):
     """vLLM `classify` DispatchPooler: mean pooling + the model's head.
 
     This is the CPU (fallback) path; `DeviceSeqClassifier` normally computes
     the same thing on the TPU. The head is a float32 torch copy of the
-    loaded JAX `classifier` (kernel [hidden, L] -> torch weight [L, hidden]).
+    loaded JAX `classifier` (single linear or multi-layer MLP).
     """
     from vllm.model_executor.layers.pooler import DispatchPooler
     from vllm.model_executor.layers.pooler.seqwise.methods import MeanPool
 
-    kernel, bias = jit_model.classifier_params()
-    kernel = np.asarray(kernel, dtype=np.float32)
-    bias = np.asarray(bias, dtype=np.float32)
-    classifier = torch.nn.Linear(kernel.shape[0], kernel.shape[1])
-    with torch.no_grad():
-        classifier.weight.copy_(torch.from_numpy(kernel.T.copy()))
-        classifier.bias.copy_(torch.from_numpy(bias.copy()))
+    head_params, head_config = _get_classifier_head(jit_model)
+    if not head_params.hidden_stages:
+        kernel = np.asarray(head_params.kernel, dtype=np.float32)
+        bias = np.asarray(head_params.bias, dtype=np.float32)
+        classifier: torch.nn.Module = torch.nn.Linear(kernel.shape[0],
+                                                      kernel.shape[1])
+        with torch.no_grad():
+            classifier.weight.copy_(torch.from_numpy(kernel.T.copy()))
+            classifier.bias.copy_(torch.from_numpy(bias.copy()))
+    else:
+        classifier = _TorchMLPClassifierHead(head_params, head_config)
     classifier.eval()
     # Explicit MeanPool: `supports_device_classifier` models define mean pooling
     # as part of their architecture, whereas vLLM's default for BERT-family
@@ -459,22 +572,25 @@ def get_flax_model(
                         "only (got %d); using vLLM's CPU pooler.", pp_size)
                 elif is_seq_cls:
                     from tpu_inference.models.common.pooling import (
-                        FUSED_POOLING_MAX_REQS, DeviceSeqClassifier,
+                        FUSED_CLASSIFY_MAX_REQS, DeviceSeqClassifier,
                         classify_from_seq_lens)
-                    kernel, bias = jit_model.classifier_params()
+                    head_params, head_config = _get_classifier_head(jit_model)
                     calibrated = (getattr(pooler_config, "logit_mean",
                                           None) is not None
                                   or getattr(pooler_config, "logit_sigma",
                                              None) is not None)
                     device_mean_pooler = DeviceSeqClassifier.maybe_create(
-                        kernel,
-                        bias,
+                        head_params.kernel,
+                        head_params.bias,
                         mesh,
                         vllm_config.scheduler_config.max_num_seqs,
-                        fused_max_reqs=FUSED_POOLING_MAX_REQS
+                        fused_max_reqs=FUSED_CLASSIFY_MAX_REQS
                         if envs.JINA_BERT_FUSED_POOLING else 0,
                         calibrated=calibrated,
                         pooler=pooler,
+                        hidden_stages=head_params.hidden_stages,
+                        head_config=head_config,
+                        residual_proj=head_params.residual_proj,
                     )
                     fuse_classifier = device_mean_pooler is not None
                 else:
@@ -513,14 +629,17 @@ def get_flax_model(
         kv_caches, hidden_states, aux_hidden_states, *rest = outputs
         if fuse_classifier and not aux_hidden_states:
             # (logits, probs) [fused_max_reqs, num_labels].
-            kernel, bias = model.classifier_params()
+            head_params, head_config = _get_classifier_head(model)
             aux_hidden_states = list(
                 classify_from_seq_lens(
                     hidden_states,
                     args[2].seq_lens,
-                    kernel,
-                    bias,
+                    head_params.kernel,
+                    head_params.bias,
                     device_mean_pooler.fused_max_reqs,
+                    hidden_stages=head_params.hidden_stages,
+                    head_config=head_config,
+                    residual_proj=head_params.residual_proj,
                 ))
         elif not aux_hidden_states:
             # (means, normalized means) [fused_max_reqs, hidden].

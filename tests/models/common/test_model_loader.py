@@ -912,6 +912,444 @@ class TestGetModel:
             for g, w in zip(got, want):
                 torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)
 
+    def test_get_flax_model_fused_mlp_residual_seq_classifier_matches_cpu_pooler(
+            self, vllm_config, rng, mesh, monkeypatch):
+        """get_flax_model must wire MLP + projected residual classification
+        heads through DeviceSeqClassifier (fused up to FUSED_CLASSIFY_MAX_REQS
+        == 64 when max_num_seqs=64) and match _build_seq_cls_pooler."""
+        from flax import nnx
+        from vllm.config import PoolerConfig, SchedulerConfig
+        from vllm.pooling_params import PoolingParams
+        from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
+
+        from tpu_inference.layers.common.attention_metadata import \
+            AttentionMetadata
+        from tpu_inference.models.common.pooling import (
+            FUSED_CLASSIFY_MAX_REQS, ClassifierHeadConfig,
+            ClassifierHeadParams, ClassifierHiddenStage,
+            ClassifierResidualProj, DeviceSeqClassifier,
+            classify_from_seq_lens, pool_on_host)
+
+        hidden_size = 8
+        stage0_dim = 8  # square to surface transpose/cross-wiring bugs
+        stage1_dim = 6
+        num_labels = 3
+        rng_np = np.random.default_rng(37)
+
+        def _mat(in_d, out_d):
+            return (rng_np.standard_normal((in_d, out_d)).astype(np.float32) *
+                    0.3 + np.linspace(-0.2, 0.2, in_d, dtype=np.float32)[:,
+                                                                         None]
+                    + np.linspace(0.05, 0.3, out_d, dtype=np.float32)[None, :])
+
+        # Scale embeddings so pre-norm variance is small enough that non-default
+        # layer_norm_eps=1e-1 visibly diverges from the default 1e-5.
+        embed_table_np = (rng_np.standard_normal(
+            (32, hidden_size)).astype(np.float32) * 0.25)
+        s0_w_np = _mat(hidden_size, stage0_dim)
+        s0_b_np = np.linspace(-0.3, 0.4, stage0_dim, dtype=np.float32)
+        s0_nw_np = np.linspace(0.8, 1.3, stage0_dim, dtype=np.float32)
+        s0_nb_np = np.linspace(-0.2, 0.25, stage0_dim, dtype=np.float32)
+
+        s1_w_np = _mat(stage0_dim, stage1_dim)
+        s1_b_np = np.linspace(0.15, -0.35, stage1_dim, dtype=np.float32)
+        s1_nw_np = np.linspace(1.2, 0.75, stage1_dim, dtype=np.float32)
+        s1_nb_np = np.linspace(0.2, -0.15, stage1_dim, dtype=np.float32)
+
+        res_w_np = _mat(hidden_size, stage1_dim)
+        res_b_np = np.linspace(-0.25, 0.35, stage1_dim, dtype=np.float32)
+
+        kernel_np = _mat(stage1_dim, num_labels)
+        bias_np = np.array([0.25, -0.45, 0.8], dtype=np.float32)
+
+        class DummyMLPSeqClsModel(nnx.Module):
+            _self_manages_sharding = True
+            is_pooling_model = True
+            supports_device_classifier = True
+
+            def __init__(self, vllm_config, rng, mesh):
+                self.embed = nnx.Param(jnp.asarray(embed_table_np))
+                self.s0_w = nnx.Param(jnp.asarray(s0_w_np))
+                self.s0_b = nnx.Param(jnp.asarray(s0_b_np))
+                self.s0_nw = nnx.Param(jnp.asarray(s0_nw_np))
+                self.s0_nb = nnx.Param(jnp.asarray(s0_nb_np))
+                self.s1_w = nnx.Param(jnp.asarray(s1_w_np))
+                self.s1_b = nnx.Param(jnp.asarray(s1_b_np))
+                self.s1_nw = nnx.Param(jnp.asarray(s1_nw_np))
+                self.s1_nb = nnx.Param(jnp.asarray(s1_nb_np))
+                self.res_w = nnx.Param(jnp.asarray(res_w_np))
+                self.res_b = nnx.Param(jnp.asarray(res_b_np))
+                self.clf_weight = nnx.Param(jnp.asarray(kernel_np))
+                self.clf_bias = nnx.Param(jnp.asarray(bias_np))
+
+            def classifier_params(self):
+                return (self.clf_weight[...].astype(jnp.float32),
+                        self.clf_bias[...].astype(jnp.float32))
+
+            def classifier_head_params(self):
+                return ClassifierHeadParams(
+                    kernel=self.clf_weight[...].astype(jnp.float32),
+                    bias=self.clf_bias[...].astype(jnp.float32),
+                    hidden_stages=(
+                        ClassifierHiddenStage(
+                            weight=self.s0_w[...].astype(jnp.float32),
+                            bias=self.s0_b[...].astype(jnp.float32),
+                            norm_weight=self.s0_nw[...].astype(jnp.float32),
+                            norm_bias=self.s0_nb[...].astype(jnp.float32),
+                        ),
+                        ClassifierHiddenStage(
+                            weight=self.s1_w[...].astype(jnp.float32),
+                            bias=self.s1_b[...].astype(jnp.float32),
+                            norm_weight=self.s1_nw[...].astype(jnp.float32),
+                            norm_bias=self.s1_nb[...].astype(jnp.float32),
+                        ),
+                    ),
+                    residual_proj=ClassifierResidualProj(
+                        weight=self.res_w[...].astype(jnp.float32),
+                        bias=self.res_b[...].astype(jnp.float32),
+                    ),
+                )
+
+            def classifier_head_config(self):
+                return ClassifierHeadConfig(activation="gelu",
+                                            layer_norm_eps=1e-1,
+                                            use_residual=True)
+
+            def __call__(self, kv_caches, input_ids, attention_metadata, *args,
+                         **kwargs):
+                hidden = self.embed[...][input_ids]
+                return kv_caches, hidden, [], None
+
+        vllm_config.load_config.load_format = "dummy"
+        vllm_config.model_config.dtype = jnp.float32
+        vllm_config.model_config.runner_type = "pooling"
+        vllm_config.model_config.convert_type = "classify"
+        vllm_config.model_config.pooler_config = PoolerConfig(
+            seq_pooling_type="MEAN", tok_pooling_type="ALL")
+        vllm_config.scheduler_config = SchedulerConfig(
+            max_num_seqs=64, max_model_len=128, is_encoder_decoder=False)
+
+        monkeypatch.setenv("JINA_BERT_DEVICE_POOLING", "1")
+        monkeypatch.setenv("JINA_BERT_FUSED_POOLING", "1")
+
+        with jax.set_mesh(mesh), set_current_vllm_config(vllm_config), patch(
+                "tpu_inference.models.common.model_loader._get_model_architecture",
+                return_value=DummyMLPSeqClsModel
+        ), patch(
+                "tpu_inference.models.common.model_loader.maybe_create_mm_encoder_jit_manager",
+                return_value=None
+        ), patch(
+                "tpu_inference.models.common.model_loader.get_step_fn_compiler_options",
+                return_value={}):
+            iface = model_loader.get_flax_model(vllm_config,
+                                                rng,
+                                                mesh,
+                                                is_draft_model=False)
+
+        clf = getattr(iface.pooler_fn, "device_mean_pooler", None)
+        assert isinstance(clf, DeviceSeqClassifier)
+        assert clf.fused_max_reqs == FUSED_CLASSIFY_MAX_REQS == 64
+
+        lens = [5, 7]
+        token_ids = np.array([1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16] +
+                             [0] * 4,
+                             dtype=np.int32)
+        seq_lens_padded = np.zeros((64, ), dtype=np.int32)
+        seq_lens_padded[:2] = lens
+        attn_metadata = AttentionMetadata(
+            input_positions=jnp.zeros((16, ), dtype=jnp.int32),
+            block_tables=jnp.zeros((64, ), dtype=jnp.int32),
+            seq_lens=jnp.asarray(seq_lens_padded),
+            query_start_loc=jnp.array([0, 5, 12] + [12] * 62, dtype=jnp.int32),
+            request_distribution=jnp.array([0, 0, 2], dtype=jnp.int32),
+        )
+
+        with jax.set_mesh(mesh):
+            _, hidden_states, aux_hidden_states, _ = iface.model_fn(
+                iface.state_leaves,
+                [],
+                jnp.asarray(token_ids),
+                attn_metadata,
+                None,
+                jnp.zeros((16, ), dtype=jnp.int32),
+                (),
+                None,
+                None,
+                True,
+                True,
+            )
+
+        assert isinstance(aux_hidden_states, list)
+        assert len(aux_hidden_states) == 2
+        assert aux_hidden_states[0].shape == (64, num_labels)
+        assert aux_hidden_states[1].shape == (64, num_labels)
+
+        with set_current_vllm_config(vllm_config):
+            cpu_pooler = model_loader._build_seq_cls_pooler(
+                vllm_config.model_config.pooler_config, iface.model)
+        assert isinstance(
+            cpu_pooler.poolers_by_task["classify"].head.classifier,
+            model_loader._TorchMLPClassifierHead)
+
+        nst = np.array(lens, dtype=np.int32)
+        for use_activation in (True, False):
+            meta = PoolingMetadata(
+                prompt_lens=torch.from_numpy(nst),
+                prompt_token_ids=None,
+                prompt_token_ids_cpu=None,
+                pooling_params=[
+                    PoolingParams(task="classify",
+                                  use_activation=use_activation) for _ in lens
+                ],
+                pooling_states=[PoolingStates() for _ in lens],
+            )
+            got_fused = iface.pooler_fn(hidden_states,
+                                        meta,
+                                        nst,
+                                        nst,
+                                        aux_hidden_states=aux_hidden_states)
+            got_standalone = iface.pooler_fn(hidden_states,
+                                             meta,
+                                             nst,
+                                             nst,
+                                             aux_hidden_states=None)
+            want = pool_on_host(cpu_pooler, hidden_states, meta, nst, nst)
+            assert len(got_fused) == len(got_standalone) == len(want) == 2
+            for gf, gs, w in zip(got_fused, got_standalone, want):
+                torch.testing.assert_close(gf, w.float(), rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(gs, w.float(), rtol=1e-5, atol=1e-5)
+
+        # Confirm layer_norm_eps=1e-1 actually propagated (visibly diverges from 1e-5).
+        head_params = iface.model.classifier_head_params()
+        logits_default_eps, _ = classify_from_seq_lens(
+            hidden_states,
+            attn_metadata.seq_lens,
+            head_params.kernel,
+            head_params.bias,
+            FUSED_CLASSIFY_MAX_REQS,
+            hidden_stages=head_params.hidden_stages,
+            head_config=ClassifierHeadConfig(activation="gelu",
+                                             layer_norm_eps=1e-5,
+                                             use_residual=True),
+            residual_proj=head_params.residual_proj,
+        )
+        assert not np.allclose(
+            np.asarray(aux_hidden_states[0])[:len(lens)],
+            np.asarray(logits_default_eps)[:len(lens)],
+            rtol=1e-3,
+            atol=1e-3,
+        )
+
+    def test_torch_classifier_activation_all_variants_and_invalid(self):
+        """_torch_classifier_activation maps all 5 valid names and rejects unknown."""
+        expected = {
+            "relu": torch.nn.ReLU,
+            "gelu": torch.nn.GELU,
+            "tanh": torch.nn.Tanh,
+            "silu": torch.nn.SiLU,
+            "none": torch.nn.Identity,
+        }
+        for name, cls in expected.items():
+            assert isinstance(model_loader._torch_classifier_activation(name),
+                              cls)
+        with pytest.raises(ValueError, match="activation"):
+            model_loader._torch_classifier_activation("swish")
+
+    def test_torch_mlp_classifier_head_branches_and_validation(self):
+        """Verify _TorchMLPClassifierHead and _get_classifier_head across
+        no-LayerNorm, identity residual, custom layer_norm_eps=1e-1,
+        classifier_head_params-only fallback, and ValueError guards."""
+        from tpu_inference.models.common.pooling import (
+            ClassifierHeadConfig, ClassifierHeadParams, ClassifierHiddenStage,
+            classifier_logits_and_probs)
+
+        rng_np = np.random.default_rng(61)
+
+        def _mat(in_d, out_d):
+            return (rng_np.standard_normal((in_d, out_d)).astype(np.float32) *
+                    0.3 + np.linspace(-0.2, 0.2, in_d, dtype=np.float32)[:,
+                                                                         None]
+                    + np.linspace(0.05, 0.3, out_d, dtype=np.float32)[None, :])
+
+        x_np = rng_np.standard_normal((4, 8)).astype(np.float32) * 0.25
+        x_jnp = jnp.asarray(x_np)
+        x_pt = torch.from_numpy(x_np)
+
+        # 1. No-LayerNorm branch (norm_weight=None, norm_bias=None) + tanh.
+        s_noln = ClassifierHiddenStage(
+            weight=jnp.asarray(_mat(8, 6)),
+            bias=jnp.asarray(np.linspace(-0.2, 0.3, 6, dtype=np.float32)),
+        )
+        p_noln = ClassifierHeadParams(
+            kernel=jnp.asarray(_mat(6, 3)),
+            bias=jnp.asarray(np.array([0.1, -0.2, 0.4], dtype=np.float32)),
+            hidden_stages=(s_noln, ),
+        )
+        c_noln = ClassifierHeadConfig(activation="tanh", use_residual=False)
+        head_noln = model_loader._TorchMLPClassifierHead(p_noln, c_noln)
+        head_noln.eval()
+        want_noln, _ = classifier_logits_and_probs(
+            x_jnp,
+            p_noln.kernel,
+            p_noln.bias,
+            hidden_stages=p_noln.hidden_stages,
+            head_config=c_noln,
+        )
+        torch.testing.assert_close(head_noln(x_pt),
+                                   torch.from_numpy(np.asarray(want_noln)),
+                                   rtol=1e-5,
+                                   atol=1e-5)
+
+        # 2. Identity residual branch (use_residual=True, residual_proj=None).
+        s_id0 = ClassifierHiddenStage(
+            weight=jnp.asarray(_mat(8, 6)),
+            bias=jnp.asarray(np.linspace(-0.3, 0.2, 6, dtype=np.float32)),
+            norm_weight=jnp.asarray(np.linspace(0.8, 1.2, 6,
+                                                dtype=np.float32)),
+            norm_bias=jnp.asarray(np.linspace(-0.1, 0.15, 6,
+                                              dtype=np.float32)),
+        )
+        s_id1 = ClassifierHiddenStage(
+            weight=jnp.asarray(_mat(6, 8)),
+            bias=jnp.asarray(np.linspace(0.2, -0.25, 8, dtype=np.float32)),
+            norm_weight=jnp.asarray(np.linspace(1.1, 0.85, 8,
+                                                dtype=np.float32)),
+            norm_bias=jnp.asarray(np.linspace(0.15, -0.1, 8,
+                                              dtype=np.float32)),
+        )
+        p_id = ClassifierHeadParams(
+            kernel=jnp.asarray(_mat(8, 3)),
+            bias=jnp.asarray(np.array([-0.3, 0.2, 0.5], dtype=np.float32)),
+            hidden_stages=(s_id0, s_id1),
+            residual_proj=None,
+        )
+        c_id = ClassifierHeadConfig(activation="silu",
+                                    layer_norm_eps=1e-5,
+                                    use_residual=True)
+        head_id = model_loader._TorchMLPClassifierHead(p_id, c_id)
+        head_id.eval()
+        assert head_id.residual_proj is None
+        want_id, _ = classifier_logits_and_probs(
+            x_jnp,
+            p_id.kernel,
+            p_id.bias,
+            hidden_stages=p_id.hidden_stages,
+            head_config=c_id,
+            residual_proj=None,
+        )
+        torch.testing.assert_close(head_id(x_pt),
+                                   torch.from_numpy(np.asarray(want_id)),
+                                   rtol=1e-5,
+                                   atol=1e-5)
+
+        # 3. use_residual=False with non-default layer_norm_eps=1e-1 (matches
+        #    JAX at 1e-1 and visibly diverges from 1e-5).
+        s_eps = ClassifierHiddenStage(
+            weight=jnp.asarray(_mat(8, 6)),
+            bias=jnp.asarray(np.linspace(-0.25, 0.35, 6, dtype=np.float32)),
+            norm_weight=jnp.asarray(np.linspace(0.75, 1.35, 6,
+                                                dtype=np.float32)),
+            norm_bias=jnp.asarray(np.linspace(-0.2, 0.2, 6, dtype=np.float32)),
+        )
+        p_eps = ClassifierHeadParams(
+            kernel=jnp.asarray(_mat(6, 2)),
+            bias=jnp.asarray(np.array([0.15, -0.4], dtype=np.float32)),
+            hidden_stages=(s_eps, ),
+        )
+        c_eps_1e1 = ClassifierHeadConfig(activation="relu",
+                                         layer_norm_eps=1e-1,
+                                         use_residual=False)
+        head_eps = model_loader._TorchMLPClassifierHead(p_eps, c_eps_1e1)
+        head_eps.eval()
+        got_eps = head_eps(x_pt)
+        want_eps, _ = classifier_logits_and_probs(
+            x_jnp,
+            p_eps.kernel,
+            p_eps.bias,
+            hidden_stages=p_eps.hidden_stages,
+            head_config=c_eps_1e1,
+        )
+        torch.testing.assert_close(got_eps,
+                                   torch.from_numpy(np.asarray(want_eps)),
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        # Casts non-float32 inputs cleanly to float32.
+        assert head_eps(x_pt.to(torch.bfloat16)).dtype == torch.float32
+
+        want_eps_1e5, _ = classifier_logits_and_probs(
+            x_jnp,
+            p_eps.kernel,
+            p_eps.bias,
+            hidden_stages=p_eps.hidden_stages,
+            head_config=ClassifierHeadConfig(activation="relu",
+                                             layer_norm_eps=1e-5,
+                                             use_residual=False),
+        )
+        assert not np.allclose(got_eps.detach().numpy(),
+                               np.asarray(want_eps_1e5),
+                               rtol=1e-3,
+                               atol=1e-3)
+
+        # 4. _get_classifier_head defaults config when classifier_head_config
+        #    is omitted, and falls back to classifier_params() otherwise.
+        class _ParamsOnlyModel:
+
+            def classifier_head_params(self):
+                return p_eps
+
+        got_params, got_cfg = model_loader._get_classifier_head(
+            _ParamsOnlyModel())
+        assert got_params is p_eps
+        assert got_cfg == ClassifierHeadConfig()
+
+        class _LegacyLinearModel:
+
+            def classifier_params(self):
+                return p_eps.kernel, p_eps.bias
+
+        leg_params, leg_cfg = model_loader._get_classifier_head(
+            _LegacyLinearModel())
+        assert leg_params.hidden_stages == ()
+        assert leg_params.residual_proj is None
+        assert leg_cfg == ClassifierHeadConfig()
+
+        # 5. ValueError guards: half-specified LayerNorm (both directions) and
+        #    identity residual dimension mismatch.
+        bad_no_bias = ClassifierHeadParams(
+            kernel=p_eps.kernel,
+            bias=p_eps.bias,
+            hidden_stages=(ClassifierHiddenStage(
+                weight=s_eps.weight,
+                bias=s_eps.bias,
+                norm_weight=s_eps.norm_weight,
+                norm_bias=None,
+            ), ),
+        )
+        with pytest.raises(ValueError, match="norm_weight and norm_bias"):
+            model_loader._TorchMLPClassifierHead(bad_no_bias, c_eps_1e1)
+
+        bad_no_weight = ClassifierHeadParams(
+            kernel=p_eps.kernel,
+            bias=p_eps.bias,
+            hidden_stages=(ClassifierHiddenStage(
+                weight=s_eps.weight,
+                bias=s_eps.bias,
+                norm_weight=None,
+                norm_bias=s_eps.norm_bias,
+            ), ),
+        )
+        with pytest.raises(ValueError, match="norm_weight and norm_bias"):
+            model_loader._TorchMLPClassifierHead(bad_no_weight, c_eps_1e1)
+
+        head_mismatch = model_loader._TorchMLPClassifierHead(
+            p_eps,
+            ClassifierHeadConfig(activation="relu",
+                                 layer_norm_eps=1e-5,
+                                 use_residual=True),
+        )
+        with pytest.raises(ValueError, match="residual_proj"):
+            head_mismatch(x_pt)
+
     def test_get_flax_model_fused_device_mean_pooler_matches_cpu_pooler(
             self, vllm_config, rng, mesh, monkeypatch):
         """get_flax_model must wire DeviceMeanPooler + fused aux_hidden_states
