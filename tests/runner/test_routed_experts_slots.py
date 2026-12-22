@@ -397,7 +397,7 @@ def _connector(hash_block_size=_BLOCK_SIZE):
             kv_cache_groups=[
                 SimpleNamespace(manager_cls=FullAttentionManager)
             ]),
-        group_block_sizes=(_BLOCK_SIZE,),
+        group_block_sizes=(_BLOCK_SIZE, ),
         hash_block_size=hash_block_size)
     num_objects = 16 * (_BLOCK_SIZE // hash_block_size)
     return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
