@@ -98,7 +98,7 @@ RUN --mount=type=cache,target=/root/.cache/pip python3 -m pip install \
     pytest-cov \
     tblib
 
-# Install tpu_inference
+# Install vllm-jax-core
 WORKDIR /workspace/tpu_inference
 # Install requirements first and cache so we don't need to re-install on code change.
 COPY requirements.txt .

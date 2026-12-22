@@ -36,7 +36,7 @@ RUN apt-get update && apt-get install -y \
     g++ \
     && rm -rf /var/lib/apt/lists/*
 
-# Install tpu_inference
+# Install vllm-jax-core
 WORKDIR /workspace/tpu_inference
 COPY requirements.txt .
 RUN --mount=type=cache,target=/root/.cache/pip pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt --retries 3
@@ -50,7 +50,7 @@ RUN  --mount=type=cache,target=/root/.cache/pip if [ "$IS_TEST" = "true" ]; then
     fi
 
 COPY . .
-# Build tpu_inference
+# Build vllm-jax-core
 RUN python3 -m pip install build
 RUN python3 -m build
 
