@@ -39,11 +39,10 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from tests.layers.common import utils as test_utils
 from tests.layers.vllm.nvfp4_utils import (NVFP4_GROUP_SIZE, quantize_to_nvfp4,
                                            ref_dequant_nvfp4)
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
-from tpu_inference.layers.vllm.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 import (
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.layers.vllm.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 import (
     VllmCompressedTensorsW4A4Fp4, W4A4ActivationType)
-from tpu_inference.layers.vllm.quantization.configs import \
-    VllmQuantLinearConfig
+from vllm_jax.layers.vllm.quantization.configs import VllmQuantLinearConfig
 
 P = PartitionSpec
 
@@ -184,7 +183,7 @@ def return_ref_and_layer_output(
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+    with patch("vllm_jax.distributed.jax_parallel_state.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -481,7 +480,7 @@ def test_merged_column_parallel_linear_v7(monkeypatch, model, bias,
 
 def test_get_scheme():
 
-    from tpu_inference.layers.vllm.quantization.compressed_tensors.compressed_tensors import \
+    from vllm_jax.layers.vllm.quantization.compressed_tensors.compressed_tensors import \
         VllmCompressedTensorsConfig
 
     def get_scheme(input_quant):

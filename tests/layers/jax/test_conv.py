@@ -19,7 +19,7 @@ from flax import nnx
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
-from tpu_inference.layers.jax.conv import JaxConv
+from vllm_jax.layers.jax.conv import JaxConv
 
 
 class TestJaxConv:

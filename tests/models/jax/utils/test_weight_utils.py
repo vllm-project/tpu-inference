@@ -27,9 +27,9 @@ from torch import nn
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.model_loader import LoadConfig, get_model_loader
 
-from tpu_inference.layers.jax import JaxModule
-from tpu_inference.layers.jax.linear import JaxLinear
-from tpu_inference.models.jax.utils.weight_utils import (
+from vllm_jax.layers.jax import JaxModule
+from vllm_jax.layers.jax.linear import JaxLinear
+from vllm_jax.models.jax.utils.weight_utils import (
     LoadableWithIterator, convert_torch_to_jax_with_view)
 
 
@@ -120,8 +120,7 @@ class TestJaxAutoWeightsLoader:
         """skip_prefixes/skip_substrs must survive construction regardless of
         whether the vLLM AutoWeightsLoader base class still owns (and resets)
         those attributes in its own __init__."""
-        from tpu_inference.models.jax.utils.weight_utils import \
-            JaxAutoWeightsLoader
+        from vllm_jax.models.jax.utils.weight_utils import JaxAutoWeightsLoader
 
         jax_model = JaxMLP(rngs=nnx.Rngs(0))
         loader = JaxAutoWeightsLoader(jax_model,
@@ -135,8 +134,7 @@ class TestJaxAutoWeightsLoader:
         """Test that 'model.' is prepended correctly based on module structure."""
         from unittest.mock import MagicMock, patch
 
-        from tpu_inference.models.jax.utils.weight_utils import \
-            JaxAutoWeightsLoader
+        from vllm_jax.models.jax.utils.weight_utils import JaxAutoWeightsLoader
 
         class MockModel(JaxModule):
 
@@ -163,7 +161,7 @@ class TestJaxAutoWeightsLoader:
         ]
 
         with patch(
-                'tpu_inference.models.jax.utils.weight_utils.AutoWeightsLoader._load_module'
+                'vllm_jax.models.jax.utils.weight_utils.AutoWeightsLoader._load_module'
         ) as mock_super_load:
             mock_super_load.return_value = iter([])  # Yield nothing
             list(loader._load_module("", model, weights))
@@ -193,7 +191,7 @@ class TestJaxAutoWeightsLoader:
         loader_no = JaxAutoWeightsLoader(model_no)
 
         with patch(
-                'tpu_inference.models.jax.utils.weight_utils.AutoWeightsLoader._load_module'
+                'vllm_jax.models.jax.utils.weight_utils.AutoWeightsLoader._load_module'
         ) as mock_super_load_no:
             mock_super_load_no.return_value = iter([])
             list(loader_no._load_module("", model_no, weights))
@@ -214,8 +212,7 @@ class TestJaxAutoWeightsLoader:
         """Test that pooler weights are intercepted and loaded into PyTorch pooler."""
         from unittest.mock import MagicMock
 
-        from tpu_inference.models.jax.utils.weight_utils import \
-            JaxAutoWeightsLoader
+        from vllm_jax.models.jax.utils.weight_utils import JaxAutoWeightsLoader
 
         class MockModel(JaxModule):
 
@@ -236,7 +233,7 @@ class TestJaxAutoWeightsLoader:
 
         from unittest.mock import patch
         with patch(
-                'tpu_inference.models.jax.utils.weight_utils.AutoWeightsLoader._load_module'
+                'vllm_jax.models.jax.utils.weight_utils.AutoWeightsLoader._load_module'
         ) as mock_super_load:
             seen_weights = []
 
@@ -265,8 +262,7 @@ class TestJaxAutoWeightsLoader:
         """Test that weights are mapped dynamically based on root children."""
         from unittest.mock import MagicMock, patch
 
-        from tpu_inference.models.jax.utils.weight_utils import \
-            JaxAutoWeightsLoader
+        from vllm_jax.models.jax.utils.weight_utils import JaxAutoWeightsLoader
 
         class MockModel(JaxModule):
 
@@ -285,7 +281,7 @@ class TestJaxAutoWeightsLoader:
         ]
 
         with patch(
-                'tpu_inference.models.jax.utils.weight_utils.AutoWeightsLoader._load_module'
+                'vllm_jax.models.jax.utils.weight_utils.AutoWeightsLoader._load_module'
         ) as mock_super_load:
             mock_super_load.return_value = iter([])
 

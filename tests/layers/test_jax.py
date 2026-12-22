@@ -17,7 +17,7 @@ import unittest
 from flax import nnx
 from jax import numpy as jnx
 
-from tpu_inference.layers.jax import JaxModule
+from vllm_jax.layers.jax import JaxModule
 
 
 class MyModule(JaxModule):

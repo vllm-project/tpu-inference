@@ -22,9 +22,9 @@ from jax._src import test_util as jtu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from tpu_inference import envs
-from tpu_inference.layers.common.utils import (general_device_put,
-                                               truncate_sharded_tensor)
+from vllm_jax import envs
+from vllm_jax.layers.common.utils import (general_device_put,
+                                          truncate_sharded_tensor)
 
 
 class UtilsTest(jtu.JaxTestCase):

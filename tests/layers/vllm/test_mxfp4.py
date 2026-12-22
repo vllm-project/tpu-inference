@@ -31,11 +31,11 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.forward_context import set_forward_context
 
 from tests.layers.common import utils as test_utils
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.vllm.interface.moe import FusedMoEFactory
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
-from tpu_inference.layers.vllm.quantization.mxfp4 import (VllmMxfp4Config,
-                                                          VllmMxfp4MoEMethod)
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.vllm.interface.moe import FusedMoEFactory
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.layers.vllm.quantization.mxfp4 import (VllmMxfp4Config,
+                                                     VllmMxfp4MoEMethod)
 
 P = PartitionSpec
 MODELS = ["openai/gpt-oss-20b"]
@@ -75,7 +75,7 @@ def quantize_to_mxfp4(weight: torch.tensor):
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+    with patch("vllm_jax.distributed.jax_parallel_state.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,

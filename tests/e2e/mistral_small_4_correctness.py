@@ -16,7 +16,7 @@ import os
 
 from vllm import LLM, SamplingParams
 
-from tpu_inference import tpu_info
+from vllm_jax import tpu_info
 
 MODEL_ID = "mistralai/Mistral-Small-4-119B-2603"
 

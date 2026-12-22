@@ -19,10 +19,10 @@ from absl.testing import absltest, parameterized
 from jax._src import dtypes
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.ragged_paged_attention.v3.kernel_hd64 import (
+from vllm_jax.kernels.ragged_paged_attention.v3.kernel_hd64 import (
     ragged_paged_attention_hd64, ref_ragged_paged_attention_hd64)
-from tpu_inference.kernels.ragged_paged_attention.v3.util import (
-    align_to, cdiv, get_dtype_packing)
+from vllm_jax.kernels.ragged_paged_attention.v3.util import (align_to, cdiv,
+                                                             get_dtype_packing)
 
 jax.config.parse_flags_with_absl()
 

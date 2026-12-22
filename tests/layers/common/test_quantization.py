@@ -19,7 +19,7 @@ import jax.numpy as jnp
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
-from tpu_inference.layers.common.quantization import (
+from vllm_jax.layers.common.quantization import (
     dequantize_tensor, dequantize_tensor_from_mxfp4_packed, quantize_kv,
     quantize_tensor, quantize_tensor_to_mxfp4_packed)
 

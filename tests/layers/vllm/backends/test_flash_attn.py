@@ -24,13 +24,13 @@ from jax.sharding import Mesh
 from torchax.interop import torch_view
 from vllm.v1.attention.backend import AttentionType
 
-from tpu_inference.layers.common.attention_metadata import (
-    AttentionMetadata, SharedAttentionMetadata)
-from tpu_inference.layers.vllm.backends.flash_attn import (
+from vllm_jax.layers.common.attention_metadata import (AttentionMetadata,
+                                                       SharedAttentionMetadata)
+from vllm_jax.layers.vllm.backends.flash_attn import (
     PallasAttentionBackend, PallasAttentionBackendImpl)
-from tpu_inference.models.vllm.vllm_model_wrapper_context import \
+from vllm_jax.models.vllm.vllm_model_wrapper_context import \
     set_vllm_model_wrapper_context
-from tpu_inference.runner.kv_cache import get_kv_cache_shape_with_mesh
+from vllm_jax.runner.kv_cache import get_kv_cache_shape_with_mesh
 
 # ---- Test Configuration & Constants ----
 
@@ -221,7 +221,7 @@ class TestPallasAttentionBackendImpl:
         E2B/E4B cross-decoder) map to their target layer's cache index, so
         writing would overwrite the target's entries with this layer's
         discarded K/V. The write must only happen for non-shared layers."""
-        from tpu_inference.models.vllm.vllm_model_wrapper_context import \
+        from vllm_jax.models.vllm.vllm_model_wrapper_context import \
             get_vllm_model_wrapper_context
 
         cache_after = {}

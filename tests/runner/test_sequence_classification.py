@@ -9,12 +9,11 @@ import pytest
 import torch
 from jax.sharding import Mesh, PartitionSpec
 
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  ShardingAxisName)
-from tpu_inference.models.jax.sequence_classification import \
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES, ShardingAxisName
+from vllm_jax.models.jax.sequence_classification import \
     NativeSequenceClassificationPooler
-from tpu_inference.runner.compilation_manager import CompilationManager
-from tpu_inference.runner.tpu_runner import TPUModelRunner
+from vllm_jax.runner.compilation_manager import CompilationManager
+from vllm_jax.runner.tpu_runner import TPUModelRunner
 
 
 def _make_single_device_mesh() -> Mesh:

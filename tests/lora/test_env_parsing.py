@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from tpu_inference.lora.lora_manager import parse_lora_module_path_env
+from vllm_jax.lora.lora_manager import parse_lora_module_path_env
 
 
 def test_parse_lora_module_path_env(monkeypatch):

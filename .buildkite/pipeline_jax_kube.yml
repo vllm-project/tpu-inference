@@ -136,7 +136,7 @@ steps:
               oidc-lifetime: 7200
               test-file-pattern: "tests/**/{test_*,*_test}.py"
               test-file-exclude-pattern: "{tests/kernels/**,tests/lora/**,tests/e2e/**,tests/models/jax/test_deepseek_v3.py,tests/offload/tpu_offload_multi_request_accuracy_test.py,tests/offload/tpu_offload_accuracy_test.py,tests/offload/tpu_offload_performance_test.py,tests/core/test_dp_group_sampling_prefix_cache.py,tests/runner/test_async_logprobs.py,tests/runner/test_processed_logprobs.py,tests/runner/test_moe_expert_ids.py}"
-              test-cmd: "python3 -m pytest -s -v -x --cov-config=/workspace/tpu_inference/.coveragerc --cov tpu_inference --cov-report= --junit-xml={{resultPath}} {{testExamples}}"
+              test-cmd: "python3 -m pytest -s -v -x --cov-config=/workspace/tpu_inference/.coveragerc --cov vllm_jax --cov-report= --junit-xml={{resultPath}} {{testExamples}}"
         commands:
           - |
             .buildkite/kubernetes/run.sh bash -c '

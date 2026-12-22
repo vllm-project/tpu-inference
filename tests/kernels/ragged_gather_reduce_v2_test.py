@@ -23,14 +23,14 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
 
-from tpu_inference.kernels.sparse_core.dense_gather_reduce import \
+from vllm_jax.kernels.sparse_core.dense_gather_reduce import \
     dense_gather_reduce
-from tpu_inference.kernels.sparse_core.ragged_gather_reduce_v2 import \
+from vllm_jax.kernels.sparse_core.ragged_gather_reduce_v2 import \
     ragged_gather_reduce as ragged_gather_reduce_v2
-from tpu_inference.kernels.sparse_core.ragged_gather_reduce_v3 import \
+from vllm_jax.kernels.sparse_core.ragged_gather_reduce_v3 import \
     ragged_gather_reduce as ragged_gather_reduce_v3
-from tpu_inference.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
-from tpu_inference.kernels.sparse_core.ragged_scatter import ragged_scatter
+from vllm_jax.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
+from vllm_jax.kernels.sparse_core.ragged_scatter import ragged_scatter
 
 jax.config.parse_flags_with_absl()
 

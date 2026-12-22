@@ -25,8 +25,8 @@ from flax.typing import PRNGKey
 from jax.sharding import Mesh
 from vllm.config import AuxOutputConfig, LoadConfig, ModelConfig
 
-from tpu_inference.models.jax.llama_guard_4 import (LlamaGuard4ForCausalLM,
-                                                    LlamaGuard4WeightLoader)
+from vllm_jax.models.jax.llama_guard_4 import (LlamaGuard4ForCausalLM,
+                                               LlamaGuard4WeightLoader)
 
 
 class MockParamLlamaGuard4:
@@ -162,7 +162,7 @@ def mock_vllm_config_llama_guard_4() -> MockVllmConfig:
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.models.jax.llama_guard_4.get_pp_group",
+    with patch("vllm_jax.models.jax.llama_guard_4.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -218,9 +218,8 @@ class TestLlamaGuard4ForCausalLM:
         with jax.set_mesh(mesh):
             model = LlamaGuard4ForCausalLM(vllm_config, rng, mesh)
 
-        with patch(
-                'tpu_inference.models.jax.llama_guard_4.LlamaGuard4WeightLoader'
-        ) as mock_loader_cls:
+        with patch('vllm_jax.models.jax.llama_guard_4.LlamaGuard4WeightLoader'
+                   ) as mock_loader_cls:
             mock_loader_instance = MagicMock()
             mock_loader_cls.return_value = mock_loader_instance
             model.load_weights(rng)
@@ -282,8 +281,8 @@ class TestLlamaGuard4WeightLoader:
         # Mock get_param to return a mock param with the target shape
         mock_param = MockParamLlamaGuard4(shape=(vocab_size, hidden_size))
 
-        with patch("tpu_inference.models.jax.llama_guard_4.get_param", return_value=mock_param), \
-            patch("tpu_inference.models.jax.llama_guard_4.shard_put", return_value=jnp.ones(mock_param.value.shape)) as mock_shard_put:
+        with patch("vllm_jax.models.jax.llama_guard_4.get_param", return_value=mock_param), \
+            patch("vllm_jax.models.jax.llama_guard_4.shard_put", return_value=jnp.ones(mock_param.value.shape)) as mock_shard_put:
 
             weight_loader.load_weights(model)
 
@@ -303,9 +302,8 @@ class TestLlamaGuard4ForwardContract:
 
     def test_forward_returns_4_tuple(self, mock_vllm_config_llama_guard_4,
                                      rng):
-        from tpu_inference.layers.common.attention_metadata import \
-            AttentionMetadata
-        from tpu_inference.runner.kv_cache import create_kv_caches
+        from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+        from vllm_jax.runner.kv_cache import create_kv_caches
 
         # Single-device mesh: the ragged-attention shard_map requires the
         # tiny request metadata to divide the data axis evenly.
@@ -355,7 +353,7 @@ class TestLlamaGuard4ForwardContract:
         assert expert_ids is None
 
     def test_vision_rope_call_returns_jax_array(self):
-        from tpu_inference.layers.jax.rope import Llama4VisionRotaryEmbedding
+        from vllm_jax.layers.jax.rope import Llama4VisionRotaryEmbedding
         rope = Llama4VisionRotaryEmbedding(image_size=336,
                                            patch_size=14,
                                            hidden_size=1408,

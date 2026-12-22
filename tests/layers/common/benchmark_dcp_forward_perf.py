@@ -36,11 +36,11 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from tpu_inference.kernels.experimental.batched_rpa.wrapper import \
+from vllm_jax.kernels.experimental.batched_rpa.wrapper import \
     get_kv_cache_shape
-from tpu_inference.layers.common.attention_interface import attention
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
+from vllm_jax.layers.common.attention_interface import attention
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES
 
 # ── Config ────────────────────────────────────────────────────────────────────
 DCP_SIZE = int(os.environ.get("DCP_SIZE", 2))
@@ -395,7 +395,7 @@ def bench_kv_len(global_kv_len: int):
 
 def main():
     os.environ["NEW_MODEL_DESIGN"] = "1"
-    import tpu_inference.layers.common.sharding as sharding_mod
+    import vllm_jax.layers.common.sharding as sharding_mod
     sharding_mod.ShardingAxisName._cls = sharding_mod.ShardingAxisNameBase
     print("=" * 80, flush=True)
     print(f"  forward_decode  —  DCP vs TP{TP_MODEL} [No-Init-Overhead]")

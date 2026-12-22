@@ -17,14 +17,14 @@ from vllm.model_executor.layers.pooler.seqwise import ClassifierPoolerHead
 from vllm.pooling_params import PoolingParams
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
-from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
-from tpu_inference.models.common import model_loader
-from tpu_inference.models.jax.gemma4_classification import \
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES
+from vllm_jax.models.common import model_loader
+from vllm_jax.models.jax.gemma4_classification import \
     Gemma4ForSequenceClassification
-from tpu_inference.models.jax.sequence_classification import (
+from vllm_jax.models.jax.sequence_classification import (
     NativeSequenceClassificationModel, NativeSequenceClassificationPooler,
     classify_rows, supports_native_sequence_classification)
-from tpu_inference.runner.tpu_runner import TPUModelRunner
+from vllm_jax.runner.tpu_runner import TPUModelRunner
 
 
 def _make_single_device_mesh() -> Mesh:
@@ -183,7 +183,7 @@ class TestGemma4SequenceClassification:
         cfg.model_config.hf_config = _make_hf_config(4, **hf_kwargs)
 
         with jax.set_mesh(mesh), patch(
-                "tpu_inference.models.jax.gemma4_classification.Gemma4Model",
+                "vllm_jax.models.jax.gemma4_classification.Gemma4Model",
                 return_value=nnx.Module(),
         ):
             model = Gemma4ForSequenceClassification(cfg, jax.random.key(0),
@@ -197,7 +197,7 @@ class TestGemma4SequenceClassification:
         cfg.model_config.dtype = jnp.bfloat16
 
         with jax.set_mesh(mesh), patch(
-                "tpu_inference.models.jax.gemma4_classification.Gemma4Model",
+                "vllm_jax.models.jax.gemma4_classification.Gemma4Model",
                 return_value=nnx.Module(),
         ):
             model = Gemma4ForSequenceClassification(cfg, jax.random.key(0),
@@ -256,7 +256,7 @@ class TestGemma4SequenceClassification:
                 return {name for name, _ in items}
 
         with patch(
-                "tpu_inference.models.jax.gemma4_classification.JaxAutoWeightsLoader",
+                "vllm_jax.models.jax.gemma4_classification.JaxAutoWeightsLoader",
                 FakeLoader,
         ):
             res = Gemma4ForSequenceClassification.load_weights(

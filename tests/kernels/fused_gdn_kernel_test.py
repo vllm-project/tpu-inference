@@ -21,8 +21,8 @@ import numpy as np
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.gdn import fused_gdn
-from tpu_inference.kernels.gdn.reference.ragged_gated_delta_rule_ref import \
+from vllm_jax.kernels.gdn import fused_gdn
+from vllm_jax.kernels.gdn.reference.ragged_gated_delta_rule_ref import \
     ragged_gated_delta_rule as ragged_gated_delta_rule_ref
 
 jax.config.parse_flags_with_absl()

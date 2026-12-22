@@ -26,11 +26,11 @@ from jax.sharding import PartitionSpec as P
 
 from tests.layers.common.test_moe_hierarchical_dispatch import (
     _make_mesh, _mesh_id, requires_8_devices)
-from tpu_inference import env_override
-from tpu_inference.layers.common import fused_moe_gmm, fused_moe_ragged_a2a
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES_2D,
-                                                  ShardingAxisName,
-                                                  ShardingAxisNameBase)
+from vllm_jax import env_override
+from vllm_jax.layers.common import fused_moe_gmm, fused_moe_ragged_a2a
+from vllm_jax.layers.common.sharding import (MESH_AXIS_NAMES_2D,
+                                             ShardingAxisName,
+                                             ShardingAxisNameBase)
 
 _ON_TPU = jax.devices()[0].platform == "tpu"
 _DTYPE = jnp.bfloat16 if _ON_TPU else jnp.float32
@@ -335,7 +335,7 @@ def test_fused_moe_func_dispatch(enabled):
             quantize_lhs=False,
         )
 
-    with mock.patch("tpu_inference.envs.MOE_RAGGED_A2A", enabled), \
+    with mock.patch("vllm_jax.envs.MOE_RAGGED_A2A", enabled), \
             mock.patch.object(fused_moe_gmm, "fused_moe_ragged_a2a",
                               return_value=sentinel) as ra2a, \
             mock.patch.object(fused_moe_gmm, "select_experts",
@@ -379,11 +379,9 @@ def test_fused_moe_func_rejects_incompatible_options(env_name, extra_kwargs,
     call_kwargs = {"use_ep": True, **extra_kwargs}
 
     with contextlib.ExitStack() as stack:
-        stack.enter_context(
-            mock.patch("tpu_inference.envs.MOE_RAGGED_A2A", True))
+        stack.enter_context(mock.patch("vllm_jax.envs.MOE_RAGGED_A2A", True))
         if env_name is not None:
-            stack.enter_context(
-                mock.patch(f"tpu_inference.envs.{env_name}", True))
+            stack.enter_context(mock.patch(f"vllm_jax.envs.{env_name}", True))
         with pytest.raises(ValueError, match=match):
             fused_moe_gmm.fused_moe_func.__wrapped__(
                 x,

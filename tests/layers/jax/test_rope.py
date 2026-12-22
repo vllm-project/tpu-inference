@@ -17,8 +17,8 @@ from jax import numpy as jnp
 from jax._src import test_util as jtu
 from jax.sharding import Mesh
 
-from tpu_inference.layers.jax.rope import (DeepseekScalingRotaryEmbedding,
-                                           RotaryEmbedding)
+from vllm_jax.layers.jax.rope import (DeepseekScalingRotaryEmbedding,
+                                      RotaryEmbedding)
 
 
 class RotaryEmbeddingTest(jtu.JaxTestCase):

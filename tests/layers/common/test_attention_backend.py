@@ -30,23 +30,24 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import \
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-import tpu_inference.kernels.ragged_paged_attention.v3.kernel as rpa
-import tpu_inference.kernels.ragged_paged_attention.v3.kernel_hd64 as rpa_hd64
-from tpu_inference import envs
-from tpu_inference.layers.common import (attention_backend,
-                                         attention_interface, gdn_attention)
-from tpu_inference.layers.common.attention_backend import (
+import vllm_jax.kernels.ragged_paged_attention.v3.kernel as rpa
+import vllm_jax.kernels.ragged_paged_attention.v3.kernel_hd64 as rpa_hd64
+from vllm_jax import envs
+from vllm_jax.layers.common import (attention_backend, attention_interface,
+                                    gdn_attention)
+from vllm_jax.layers.common.attention_backend import (
     GDNLinearAttentionBackend, RPAAttentionBackend)
-from tpu_inference.layers.common.attention_metadata import (
-    AttentionMetadata, MambaMetadata, SharedAttentionMetadata)
-from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
-from tpu_inference.layers.vllm.backends import flash_attn
-from tpu_inference.layers.vllm.backends.flash_attn import (
+from vllm_jax.layers.common.attention_metadata import (AttentionMetadata,
+                                                       MambaMetadata,
+                                                       SharedAttentionMetadata)
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES
+from vllm_jax.layers.vllm.backends import flash_attn
+from vllm_jax.layers.vllm.backends.flash_attn import (
     PallasAttentionBackend, PallasAttentionBackendImpl)
-from tpu_inference.layers.vllm.custom_ops.gdn_attention_op import \
+from vllm_jax.layers.vllm.custom_ops.gdn_attention_op import \
     VllmGatedDeltaNetAttention
-from tpu_inference.platforms.tpu_platform import TpuPlatform
-from tpu_inference.runner import kv_cache as kv_cache_mod
+from vllm_jax.platforms.tpu_platform import TpuPlatform
+from vllm_jax.runner import kv_cache as kv_cache_mod
 
 FAKE_OUTPUT = 7
 NUM_TOKENS, NUM_HEADS, HEAD_DIM, KERNEL_SIZE = 8, 2, 128, 4
@@ -270,7 +271,7 @@ def test_pallas_backend_passes_decode_query_size(mesh, monkeypatch,
     import torchax
     from torchax.interop import torch_view
 
-    from tpu_inference.models.vllm.vllm_model_wrapper_context import \
+    from vllm_jax.models.vllm.vllm_model_wrapper_context import \
         set_vllm_model_wrapper_context
 
     class CapturingAttentionBackend(FakeAttentionBackend):
@@ -334,9 +335,9 @@ def test_draft_step_fun_populates_vllm_config_in_wrapper_context(
 
     import torch
 
-    from tpu_inference.models.vllm import vllm_model_wrapper
-    from tpu_inference.models.vllm.vllm_model_wrapper import VllmModelWrapper
-    from tpu_inference.models.vllm.vllm_model_wrapper_context import \
+    from vllm_jax.models.vllm import vllm_model_wrapper
+    from vllm_jax.models.vllm.vllm_model_wrapper import VllmModelWrapper
+    from vllm_jax.models.vllm.vllm_model_wrapper_context import \
         get_vllm_model_wrapper_context
 
     monkeypatch.setattr(vllm_model_wrapper, "get_tpu_quantization_config",

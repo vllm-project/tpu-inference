@@ -14,7 +14,7 @@ import pytest
 from jax._src.interpreters import pxla
 from jax._src.pallas.utils import next_power_of_2
 
-from tpu_inference.runner.utils import (
+from vllm_jax.runner.utils import (
     MAX_TRACED_REQUEST_IDS, PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR,
     AggregatedStatsLogger, ForbidCompile, InferencePhase, LatencyTracker,
     PhasedBasedProfiler, build_token_paddings,
@@ -182,7 +182,7 @@ def test_get_req_paddings():
 
 def test_latency_tracker(caplog):
     """Tests the LatencyTracker context manager."""
-    logger_name = "vllm.tpu_inference.runner.utils"
+    logger_name = "vllm.vllm_jax.runner.utils"
     logger = logging.getLogger(logger_name)
 
     original_level = logger.level
@@ -427,7 +427,7 @@ def test_determine_phase_from_batch_composition_stats(prefill_tokens,
 @pytest.fixture
 def aggregated_stats_logger_fixture(tmp_path):
     """Fixture to mock dependencies for AggregatedStatsLogger."""
-    target_module = "tpu_inference.runner.utils"
+    target_module = "vllm_jax.runner.utils"
     mock_storage = MagicMock()
     cloud_mock = MagicMock()
     cloud_mock.storage = mock_storage
@@ -549,7 +549,7 @@ def test_aggregated_stats_logger_close_flushes_and_cleans_up_gcs(
 @pytest.fixture
 def profiler_fixture(tmp_path):
     """Fixture to set up a PhasedBasedProfiler with mocked dependencies."""
-    target_module = "tpu_inference.runner.utils"
+    target_module = "vllm_jax.runner.utils"
     with patch(f"{target_module}.jax.profiler.start_trace") as mock_start, \
          patch(f"{target_module}.jax.profiler.stop_trace") as mock_stop, \
          patch("builtins.open", mock_open()) as mock_file, \

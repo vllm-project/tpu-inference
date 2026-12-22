@@ -21,11 +21,11 @@ import pytest
 import torch
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from tpu_inference.layers.common.sharding import ShardingAxisName
-from tpu_inference.runner.kv_cache import (create_kv_caches,
-                                           get_attention_page_size_bytes,
-                                           get_kv_cache_shape_with_mesh)
-from tpu_inference.utils import get_dtype_packing
+from vllm_jax.layers.common.sharding import ShardingAxisName
+from vllm_jax.runner.kv_cache import (create_kv_caches,
+                                      get_attention_page_size_bytes,
+                                      get_kv_cache_shape_with_mesh)
+from vllm_jax.utils import get_dtype_packing
 
 
 @pytest.fixture
@@ -50,12 +50,11 @@ def test_create_kv_caches(mesh: Mesh):
 
     expected_dtype = jnp.bfloat16
 
-    with patch("tpu_inference.logger.init_logger",
-               return_value=MagicMock()), patch(
-                   "tpu_inference.utils.hbm_usage_gb",
-                   return_value=[
-                       (0.0, 0.0), (0.0, 0.0)
-                   ]), patch("tpu_inference.envs.NEW_MODEL_DESIGN", True):
+    with patch("vllm_jax.logger.init_logger", return_value=MagicMock()), patch(
+            "vllm_jax.utils.hbm_usage_gb",
+            return_value=[(0.0, 0.0),
+                          (0.0, 0.0)]), patch("vllm_jax.envs.NEW_MODEL_DESIGN",
+                                              True):
         expected_sharding = NamedSharding(
             mesh,
             PartitionSpec(ShardingAxisName.BATCH, ShardingAxisName.KV_CONTEXT,
@@ -112,12 +111,11 @@ def test_create_kv_caches_mla(mesh: Mesh):
         use_mla=True,
     )
 
-    with patch("tpu_inference.logger.init_logger",
-               return_value=MagicMock()), patch(
-                   "tpu_inference.utils.hbm_usage_gb",
-                   return_value=[
-                       (0.0, 0.0), (0.0, 0.0)
-                   ]), patch("tpu_inference.envs.NEW_MODEL_DESIGN", True):
+    with patch("vllm_jax.logger.init_logger", return_value=MagicMock()), patch(
+            "vllm_jax.utils.hbm_usage_gb",
+            return_value=[(0.0, 0.0),
+                          (0.0, 0.0)]), patch("vllm_jax.envs.NEW_MODEL_DESIGN",
+                                              True):
         kv_caches = create_kv_caches(
             num_blocks=num_blocks,
             block_size=block_size,
@@ -228,8 +226,8 @@ def test_create_kv_caches_batch_equivalence(mesh: Mesh):
     head_size = 64
     layer_names = ["layer.0", "layer.1", "layer.2"]
 
-    with patch("tpu_inference.logger.init_logger", return_value=MagicMock()), \
-         patch("tpu_inference.utils.hbm_usage_gb", return_value=[(0.0, 0.0)]):
+    with patch("vllm_jax.logger.init_logger", return_value=MagicMock()), \
+         patch("vllm_jax.utils.hbm_usage_gb", return_value=[(0.0, 0.0)]):
 
         # Single batch call
         kv_caches_batch = create_kv_caches(

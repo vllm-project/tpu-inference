@@ -25,11 +25,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tpu_inference.kernels.experimental.batched_rpa.wrapper import \
+from vllm_jax.kernels.experimental.batched_rpa.wrapper import \
     get_kv_cache_shape
-from tpu_inference.kernels.experimental.batched_rpa.write_kv import \
-    write_decode_kv
-from tpu_inference.layers.common.cp_attention import merge_kv
+from vllm_jax.kernels.experimental.batched_rpa.write_kv import write_decode_kv
+from vllm_jax.layers.common.cp_attention import merge_kv
 
 # ── Config ────────────────────────────────────────────────────────────────────
 PAGE_SIZE = 16  # small for easy hand-verification

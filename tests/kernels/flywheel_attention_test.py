@@ -20,10 +20,10 @@ import numpy as np
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.ragged_paged_attention.v3.kernel import \
+from vllm_jax.kernels.ragged_paged_attention.v3.kernel import \
     ref_ragged_paged_attention
-from tpu_inference.layers.common import flywheel_attention as fa
-from tpu_inference.layers.common.quantization import quantize_kv
+from vllm_jax.layers.common import flywheel_attention as fa
+from vllm_jax.layers.common.quantization import quantize_kv
 
 jax.config.parse_flags_with_absl()
 
