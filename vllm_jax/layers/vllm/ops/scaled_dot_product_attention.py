@@ -104,7 +104,6 @@ def scaled_dot_product_attention(
     return out
 
 
-@register_function(torch.ops.vllm.torch_sdpa_wrapper)
 def vllm_vit_sdpa(
     query,
     key,
@@ -186,3 +185,10 @@ def vllm_vit_sdpa(
     out = jnp.swapaxes(out, 1, 2)
 
     return out
+
+
+# vLLM removed this custom op (vllm-project/vllm#74909). Its ViT attention now
+# calls torch.nn.functional.scaled_dot_product_attention once per image, which
+# the function at the top of this file handles; vllm_vit_sdpa is then unused.
+if hasattr(torch.ops.vllm, "torch_sdpa_wrapper"):
+    register_function(torch.ops.vllm.torch_sdpa_wrapper)(vllm_vit_sdpa)
