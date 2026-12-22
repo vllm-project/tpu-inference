@@ -6,8 +6,7 @@ repo, and the combined `vllm-jax`), and two transitional empty meta-wheels
 (`tpu-inference` and `vllm-tpu`) of each vllm-jax release. The names live in
 `lib.sh` (`CORE_PROJECT`, `LEGACY_CORE_PROJECT`, `COMBINED_PROJECT`,
 `LEGACY_COMBINED_PROJECT`, `RELEASE_DOCKERHUB_REPO`,
-`RELEASE_LEGACY_DOCKERHUB_REPO`); the source is in `vllm_jax`, and
-`tpu_inference` is a one-file package that forwards the former name to it. It
+`RELEASE_LEGACY_DOCKERHUB_REPO`); the source is in `vllm_jax`. It
 builds the image and all wheels once from the release branch, stages the image
 in GAR and checks the wheels, waits for approval, then publishes those same
 bytes to Docker Hub and PyPI, so users get exactly what was built and approved.

@@ -64,13 +64,12 @@ def test_the_name_as_a_path_or_a_key_is_not(checker, line):
     assert checker.module_uses(line) == []
 
 
-def test_only_the_forwarder_is_in_the_former_folder(checker, tmp_path):
+def test_a_file_in_the_former_folder_is_found(checker, tmp_path):
+    assert checker.former_folder_files(tmp_path) == []
     folder = tmp_path / "tpu_inference"
     (folder / "runner").mkdir(parents=True)
-    (folder / "__init__.py").touch()
-    assert checker.extra_files(tmp_path) == []
     (folder / "runner" / "new_module.py").touch()
-    assert checker.extra_files(tmp_path) == [
+    assert checker.former_folder_files(tmp_path) == [
         "tpu_inference/runner/new_module.py"
     ]
 
@@ -81,7 +80,5 @@ def test_main_fails_on_a_use_and_passes_on_this_repository(
     late.write_text("from tpu_inference import envs\n", encoding="utf-8")
     assert checker.main([str(late)]) == 1
     assert f"{late}:1: use vllm_jax" in capsys.readouterr().err
-    # The forwarder itself may name what it forwards, and the folder of the
-    # former name holds nothing else.
-    assert checker.main(
-        [str(_SCRIPT.parents[1] / "tpu_inference" / "__init__.py")]) == 0
+    # This repository has no file under the former name's folder.
+    assert checker.main([]) == 0

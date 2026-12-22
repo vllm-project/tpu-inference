@@ -32,14 +32,6 @@ for _mod in ("_tpu_raiden_jax", "_weight_synchronizer_ffi",
 # modules to ensure that the environment variables are set before any
 # other modules are imported.
 import vllm_jax.env_override  # noqa: F401,E402
-from vllm_jax import _legacy_alias  # noqa: E402
-
-# Make the package's former name resolve to this package
-# (vllm_jax/_legacy_alias.py). Before the imports below: a vLLM from before the
-# rename can ask for tpu_inference.* while this module is still importing, and
-# the one-file tpu_inference package cannot answer that by itself.
-_legacy_alias.install()
-
 from vllm_jax import envs  # noqa: E402
 from vllm_jax import tpu_info as ti  # noqa: E402
 from vllm_jax.logger import init_logger  # noqa: E402

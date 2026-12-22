@@ -14,8 +14,7 @@
 # limitations under the License.
 #
 # ------------------------------------------------------
-# Build the vllm-jax-core release wheel (shipping vllm_jax and the one-file
-# tpu_inference package that forwards the former name to it) plus the
+# Build the vllm-jax-core release wheel (shipping vllm_jax) plus the
 # transitional empty tpu-inference meta-wheel.
 #
 # Version (resolved by release_version in .buildkite/release/lib.sh):
@@ -99,14 +98,16 @@ WHEEL="${CORE_WHEELS[0]}"
 # The file name must carry exactly the release version; anything else (e.g.
 # 0.0.0) means VLLM_VERSION_OVERRIDE did not take effect.
 "$PY" "$WHEEL_UTILS" verify_built_wheel "$WHEEL" "$VERSION"
-# Ensure both the package and the forwarder of its former name are shipped.
+# Ensure the package is shipped, and nothing under its former name.
 "$PY" - "$WHEEL" <<'EOF'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as zf:
-    names = set(zf.namelist())
-for required in ("tpu_inference/__init__.py", "vllm_jax/__init__.py"):
-    if required not in names:
-        sys.exit(f"ERROR: {required} missing from {sys.argv[1]}")
+    names = zf.namelist()
+if "vllm_jax/__init__.py" not in names:
+    sys.exit(f"ERROR: vllm_jax/__init__.py missing from {sys.argv[1]}")
+former = [name for name in names if name.startswith("tpu_inference/")]
+if former:
+    sys.exit(f"ERROR: {sys.argv[1]} ships files under the former name: {former}")
 EOF
 
 echo "--- :package: Building transitional meta-wheel (${LEGACY_CORE_PROJECT})"

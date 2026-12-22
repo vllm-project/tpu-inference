@@ -14,17 +14,17 @@
 # limitations under the License.
 """Fail when the package's former name, tpu_inference, comes back.
 
-The source is in vllm_jax. tpu_inference/ holds one file, which forwards the
-former name (vllm_jax/_legacy_alias.py). A change written before the move can
-still add a file under tpu_inference/ or import from it. An import keeps
-working through the forwarder, so no test points it out; this check does.
+The source is in vllm_jax and nothing answers to the former name. A change
+written before the move can still add a file under tpu_inference/, where
+nothing imports it, or import from tpu_inference, which fails only when that
+line runs. This check points out both before any test does.
 
 Usage:
 
     tools/check_legacy_package_name.py [<python file> ...]
 
 Checks the given files for uses of tpu_inference as a module, and always checks
-that tpu_inference/ holds nothing but __init__.py.
+that there is no file under tpu_inference/.
 """
 
 from __future__ import annotations
@@ -39,11 +39,8 @@ if TYPE_CHECKING:
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _LEGACY = "tpu_inference"
-# The forwarder, its tests, and this check with its tests.
+# This check and its tests.
 _ALLOWED = frozenset({
-    "tpu_inference/__init__.py",
-    "vllm_jax/_legacy_alias.py",
-    "tests/test_vllm_jax_compat_alias.py",
     "tools/check_legacy_package_name.py",
     "tests/tools/test_check_legacy_package_name.py",
 })
@@ -53,13 +50,12 @@ _MODULE_USE = re.compile(
     rf"\b(?:from|import)\s+{_LEGACY}\b|(?<![\w/.-]){_LEGACY}\.[A-Za-z_]")
 
 
-def extra_files(repo_root: pathlib.Path) -> list[str]:
-    """Files under tpu_inference/ other than its __init__.py."""
+def former_folder_files(repo_root: pathlib.Path) -> list[str]:
+    """Files under tpu_inference/."""
     folder = repo_root / _LEGACY
     return sorted(
         path.relative_to(repo_root).as_posix() for path in folder.rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts
-        and path != folder / "__init__.py")
+        if path.is_file() and "__pycache__" not in path.parts)
 
 
 def module_uses(text: str) -> list[int]:
@@ -72,8 +68,8 @@ def module_uses(text: str) -> list[int]:
 
 def main(argv: Sequence[str]) -> int:
     problems = [
-        f"{rel}: move it to vllm_jax/; tpu_inference/ only forwards the "
-        "former name" for rel in extra_files(_REPO_ROOT)
+        f"{rel}: move it to vllm_jax/; nothing imports from tpu_inference/"
+        for rel in former_folder_files(_REPO_ROOT)
     ]
     for name in argv:
         path = pathlib.Path(name)

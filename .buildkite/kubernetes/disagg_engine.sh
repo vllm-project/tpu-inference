@@ -78,4 +78,4 @@ exec vllm serve \
   --gpu-memory-utilization="$memory_fraction" \
   --async-scheduling \
   --enable-expert-parallel \
-  --kv-transfer-config '{"kv_connector":"TPUConnector","kv_connector_module_path":"tpu_inference.distributed.tpu_connector","kv_role":"'"$kv_role"'"}'
+  --kv-transfer-config '{"kv_connector":"TPUConnector","kv_connector_module_path":"vllm_jax.distributed.tpu_connector","kv_role":"'"$kv_role"'"}'

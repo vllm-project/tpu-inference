@@ -22,7 +22,6 @@ from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_jax import env_override, envs, utils
-from vllm_jax._legacy_alias import canonical_module_path
 from vllm_jax.distributed import jax_parallel_state
 from vllm_jax.distributed.jax_parallel_state import get_pp_group
 from vllm_jax.distributed.utils import (get_device_topology_order_id,
@@ -519,12 +518,10 @@ class TPUWorker(WorkerBase):
             kv_transfer_config = self.vllm_config.kv_transfer_config
             is_offload_connector = (
                 (kv_transfer_config.kv_connector == "TPUOffloadConnector"
-                 and canonical_module_path(
-                     kv_transfer_config.kv_connector_module_path)
+                 and kv_transfer_config.kv_connector_module_path
                  == "vllm_jax.offload.tpu_offload_connector")
                 or (kv_transfer_config.kv_connector == "RaidenOffloadConnector"
-                    and canonical_module_path(
-                        kv_transfer_config.kv_connector_module_path)
+                    and kv_transfer_config.kv_connector_module_path
                     == "vllm_jax.offload.raiden_offload_connector"))
             if is_offload_connector:
 
@@ -562,12 +559,10 @@ class TPUWorker(WorkerBase):
             kv_transfer_config = self.vllm_config.kv_transfer_config
             is_offload_connector = (
                 (kv_transfer_config.kv_connector == "TPUOffloadConnector"
-                 and canonical_module_path(
-                     kv_transfer_config.kv_connector_module_path)
+                 and kv_transfer_config.kv_connector_module_path
                  == "vllm_jax.offload.tpu_offload_connector")
                 or (kv_transfer_config.kv_connector == "RaidenOffloadConnector"
-                    and canonical_module_path(
-                        kv_transfer_config.kv_connector_module_path)
+                    and kv_transfer_config.kv_connector_module_path
                     == "vllm_jax.offload.raiden_offload_connector"))
             if is_offload_connector:
                 # If kv offloading is enabled, we need to account for the memory used by the KV transfer buffer.

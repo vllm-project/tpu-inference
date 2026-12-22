@@ -110,9 +110,9 @@ repos:
     types: [text]
   - id: no-legacy-package-name
     name: No use of the package's former name
-    # The source is in vllm_jax. The folder of the former name only forwards
-    # to it, so an import of the former name still works and no test would
-    # point it out.
+    # The source is in vllm_jax and nothing answers to the former name: an
+    # import of it fails only when that line runs, and nothing imports a file
+    # added under the former folder.
     entry: tools/check_legacy_package_name.py
     language: script
     types: [python]

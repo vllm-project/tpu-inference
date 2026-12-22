@@ -70,8 +70,7 @@ def get_version():
 
 
 setup(
-    # The distribution is vllm-jax-core. The source is in vllm_jax;
-    # tpu_inference is a one-file package that forwards the former name to it.
+    # The distribution is vllm-jax-core. The source is in vllm_jax.
     name="vllm-jax-core",
     version=get_version(),
     description="TPU backend for vLLM",
