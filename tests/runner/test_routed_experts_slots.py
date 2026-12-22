@@ -42,12 +42,12 @@ from vllm.v1.core.single_type_kv_cache_manager import (FullAttentionManager,
 from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig,
                                         KVCacheGroup, MambaSpec)
 
-from tpu_inference.runner.routed_experts import (RoutedExpertsStepEntry,
-                                                 TPUAuxOutputWorker,
-                                                 get_routed_experts_attn_gid,
-                                                 reconstruct_slots)
-from tpu_inference.runner.tpu_runner import (
-    _routed_experts_step_entries, _snapshot_block_ids_for_routed_experts)
+from vllm_jax.runner.routed_experts import (RoutedExpertsStepEntry,
+                                            TPUAuxOutputWorker,
+                                            get_routed_experts_attn_gid,
+                                            reconstruct_slots)
+from vllm_jax.runner.tpu_runner import (_routed_experts_step_entries,
+                                        _snapshot_block_ids_for_routed_experts)
 
 # Block ID owned by the non-full-attention groups in these tests.
 _WRONG_GROUP_BLOCK_ID = 7

@@ -17,11 +17,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu_inference.layers.jax.sample.rejection_sampler import RejectionSampler
-from tpu_inference.runner.utils import SpecDecodeMetadata
-from tpu_inference.spec_decode.jax.utils import (PLACEHOLDER_TOKEN_ID,
-                                                 extract_last_sampled_tokens,
-                                                 filter_speculative_logprobs)
+from vllm_jax.layers.jax.sample.rejection_sampler import RejectionSampler
+from vllm_jax.runner.utils import SpecDecodeMetadata
+from vllm_jax.spec_decode.jax.utils import (PLACEHOLDER_TOKEN_ID,
+                                            extract_last_sampled_tokens,
+                                            filter_speculative_logprobs)
 
 VOCAB_SIZE = 100
 

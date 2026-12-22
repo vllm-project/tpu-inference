@@ -18,11 +18,10 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 from vllm.sampling_params import SamplingParams
 
-from tpu_inference.layers.common.attention_metadata import \
+from vllm_jax.layers.common.attention_metadata import \
     MAMBA_READ_OFFSET_FROM_BLOCK_TABLE
-from tpu_inference.runner.input_batch import CachedRequestState, InputBatch
-from tpu_inference.runner.persistent_batch_manager import \
-    PersistentBatchManager
+from vllm_jax.runner.input_batch import CachedRequestState, InputBatch
+from vllm_jax.runner.persistent_batch_manager import PersistentBatchManager
 
 
 def _create_cached_request(req_id: str) -> CachedRequestState:

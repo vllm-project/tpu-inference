@@ -20,15 +20,15 @@ import pytest
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.model_loader import get_model_loader
 
-from tpu_inference.distributed.jax_parallel_state import \
+from vllm_jax.distributed.jax_parallel_state import \
     init_pp_distributed_environment
-from tpu_inference.kernels.ragged_paged_attention.v3.kernel import \
+from vllm_jax.kernels.ragged_paged_attention.v3.kernel import \
     get_kv_cache_shape
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.layers.jax.pp_utils import PPMissingLayer
-from tpu_inference.layers.jax.quantization import get_tpu_quantization_config
-from tpu_inference.models.jax.gemma4_mtp import (Gemma4MTPDecoderLayer,
-                                                 Gemma4MTPForCausalLM)
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.layers.jax.pp_utils import PPMissingLayer
+from vllm_jax.layers.jax.quantization import get_tpu_quantization_config
+from vllm_jax.models.jax.gemma4_mtp import (Gemma4MTPDecoderLayer,
+                                            Gemma4MTPForCausalLM)
 
 
 class DummyTextConfig:

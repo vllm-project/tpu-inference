@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu_inference.spec_decode.vllm.dflash import DFlashTorchaxProposer
+from vllm_jax.spec_decode.vllm.dflash import DFlashTorchaxProposer
 
 
 def _make_single_device_mesh() -> jax.sharding.Mesh:
@@ -202,7 +202,7 @@ def mesh():
         yield m
 
 
-@patch("tpu_inference.models.vllm.dflash.DFlashTorchaxWrapper")
+@patch("vllm_jax.models.vllm.dflash.DFlashTorchaxWrapper")
 def test_torchax_proposer_lifecycle_flow(mock_wrapper_cls, mesh):
     """Verifies the entire lifecycle (load, precompile, prepare_inputs, propose, request-reset) of DFlashTorchaxProposer."""
     vllm_config = MockVllmConfig()
@@ -254,8 +254,7 @@ def test_torchax_proposer_lifecycle_flow(mock_wrapper_cls, mesh):
     mock_compute_logits.reset_mock()
 
     # ----------------- ITERATION 1: Initial prefix accepted up to length 10 -----------------
-    from tpu_inference.layers.common.attention_metadata import \
-        AttentionMetadata
+    from vllm_jax.layers.common.attention_metadata import AttentionMetadata
     attn_metadata_1 = AttentionMetadata(
         input_positions=jnp.array([0]),
         block_tables=jnp.array([0]),

@@ -24,10 +24,10 @@ from flax import nnx
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.layers.common.sharding import build_mesh
-from tpu_inference.layers.jax.attention.llama4_attention import (
-    L2Norm, Llama4Attention)
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.layers.common.sharding import build_mesh
+from vllm_jax.layers.jax.attention.llama4_attention import (L2Norm,
+                                                            Llama4Attention)
 
 
 @dataclass

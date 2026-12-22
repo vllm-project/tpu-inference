@@ -30,10 +30,10 @@ from vllm.distributed.parallel_state import (ensure_model_parallel_initialized,
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.models.registry import ModelRegistry
 
-from tpu_inference.distributed.jax_parallel_state import \
+from vllm_jax.distributed.jax_parallel_state import \
     init_pp_distributed_environment
-from tpu_inference.models.common import model_loader
-from tpu_inference.models.jax.qwen3 import Qwen3ForCausalLM
+from vllm_jax.models.common import model_loader
+from vllm_jax.models.jax.qwen3 import Qwen3ForCausalLM
 
 
 class MockModelA:
@@ -88,7 +88,7 @@ def rng() -> jax.Array:
 # --- Added jax get_pp_group Fixture ---
 @pytest.fixture
 def mock_get_pp_group():
-    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+    with patch("vllm_jax.distributed.jax_parallel_state.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -221,7 +221,7 @@ def test_register_model_new_arch():
     arch = "NewArch"
     model_loader.register_model(arch, MockModelA)
 
-    # Check tpu_inference registry
+    # Check vllm_jax registry
     config = PretrainedConfig(architectures=[arch])
     model_class = model_loader._get_model_architecture(config)
     assert model_class == MockModelA
@@ -322,10 +322,9 @@ def test_step_fn_kv_cache_sharding_is_a_fixed_point(vllm_config, mesh, rng):
     pins the fixed point across the token buckets a draining batch walks
     through, and asserts the replay compiles nothing.
     """
-    from tpu_inference.layers.common.attention_metadata import \
-        AttentionMetadata
-    from tpu_inference.runner.kv_cache import create_kv_caches
-    from tpu_inference.runner.utils import ForbidCompile
+    from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+    from vllm_jax.runner.kv_cache import create_kv_caches
+    from vllm_jax.runner.utils import ForbidCompile
 
     init_pp_distributed_environment(ip="",
                                     rank=0,
@@ -415,7 +414,7 @@ def test_get_flax_model_with_pooling(vllm_config, mesh, rng):
     vllm_config.model_config.pooler_config = PoolerConfig(
         task="embed", tok_pooling_type="STEP", seq_pooling_type="CLS")
 
-    with patch("tpu_inference.models.common.model_loader._get_nnx_model"
+    with patch("vllm_jax.models.common.model_loader._get_nnx_model"
                ) as mock_get_nnx:
         mock_model = MagicMock()
         mock_get_nnx.return_value = mock_model
@@ -508,8 +507,8 @@ class TestGetModel:
     """Tests the main get_model() entrypoint and its fallback logic."""
 
     @patch.dict(os.environ, {"MODEL_IMPL_TYPE": "flax_nnx"}, clear=True)
-    @patch("tpu_inference.models.common.model_loader.get_vllm_model")
-    @patch("tpu_inference.models.common.model_loader.get_flax_model")
+    @patch("vllm_jax.models.common.model_loader.get_vllm_model")
+    @patch("vllm_jax.models.common.model_loader.get_flax_model")
     def test_get_model_flax_happy_path(self, mock_get_flax, mock_get_vllm,
                                        vllm_config, rng, mesh):
         """Tests that 'flax_nnx' impl calls get_flax_model."""
@@ -522,8 +521,8 @@ class TestGetModel:
         assert result == "flax_model_sentinel"
 
     @patch.dict(os.environ, {"MODEL_IMPL_TYPE": "flax_nnx"}, clear=True)
-    @patch("tpu_inference.models.common.model_loader.get_vllm_model")
-    @patch("tpu_inference.models.common.model_loader.get_flax_model")
+    @patch("vllm_jax.models.common.model_loader.get_vllm_model")
+    @patch("vllm_jax.models.common.model_loader.get_flax_model")
     def test_get_model_flax_fallback_to_vllm_with_pp_on_unsupported_models(
             self, mock_get_flax, mock_get_vllm, vllm_config, rng, mesh):
         """Tests that 'flax_nnx' impl calls get_vllm_model when PP is enabled on
@@ -542,8 +541,8 @@ class TestGetModel:
         assert result == "vllm_model_sentinel"
 
     @patch.dict(os.environ, {"MODEL_IMPL_TYPE": "flax_nnx"}, clear=True)
-    @patch("tpu_inference.models.common.model_loader.get_vllm_model")
-    @patch("tpu_inference.models.common.model_loader.get_flax_model")
+    @patch("vllm_jax.models.common.model_loader.get_vllm_model")
+    @patch("vllm_jax.models.common.model_loader.get_flax_model")
     def test_get_model_flax_no_fallback_with_pp_on_supported_models(
             self, mock_get_flax, mock_get_vllm, vllm_config, rng, mesh):
         """Tests that 'flax_nnx' impl calls get_flax_model when PP is enabled on
@@ -558,8 +557,8 @@ class TestGetModel:
         assert result == "flax_model_sentinel"
 
     @patch.dict(os.environ, {"MODEL_IMPL_TYPE": "vllm"}, clear=True)
-    @patch("tpu_inference.models.common.model_loader.get_vllm_model")
-    @patch("tpu_inference.models.common.model_loader.get_flax_model")
+    @patch("vllm_jax.models.common.model_loader.get_vllm_model")
+    @patch("vllm_jax.models.common.model_loader.get_flax_model")
     def test_get_model_vllm_happy_path(self, mock_get_flax, mock_get_vllm,
                                        vllm_config, rng, mesh):
         """Tests that 'vllm' impl calls get_vllm_model."""
@@ -573,8 +572,8 @@ class TestGetModel:
         assert result == "vllm_model_sentinel"
 
     @patch.dict(os.environ, {"MODEL_IMPL_TYPE": "flax_nnx"}, clear=True)
-    @patch("tpu_inference.models.common.model_loader.get_vllm_model")
-    @patch("tpu_inference.models.common.model_loader.get_flax_model")
+    @patch("vllm_jax.models.common.model_loader.get_vllm_model")
+    @patch("vllm_jax.models.common.model_loader.get_flax_model")
     def test_get_model_flax_fallback_on_unsupported_arch(
             self, mock_get_flax, mock_get_vllm, vllm_config, rng, mesh):
         """
@@ -595,8 +594,8 @@ class TestGetModel:
         assert result == "vllm_fallback_sentinel"
 
     @patch.dict(os.environ, {"MODEL_IMPL_TYPE": "flax_nnx"}, clear=True)
-    @patch("tpu_inference.models.common.model_loader.get_vllm_model")
-    @patch("tpu_inference.models.common.model_loader.get_flax_model")
+    @patch("vllm_jax.models.common.model_loader.get_vllm_model")
+    @patch("vllm_jax.models.common.model_loader.get_flax_model")
     def test_get_model_flax_reraises_other_errors(self, mock_get_flax,
                                                   mock_get_vllm, vllm_config,
                                                   rng, mesh):
@@ -615,8 +614,8 @@ class TestGetModel:
         mock_get_vllm.assert_not_called()
 
     @patch.dict(os.environ, {"MODEL_IMPL_TYPE": "jetpack"}, clear=True)
-    @patch("tpu_inference.models.common.model_loader.get_vllm_model")
-    @patch("tpu_inference.models.common.model_loader.get_flax_model")
+    @patch("vllm_jax.models.common.model_loader.get_vllm_model")
+    @patch("vllm_jax.models.common.model_loader.get_flax_model")
     def test_get_model_not_implemented(self, mock_get_flax, mock_get_vllm,
                                        vllm_config, rng, mesh):
         """Tests that an unknown impl raises NotImplementedError."""
@@ -627,8 +626,8 @@ class TestGetModel:
         mock_get_vllm.assert_not_called()
 
     @patch.dict(os.environ, {"MODEL_IMPL_TYPE": "auto"}, clear=True)
-    @patch("tpu_inference.models.common.model_loader.get_vllm_model")
-    @patch("tpu_inference.models.common.model_loader.get_flax_model")
+    @patch("vllm_jax.models.common.model_loader.get_vllm_model")
+    @patch("vllm_jax.models.common.model_loader.get_flax_model")
     def test_get_model_auto_resolves_to_flax_nnx(self, mock_get_flax,
                                                  mock_get_vllm, vllm_config,
                                                  rng, mesh):
@@ -646,8 +645,8 @@ class TestGetModel:
         assert result == "flax_model_sentinel"
 
     @patch.dict(os.environ, {"MODEL_IMPL_TYPE": "auto"}, clear=True)
-    @patch("tpu_inference.models.common.model_loader.get_vllm_model")
-    @patch("tpu_inference.models.common.model_loader.get_flax_model")
+    @patch("vllm_jax.models.common.model_loader.get_vllm_model")
+    @patch("vllm_jax.models.common.model_loader.get_flax_model")
     def test_get_model_auto_resolves_to_vllm_for_gpt_oss(
             self, mock_get_flax, mock_get_vllm, vllm_config, rng, mesh):
         """
@@ -671,7 +670,7 @@ class TestGetModel:
             self, monkeypatch, rng, mesh):
         from tests.models.jax.test_gemma4_classification import \
             _make_supported_vllm_config
-        from tpu_inference.models.jax.gemma4_classification import \
+        from vllm_jax.models.jax.gemma4_classification import \
             Gemma4ForSequenceClassification
 
         monkeypatch.setattr(model_loader.envs, "MODEL_IMPL_TYPE", "auto")
@@ -742,15 +741,15 @@ class TestGetModel:
             return _wrap
 
         with jax.set_mesh(mesh), patch(
-                "tpu_inference.models.common.model_loader._get_model_architecture",
+                "vllm_jax.models.common.model_loader._get_model_architecture",
                 return_value=DummyMoETarget
         ), patch(
-                "tpu_inference.models.common.model_loader.maybe_create_mm_encoder_jit_manager",
+                "vllm_jax.models.common.model_loader.maybe_create_mm_encoder_jit_manager",
                 return_value=None
         ), patch(
-                "tpu_inference.models.common.model_loader.get_step_fn_compiler_options",
+                "vllm_jax.models.common.model_loader.get_step_fn_compiler_options",
                 return_value={}), patch(
-                    "tpu_inference.models.common.model_loader.jax.jit",
+                    "vllm_jax.models.common.model_loader.jax.jit",
                     side_effect=spy_jit):
             iface = model_loader.get_flax_model(vllm_config,
                                                 rng,

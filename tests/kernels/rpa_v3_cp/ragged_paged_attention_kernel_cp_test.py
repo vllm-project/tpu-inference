@@ -24,11 +24,11 @@ from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as PS
 
-from tpu_inference.kernels.experimental.rpa_v3_cp.kernel import (
+from vllm_jax.kernels.experimental.rpa_v3_cp.kernel import (
     merge_kv, ragged_paged_attention, ref_ragged_paged_attention)
-from tpu_inference.kernels.ragged_paged_attention.v3.util import (
-    align_to, cdiv, get_dtype_packing)
-from tpu_inference.runner.pcp_utils import pcp_page_order
+from vllm_jax.kernels.ragged_paged_attention.v3.util import (align_to, cdiv,
+                                                             get_dtype_packing)
+from vllm_jax.runner.pcp_utils import pcp_page_order
 
 jax.config.parse_flags_with_absl()
 

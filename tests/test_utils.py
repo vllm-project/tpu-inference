@@ -12,12 +12,12 @@ from jax.experimental.pallas import tpu as pltpu
 from torchax.ops.mappings import t2j as ref_t2j
 
 # Import the functions to be tested
-from tpu_inference.utils import (GBYTES, enable_megacore, get_device_hbm_limit,
-                                 get_device_name, get_jax_dtype_from_str_dtype,
-                                 get_layer_kv_params, get_megacore,
-                                 get_padded_head_dim, hbm_usage_bytes,
-                                 hbm_usage_gb, safe_device_get)
-from tpu_inference.utils import t2j as t2j
+from vllm_jax.utils import (GBYTES, enable_megacore, get_device_hbm_limit,
+                            get_device_name, get_jax_dtype_from_str_dtype,
+                            get_layer_kv_params, get_megacore,
+                            get_padded_head_dim, hbm_usage_bytes, hbm_usage_gb,
+                            safe_device_get)
+from vllm_jax.utils import t2j as t2j
 
 
 @pytest.mark.parametrize(
@@ -88,7 +88,7 @@ def test_hbm_usage_bytes_remote_devices_listed_first(_):
 
 
 @patch("vllm.envs.VLLM_TPU_USING_PATHWAYS", False)
-@patch("tpu_inference.utils.pathways_hbm_usage_gb")
+@patch("vllm_jax.utils.pathways_hbm_usage_gb")
 @patch("jax.process_count", return_value=2)
 def test_hbm_usage_bytes_falls_back_when_no_stats(_, mock_live_usage):
     """No device reports stats: estimate instead of returning an empty list,
@@ -352,8 +352,7 @@ def test_t2j_falls_back_on_exception(caplog):
     """When the bit-cast path raises, t2j falls back to torchax."""
     t = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
 
-    with patch("tpu_inference.utils.jnp.array",
-               side_effect=RuntimeError("boom")):
+    with patch("vllm_jax.utils.jnp.array", side_effect=RuntimeError("boom")):
         result = t2j(t)
 
     reference = ref_t2j(t)
@@ -496,8 +495,8 @@ def test_safe_device_get_uses_addressable_shard_when_replicated():
     fake_arr.is_fully_addressable = False
     fake_arr.is_fully_replicated = True
 
-    with patch("tpu_inference.utils.jax.device_get") as mock_device_get, \
-         patch("tpu_inference.utils.multihost_utils.process_allgather") \
+    with patch("vllm_jax.utils.jax.device_get") as mock_device_get, \
+         patch("vllm_jax.utils.multihost_utils.process_allgather") \
             as mock_allgather:
         mock_device_get.side_effect = AssertionError(
             "jax.device_get must not be called for a replicated array")
@@ -522,7 +521,7 @@ def test_safe_device_get_gathers_when_sharded():
     fake_arr.is_fully_addressable = False
     fake_arr.is_fully_replicated = False
 
-    with patch("tpu_inference.utils.multihost_utils.process_allgather",
+    with patch("vllm_jax.utils.multihost_utils.process_allgather",
                return_value=full) as mock_allgather:
         result = safe_device_get(fake_arr)
 
@@ -533,7 +532,7 @@ def test_safe_device_get_gathers_when_sharded():
 def test_safe_device_get_falls_back_without_addressable_shards():
     """Non-jax / shardless input falls back to jax.device_get."""
     plain = [1, 2, 3]
-    with patch("tpu_inference.utils.jax.device_get",
+    with patch("vllm_jax.utils.jax.device_get",
                return_value=np.array(plain)) as mock_device_get:
         result = safe_device_get(plain)
 
@@ -561,9 +560,9 @@ def test_safe_device_get_single_process_uses_device_get_not_gather():
     fake_arr.is_fully_addressable = True
     fake_arr.is_fully_replicated = False
 
-    with patch("tpu_inference.utils.jax.device_get",
+    with patch("vllm_jax.utils.jax.device_get",
                return_value=expected) as mock_device_get, \
-         patch("tpu_inference.utils.multihost_utils.process_allgather") \
+         patch("vllm_jax.utils.multihost_utils.process_allgather") \
             as mock_allgather:
         result = safe_device_get(fake_arr)
 
@@ -595,7 +594,7 @@ def test_safe_device_get_replicated_on_submesh_without_local_shards():
     fake_arr.is_fully_addressable = False
     fake_arr.is_fully_replicated = True
 
-    with patch("tpu_inference.utils.multihost_utils.process_allgather",
+    with patch("vllm_jax.utils.multihost_utils.process_allgather",
                return_value=np.stack([expected, expected])) as mock_allgather:
         result = safe_device_get(fake_arr)
 

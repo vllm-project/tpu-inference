@@ -29,13 +29,13 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
-from tpu_inference.logger import init_logger
-from tpu_inference.offload.tpu_offload_connector import LoadSpec, SaveSpec
-from tpu_inference.offload.tpu_offload_connector import \
+from vllm_jax.logger import init_logger
+from vllm_jax.offload.tpu_offload_connector import LoadSpec, SaveSpec
+from vllm_jax.offload.tpu_offload_connector import \
     TPUOffloadConnector as CPUOffloadingConnector
-from tpu_inference.offload.tpu_offload_connector import (
+from vllm_jax.offload.tpu_offload_connector import (
     TPUOffloadConnectorMetadata, TPUReqMeta)
-from tpu_inference.runner.tpu_runner import TPUModelRunner
+from vllm_jax.runner.tpu_runner import TPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -225,7 +225,7 @@ class TestTPUOffloadConnectorWorker(jtu.JaxTestCase):
              expected_buckets=[16, 16, 16, 16, 16, 16, 4]),
     )
     @mock.patch(
-        "tpu_inference.offload.tpu_offload_connector.BLOCK_SIZE_BUCKETS",
+        "vllm_jax.offload.tpu_offload_connector.BLOCK_SIZE_BUCKETS",
         [1, 2, 4, 8, 16],
     )
     def test_decompose_into_buckets(self, num_blocks: int,

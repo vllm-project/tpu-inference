@@ -14,11 +14,10 @@
 
 import pytest
 
-from tpu_inference.logger import init_logger
-from tpu_inference.offload.offload_manager import (CPUChunkPool,
-                                                   LRUCacheManager,
-                                                   StagingBufferManager)
-from tpu_inference.offload.utils import ReqId
+from vllm_jax.logger import init_logger
+from vllm_jax.offload.offload_manager import (CPUChunkPool, LRUCacheManager,
+                                              StagingBufferManager)
+from vllm_jax.offload.utils import ReqId
 
 logger = init_logger(__name__)
 

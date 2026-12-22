@@ -15,7 +15,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tpu_inference.distributed import jax_parallel_state
+from vllm_jax.distributed import jax_parallel_state
 
 
 class TestJaxParallelState(unittest.TestCase):
@@ -23,7 +23,7 @@ class TestJaxParallelState(unittest.TestCase):
     def setUp(self):
         jax_parallel_state._PP = jax_parallel_state.GroupCoordinator(0, 2)
 
-    @patch("tpu_inference.distributed.jax_parallel_state.transfer")
+    @patch("vllm_jax.distributed.jax_parallel_state.transfer")
     def test_init_pp_distributed_environment_ipv4(self, mock_transfer):
         mock_device = MagicMock()
         mock_transfer_server = MagicMock()
@@ -41,7 +41,7 @@ class TestJaxParallelState(unittest.TestCase):
         pp_group = jax_parallel_state.get_pp_group()
         self.assertEqual(pp_group.transfer_server, mock_transfer_server)
 
-    @patch("tpu_inference.distributed.jax_parallel_state.transfer")
+    @patch("vllm_jax.distributed.jax_parallel_state.transfer")
     def test_init_pp_distributed_environment_ipv6(self, mock_transfer):
         mock_device = MagicMock()
         mock_transfer_server = MagicMock()

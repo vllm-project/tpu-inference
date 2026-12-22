@@ -35,10 +35,10 @@ from vllm.model_executor.layers.linear import (ColumnParallelLinear,
 from tests.layers.common import utils as test_utils
 from tests.layers.vllm.nvfp4_utils import (NVFP4_GROUP_SIZE, quantize_to_nvfp4,
                                            ref_dequant_nvfp4)
-from tpu_inference.layers.common.quant_methods import NVFP4
-from tpu_inference.layers.vllm.interface.moe import FusedMoEFactory
-from tpu_inference.layers.vllm.quantization.nvfp4 import (VllmNvfp4Config,
-                                                          VllmNvfp4MoEMethod)
+from vllm_jax.layers.common.quant_methods import NVFP4
+from vllm_jax.layers.vllm.interface.moe import FusedMoEFactory
+from vllm_jax.layers.vllm.quantization.nvfp4 import (VllmNvfp4Config,
+                                                     VllmNvfp4MoEMethod)
 
 P = PartitionSpec
 

@@ -19,8 +19,8 @@ from absl import flags, logging
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.mla.v1 import kernel as kernel_v1
-from tpu_inference.kernels.mla.v2 import kernel as kernel_v2
+from vllm_jax.kernels.mla.v1 import kernel as kernel_v1
+from vllm_jax.kernels.mla.v2 import kernel as kernel_v2
 
 
 def cdiv(a, b):

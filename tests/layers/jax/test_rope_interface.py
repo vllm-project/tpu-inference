@@ -16,7 +16,7 @@ import jax.numpy as jnp
 from absl.testing import absltest
 from jax._src import test_util as jtu
 
-from tpu_inference.layers.jax.rope_interface import apply_rope
+from vllm_jax.layers.jax.rope_interface import apply_rope
 
 
 class RopeInterfaceTest(jtu.JaxTestCase):

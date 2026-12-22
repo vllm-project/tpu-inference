@@ -22,7 +22,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import DraftTokenIds
 
 # The class we are testing
-from tpu_inference.worker.tpu_worker import PPConfig, TPUWorker
+from vllm_jax.worker.tpu_worker import PPConfig, TPUWorker
 
 
 @pytest.fixture
@@ -67,7 +67,7 @@ def mock_vllm_config():
 
 @pytest.fixture
 def mock_get_pp_group():
-    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+    with patch("vllm_jax.distributed.jax_parallel_state.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -86,7 +86,7 @@ def mock_vllm_parallel_init():
     that fails unless a JAX PP group already exists. The result then depends
     on which tests ran before this file.
     """
-    target = 'tpu_inference.worker.tpu_worker'
+    target = 'vllm_jax.worker.tpu_worker'
     with patch(f'{target}.init_distributed_environment') as mock_init_dist, \
          patch(f'{target}.ensure_model_parallel_initialized') as mock_ensure_mp:
         yield mock_init_dist, mock_ensure_mp
@@ -106,8 +106,8 @@ class TestPPConfig:
         assert pp_config.default_tpu_chips_per_process_bounds == "1,1,1"
         assert pp_config.default_tpu_visible_chips == "0"
 
-    @patch('tpu_inference.tpu_info.get_ordered_chip_ids', return_value=[])
-    @patch('tpu_inference.tpu_info.get_num_cores_per_chip')
+    @patch('vllm_jax.tpu_info.get_ordered_chip_ids', return_value=[])
+    @patch('vllm_jax.tpu_info.get_num_cores_per_chip')
     def test_pp_config_with_pp(self, mock_get_cores, mock_ordered_chips,
                                mock_vllm_config):
         """Tests PPConfig initialization when pipeline parallelism is enabled."""
@@ -134,8 +134,8 @@ class TestPPConfig:
         assert pp_config_rank1.default_tpu_chips_per_process_bounds == "1,2,1"
         assert pp_config_rank1.default_tpu_visible_chips == "2,3"
 
-    @patch('tpu_inference.tpu_info.get_ordered_chip_ids', return_value=[])
-    @patch('tpu_inference.tpu_info.get_num_cores_per_chip')
+    @patch('vllm_jax.tpu_info.get_ordered_chip_ids', return_value=[])
+    @patch('vllm_jax.tpu_info.get_num_cores_per_chip')
     def test_pp_config_single_core_per_chip(self, mock_get_cores,
                                             mock_ordered_chips,
                                             mock_vllm_config):
@@ -154,9 +154,9 @@ class TestPPConfig:
         assert pp_config.default_tpu_chips_per_process_bounds == "1,1,1"
         assert pp_config.default_tpu_visible_chips == "2"
 
-    @patch('tpu_inference.tpu_info.get_ordered_chip_ids',
+    @patch('vllm_jax.tpu_info.get_ordered_chip_ids',
            return_value=[1, 2, 6, 3, 4, 0, 7, 5])
-    @patch('tpu_inference.tpu_info.get_num_cores_per_chip', return_value=1)
+    @patch('vllm_jax.tpu_info.get_num_cores_per_chip', return_value=1)
     def test_pp_config_four_chips_per_stage_tray_ordered(
             self, mock_get_cores, mock_ordered_chips, mock_vllm_config):
         """Tests PPConfig selects tray-ordered chips and 2,2,1 bounds for 4 chips."""
@@ -178,8 +178,8 @@ class TestPPConfig:
         assert stage1.default_tpu_chips_per_process_bounds == "2,2,1"
         assert stage1.default_tpu_visible_chips == "4,0,7,5"
 
-    @patch('tpu_inference.tpu_info.get_ordered_chip_ids', return_value=[])
-    @patch('tpu_inference.tpu_info.get_num_cores_per_chip')
+    @patch('vllm_jax.tpu_info.get_ordered_chip_ids', return_value=[])
+    @patch('vllm_jax.tpu_info.get_num_cores_per_chip')
     @patch.dict('os.environ', {"TPU_MULTIHOST_BACKEND": "ray"})
     def test_pp_config_with_ray(self, mock_get_cores, mock_ordered_chips,
                                 mock_vllm_config):
@@ -201,10 +201,10 @@ class TestPPConfig:
 class TestTPUWorker:
     """Test suite for the TPUWorker class."""
 
-    @patch('tpu_inference.tpu_info.get_ordered_chip_ids',
+    @patch('vllm_jax.tpu_info.get_ordered_chip_ids',
            return_value=[1, 2, 6, 3, 4, 0, 7, 5])
-    @patch('tpu_inference.tpu_info.get_num_chips', return_value=8)
-    @patch('tpu_inference.tpu_info.get_num_cores_per_chip', return_value=1)
+    @patch('vllm_jax.tpu_info.get_num_chips', return_value=8)
+    @patch('vllm_jax.tpu_info.get_num_cores_per_chip', return_value=1)
     def test_setup_dp_chip_isolation_tray_ordered(self, mock_get_cores,
                                                   mock_get_chips,
                                                   mock_ordered_chips,
@@ -225,15 +225,15 @@ class TestTPUWorker:
             assert os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] == "2,2,1"
             assert os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "true"
 
-    @patch('tpu_inference.worker.tpu_worker.jax_parallel_state')
-    @patch('tpu_inference.worker.tpu_worker.ensure_model_parallel_initialized')
-    @patch('tpu_inference.worker.tpu_worker.init_distributed_environment')
-    @patch('tpu_inference.worker.tpu_worker.TPUModelRunner')
-    @patch('tpu_inference.worker.tpu_worker.utils')
-    @patch('tpu_inference.worker.tpu_worker.jax')
-    @patch('tpu_inference.tpu_info.get_ordered_chip_ids',
+    @patch('vllm_jax.worker.tpu_worker.jax_parallel_state')
+    @patch('vllm_jax.worker.tpu_worker.ensure_model_parallel_initialized')
+    @patch('vllm_jax.worker.tpu_worker.init_distributed_environment')
+    @patch('vllm_jax.worker.tpu_worker.TPUModelRunner')
+    @patch('vllm_jax.worker.tpu_worker.utils')
+    @patch('vllm_jax.worker.tpu_worker.jax')
+    @patch('vllm_jax.tpu_info.get_ordered_chip_ids',
            return_value=[1, 2, 6, 3, 4, 0, 7, 5])
-    @patch('tpu_inference.tpu_info.get_num_cores_per_chip', return_value=1)
+    @patch('vllm_jax.tpu_info.get_num_cores_per_chip', return_value=1)
     def test_init_device_pp_sets_allow_multiple_libtpu_load(
             self, mock_get_cores, mock_ordered_chips, mock_jax, mock_utils,
             mock_runner_cls, mock_init_dist, mock_ensure_mp,
@@ -308,8 +308,7 @@ class TestTPUWorker:
         mock_vllm_config.profiler_config.profiler = "torch"
         mock_vllm_config.profiler_config.torch_profiler_dir = (
             "gs://my-bucket/profiles")
-        with patch(
-                "tpu_inference.worker.tpu_worker.os.makedirs") as mock_mkdirs:
+        with patch("vllm_jax.worker.tpu_worker.os.makedirs") as mock_mkdirs:
             worker = TPUWorker(
                 vllm_config=mock_vllm_config,
                 local_rank=0,
@@ -319,8 +318,8 @@ class TestTPUWorker:
             assert worker.profile_dir == "gs://my-bucket/profiles"
             mock_mkdirs.assert_not_called()
 
-    @patch("tpu_inference.worker.tpu_worker.os.makedirs")
-    @patch("tpu_inference.tpu_info.get_num_cores_per_chip", return_value=2)
+    @patch("vllm_jax.worker.tpu_worker.os.makedirs")
+    @patch("vllm_jax.tpu_info.get_num_cores_per_chip", return_value=2)
     def test_init_pp_with_gcs_path_skips_makedirs(self, mock_get_cores,
                                                   mock_mkdirs,
                                                   mock_vllm_config):
@@ -339,8 +338,8 @@ class TestTPUWorker:
             "gs://my-bucket/profiles/pprank_0_ppworldsize_2")
         mock_mkdirs.assert_not_called()
 
-    @patch("tpu_inference.worker.tpu_worker.os.makedirs")
-    @patch("tpu_inference.tpu_info.get_num_cores_per_chip", return_value=2)
+    @patch("vllm_jax.worker.tpu_worker.os.makedirs")
+    @patch("vllm_jax.tpu_info.get_num_cores_per_chip", return_value=2)
     def test_init_pp_with_local_path_calls_makedirs(self, mock_get_cores,
                                                     mock_mkdirs,
                                                     mock_vllm_config):
@@ -358,7 +357,7 @@ class TestTPUWorker:
         mock_mkdirs.assert_called_once_with(
             "/tmp/profiles/pprank_0_ppworldsize_2", exist_ok=True)
 
-    @patch("tpu_inference.worker.tpu_worker.jax")
+    @patch("vllm_jax.worker.tpu_worker.jax")
     @patch.dict("os.environ", {"PYTHON_TRACER_LEVEL": "1"}, clear=True)
     def test_profile_start_with_gcs_path(self, mock_jax, mock_vllm_config):
         """Tests that a GCS path is passed directly to jax.profiler.start_trace."""
@@ -390,10 +389,10 @@ class TestTPUWorker:
         assert worker.cache_config.num_gpu_blocks == 2048
         assert worker.cache_config.num_cpu_blocks == 1024
 
-    @patch('tpu_inference.worker.tpu_worker.TPUModelRunner')
-    @patch('tpu_inference.worker.tpu_worker.utils')
-    @patch('tpu_inference.worker.tpu_worker.jax')
-    @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
+    @patch('vllm_jax.worker.tpu_worker.TPUModelRunner')
+    @patch('vllm_jax.worker.tpu_worker.utils')
+    @patch('vllm_jax.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_init_device_with_provided_devices(
             self, mock_ensure_kv_transfer_initialized, mock_jax, mock_utils,
             mock_runner_cls, mock_vllm_config, mock_get_pp_group,
@@ -417,10 +416,10 @@ class TestTPUWorker:
                                                 expected_is_last_rank)
         assert isinstance(worker.model_runner, MagicMock)
 
-    @patch('tpu_inference.worker.tpu_worker.TPUModelRunner')
-    @patch('tpu_inference.worker.tpu_worker.utils')
-    @patch('tpu_inference.worker.tpu_worker.jax')
-    @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
+    @patch('vllm_jax.worker.tpu_worker.TPUModelRunner')
+    @patch('vllm_jax.worker.tpu_worker.utils')
+    @patch('vllm_jax.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_init_device_autodetects_devices(
             self, mock_ensure_kv_transfer_initialized, mock_jax, mock_utils,
             mock_runner_cls, mock_vllm_config, mock_vllm_parallel_init):
@@ -448,7 +447,7 @@ class TestTPUWorker:
                                                 expected_is_first_rank,
                                                 expected_is_last_rank)
 
-    @patch('tpu_inference.worker.tpu_worker.utils')
+    @patch('vllm_jax.worker.tpu_worker.utils')
     def test_determine_available_memory(self, mock_utils, mock_vllm_config):
         """Tests the available HBM memory calculation."""
         # Setup mock return for hbm_usage_bytes: [(used_bytes, limit_bytes), ...]
@@ -472,7 +471,7 @@ class TestTPUWorker:
         expected_mem = 1500 * 1024**3
         assert available_mem == expected_mem
 
-    @patch('tpu_inference.worker.tpu_worker.utils')
+    @patch('vllm_jax.worker.tpu_worker.utils')
     def test_determine_available_memory_none_utilization(
             self, mock_utils, mock_vllm_config):
         """Tests available HBM memory calculation when gpu_memory_utilization is None (vLLM >= 0.33.0)."""
@@ -500,7 +499,7 @@ class TestTPUWorker:
     # --- Core Logic Tests ---
     #
 
-    @patch('tpu_inference.worker.tpu_worker.TPUModelRunner')
+    @patch('vllm_jax.worker.tpu_worker.TPUModelRunner')
     def test_execute_model(self, mock_runner_cls, mock_vllm_config):
         """Tests that the driver worker executes the model and returns the concrete vLLM output."""
         worker = TPUWorker(vllm_config=mock_vllm_config,
@@ -523,7 +522,7 @@ class TestTPUWorker:
         # Assert the final result is the concrete model output
         assert result == mock_model_output
 
-    @patch('tpu_inference.worker.tpu_worker.TPUModelRunner')
+    @patch('vllm_jax.worker.tpu_worker.TPUModelRunner')
     def test_execute_model_non_driver_returns_none(self, mock_runner_cls,
                                                    mock_vllm_config):
         """Tests that a non-driver worker executes the model but returns None."""
@@ -572,7 +571,7 @@ class TestTPUWorker:
         worker.profile_dir = profile_dir
         return worker
 
-    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.jax')
     @patch.dict('os.environ', {"PYTHON_TRACER_LEVEL": "1"}, clear=True)
     def test_profile_start(self, mock_jax, mock_vllm_config):
         """Tests starting the JAX profiler."""
@@ -586,7 +585,7 @@ class TestTPUWorker:
         # Verify options from env var were used
         assert kwargs['profiler_options'].python_tracer_level == 1
 
-    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.jax')
     def test_profile_with_prefix_options(self, mock_jax, mock_vllm_config):
         """Tests that profile_prefix options are correctly parsed and applied."""
         worker = self._create_worker(mock_vllm_config)
@@ -607,7 +606,7 @@ class TestTPUWorker:
             "enable_hlo_proto": False,
         }
 
-    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.jax')
     def test_profile_with_prefix_complex_options(self, mock_jax,
                                                  mock_vllm_config):
         """Tests that advanced options with commas (sub-lists) and colons are correctly parsed."""
@@ -629,7 +628,7 @@ class TestTPUWorker:
             "tpu_cpu_perf_counter_configs": "101:3:cpu_event",
         }
 
-    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.jax')
     def test_profile_with_prefix_options_invalid(self, mock_jax,
                                                  mock_vllm_config):
         """Tests that invalid options (e.g. containing special characters) throw ValueError."""
@@ -640,7 +639,7 @@ class TestTPUWorker:
                            match="Invalid characters in option value"):
             worker.profile(is_start=True, profile_prefix=prefix)
 
-    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.jax')
     def test_profile_with_prefix_options_malformed(self, mock_jax,
                                                    mock_vllm_config):
         """Tests that malformed options (without colons) throw ValueError."""
@@ -650,7 +649,7 @@ class TestTPUWorker:
         with pytest.raises(ValueError, match="Expected 'key:value' format"):
             worker.profile(is_start=True, profile_prefix=prefix)
 
-    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.jax')
     def test_profile_with_prefix_options_non_ascii(self, mock_jax,
                                                    mock_vllm_config):
         """Tests that profile_prefix containing non-ascii characters throws ValueError."""
@@ -662,7 +661,7 @@ class TestTPUWorker:
                 match="profile_prefix contains non-ASCII characters"):
             worker.profile(is_start=True, profile_prefix=prefix)
 
-    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.jax')
     def test_profile_with_prefix_options_empty_parts(self, mock_jax,
                                                      mock_vllm_config):
         """Tests that empty parts and extra semicolons are ignored gracefully."""
@@ -681,7 +680,7 @@ class TestTPUWorker:
             "tpu_power_trace_level": 2,
         }
 
-    @patch('tpu_inference.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.jax')
     def test_profile_stop(self, mock_jax, mock_vllm_config):
         """Tests stopping the JAX profiler."""
         worker = self._create_worker(mock_vllm_config)
@@ -720,7 +719,7 @@ class TestTPUWorker:
         mock_runner_method = getattr(worker.model_runner, runner_method_name)
         mock_runner_method.assert_called_once_with(*method_args)
 
-    @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
+    @patch('vllm_jax.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_initialize_from_config(self, mock_ensure_kv_transfer_initialized,
                                     mock_vllm_config):
         """Tests the special case pass-through for initialize_from_config."""
@@ -737,7 +736,7 @@ class TestTPUWorker:
         worker.model_runner.initialize_kv_cache.assert_called_once_with(
             mock_input_config, 0)
 
-    @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
+    @patch('vllm_jax.worker.tpu_worker.ensure_kv_transfer_initialized')
     def test_initialize_from_config_kv_cache_config(
             self, mock_ensure_kv_transfer_initialized, mock_vllm_config):
         """Tests the special case pass-through for initialize_from_config."""
@@ -781,15 +780,15 @@ class TestTPUWorker:
 
         worker.model_runner.get_supported_tasks.assert_called_once()
 
-    @patch('tpu_inference.worker.tpu_worker.TPUModelRunner')
-    @patch('tpu_inference.worker.tpu_worker.utils')
-    @patch('tpu_inference.worker.tpu_worker.jax')
-    @patch('tpu_inference.worker.tpu_worker.ensure_kv_transfer_initialized')
+    @patch('vllm_jax.worker.tpu_worker.TPUModelRunner')
+    @patch('vllm_jax.worker.tpu_worker.utils')
+    @patch('vllm_jax.worker.tpu_worker.jax')
+    @patch('vllm_jax.worker.tpu_worker.ensure_kv_transfer_initialized')
     @patch.dict('os.environ', {
         "TPU_MULTIHOST_BACKEND": "ray",
         "TPU_PROCESS_PORT": "9999"
     })
-    @patch('tpu_inference.worker.tpu_worker.jax_parallel_state')
+    @patch('vllm_jax.worker.tpu_worker.jax_parallel_state')
     def test_init_device_with_ray(self, mock_ensure_kv_transfer_initialized,
                                   mock_jax_parallel_state, mock_jax,
                                   mock_utils, mock_runner_cls,
@@ -858,7 +857,7 @@ class TestTPUWorker:
         """Tests RaidenWorkerSync auto_h2d=False binding, metadata, and deferred h2d."""
         from types import SimpleNamespace
 
-        from tpu_inference.rl import raiden_worker_sync
+        from vllm_jax.rl import raiden_worker_sync
 
         worker = self._weight_update_worker(mock_vllm_config)
         fake_mesh = SimpleNamespace(
@@ -921,7 +920,7 @@ class TestTPUWorker:
                 raiden_worker_sync.jax, "block_until_ready"), patch.object(
                     raiden_worker_sync.envs, "RAIDEN_H2D_SETTLE",
                     False), patch(
-                        "tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
+                        "vllm_jax.worker.tpu_worker.envs.VERIFY_WEIGHTS",
                         False):
             md = worker.bind_raiden_sync(
                 worker_index=2,
@@ -946,7 +945,7 @@ class TestTPUWorker:
         """Tests that bind_raiden_sync falls back to worker rank when worker_index is 0."""
         worker = self._weight_update_worker(mock_vllm_config)
         worker.rank = 3
-        with patch("tpu_inference.rl.raiden_worker_sync.RaidenWorkerSync"
+        with patch("vllm_jax.rl.raiden_worker_sync.RaidenWorkerSync"
                    ) as mock_sync_cls:
             mock_sync = MagicMock()
             mock_sync_cls.return_value = mock_sync
@@ -978,7 +977,7 @@ class TestTPUWorker:
             self, mock_vllm_config):
         from types import SimpleNamespace
 
-        from tpu_inference.rl import raiden_worker_sync
+        from vllm_jax.rl import raiden_worker_sync
 
         worker = self._weight_update_worker(mock_vllm_config)
 
@@ -1180,7 +1179,7 @@ class TestTPUWorker:
         }
         worker.get_weights_state = MagicMock(return_value=state)
 
-        with patch("tpu_inference.rl.raiden_worker_sync.RaidenWorkerSync"
+        with patch("vllm_jax.rl.raiden_worker_sync.RaidenWorkerSync"
                    ) as mock_sync_cls:
             mesh_shapes = worker.get_weight_mesh_shapes()
             mock_sync_cls.assert_not_called()
@@ -1224,16 +1223,14 @@ class TestTPUWorker:
         fake_sync.checksums.return_value = raw_checksums
         worker._raiden_rl_weight_sync = fake_sync
 
-        with patch("tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
-                   False):
+        with patch("vllm_jax.worker.tpu_worker.envs.VERIFY_WEIGHTS", False):
             res = worker.raiden_h2d(uuid=7)
         fake_sync.h2d.assert_called_once_with(uuid=7)
         assert res == {
             "__raiden_metrics__": fake_sync.round_metrics.return_value
         }
 
-        with patch("tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
-                   True):
+        with patch("vllm_jax.worker.tpu_worker.envs.VERIFY_WEIGHTS", True):
             res_verify = worker.raiden_h2d(uuid=8)
         assert res_verify["__grand_total__"] == 42.0
         assert res_verify[
@@ -1243,8 +1240,7 @@ class TestTPUWorker:
 
         # Empty metrics omits "__raiden_metrics__".
         fake_sync.round_metrics.return_value = {}
-        with patch("tpu_inference.worker.tpu_worker.envs.VERIFY_WEIGHTS",
-                   False):
+        with patch("vllm_jax.worker.tpu_worker.envs.VERIFY_WEIGHTS", False):
             assert worker.raiden_h2d(uuid=9) == {}
 
     def test_get_mamba_num_blocks_excludes_spec_scratch_in_align_mode(
@@ -1253,9 +1249,8 @@ class TestTPUWorker:
         (excluding runner-owned speculative verify-window scratch slots)."""
         from types import SimpleNamespace
 
-        from tpu_inference.core.mamba_prefix_caching import \
-            set_mamba_prefix_caching
-        from tpu_inference.runner.kv_cache_manager import KVCacheManager
+        from vllm_jax.core.mamba_prefix_caching import set_mamba_prefix_caching
+        from vllm_jax.runner.kv_cache_manager import KVCacheManager
 
         worker = TPUWorker(vllm_config=mock_vllm_config,
                            local_rank=0,

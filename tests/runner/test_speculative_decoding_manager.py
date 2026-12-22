@@ -22,11 +22,10 @@ from vllm.config import (CacheConfig, ModelConfig, ParallelConfig,
 from vllm.sampling_params import SamplingType
 from vllm.v1.outputs import DraftTokenIds
 
-from tpu_inference.runner.input_batch import CachedRequestState, InputBatch
-from tpu_inference.runner.speculative_decoding_manager import \
-    SpecDecodeMetadata
-from tpu_inference.runner.tpu_runner import TPUModelRunner
-from tpu_inference.spec_decode.jax.eagle3 import Eagle3Proposer
+from vllm_jax.runner.input_batch import CachedRequestState, InputBatch
+from vllm_jax.runner.speculative_decoding_manager import SpecDecodeMetadata
+from vllm_jax.runner.tpu_runner import TPUModelRunner
+from vllm_jax.spec_decode.jax.eagle3 import Eagle3Proposer
 
 
 class TestSpeculativeDecodingManager:
@@ -42,8 +41,8 @@ class TestSpeculativeDecodingManager:
         with patch('jax.devices', return_value=self.mock_devices), \
              patch('jax.make_mesh', return_value=self.mock_mesh), \
              patch('jax.random.key', return_value=self.mock_rng_key), \
-             patch('tpu_inference.runner.tpu_runner.get_model', return_value=MagicMock()), \
-             patch('tpu_inference.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh):
+             patch('vllm_jax.runner.tpu_runner.get_model', return_value=MagicMock()), \
+             patch('vllm_jax.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh):
 
             model_config = ModelConfig(tokenizer_mode="auto",
                                        trust_remote_code=False,
@@ -286,9 +285,8 @@ class TestSpeculativeDecodingManager:
         req_ids_dp = {0: [str(i) for i in range(num_reqs)]}
 
         # Act
-        with patch(
-                "tpu_inference.runner.speculative_decoding_manager.device_array",
-                side_effect=self.mock_device_array):
+        with patch("vllm_jax.runner.speculative_decoding_manager.device_array",
+                   side_effect=self.mock_device_array):
             metadata = self.runner.speculative_decoding_manager.get_spec_decode_metadata(
                 num_draft_tokens_dp=num_draft_tokens_padded,
                 dp_size=1,
@@ -383,9 +381,8 @@ class TestSpeculativeDecodingManager:
         hidden_states = MagicMock()
 
         # 2. ===== Act =====
-        with patch(
-                "tpu_inference.runner.speculative_decoding_manager.device_array",
-                side_effect=lambda mesh, x, **kwargs: x):
+        with patch("vllm_jax.runner.speculative_decoding_manager.device_array",
+                   side_effect=lambda mesh, x, **kwargs: x):
             result = self.runner.speculative_decoding_manager.propose_eagle3_draft_token_ids(
                 spec_decode_metadata,
                 last_sampled_token_id,
@@ -407,7 +404,7 @@ class TestSpeculativeDecodingManager:
     def test_propose_dflash_draft_token_ids(self):
         """Tests the logic for proposing DFlash draft tokens."""
         # 1. ===== Setup =====
-        from tpu_inference.spec_decode.jax.dflash import DFlashProposer
+        from vllm_jax.spec_decode.jax.dflash import DFlashProposer
         self.runner.drafter = MagicMock(spec=DFlashProposer)
         self.runner.speculative_config.method = "dflash"
 
@@ -453,9 +450,8 @@ class TestSpeculativeDecodingManager:
         hidden_states = MagicMock()
 
         # 2. ===== Act =====
-        with patch(
-                "tpu_inference.runner.speculative_decoding_manager.device_array",
-                side_effect=lambda mesh, x, **kwargs: x):
+        with patch("vllm_jax.runner.speculative_decoding_manager.device_array",
+                   side_effect=lambda mesh, x, **kwargs: x):
             result = self.runner.speculative_decoding_manager.propose_dflash_draft_token_ids(
                 spec_decode_metadata,
                 last_sampled_token_id,
@@ -492,7 +488,7 @@ class TestSpeculativeDecodingManager:
         self.runner.mesh = self.mock_mesh
         self.runner.kv_caches = MagicMock()
 
-        from tpu_inference.layers.common.attention_metadata import (
+        from vllm_jax.layers.common.attention_metadata import (
             AttentionMetadata, MambaMetadata)
 
         mamba_meta = MagicMock(name="mamba_meta")
@@ -529,9 +525,8 @@ class TestSpeculativeDecodingManager:
         pre_norm_hidden = MagicMock(name="pre_norm_hidden")
         post_norm_hidden = MagicMock(name="post_norm_hidden")
 
-        with patch(
-                "tpu_inference.runner.speculative_decoding_manager.device_array",
-                side_effect=lambda mesh, x, **kwargs: x):
+        with patch("vllm_jax.runner.speculative_decoding_manager.device_array",
+                   side_effect=lambda mesh, x, **kwargs: x):
             self.runner.speculative_decoding_manager.propose_eagle3_draft_token_ids(
                 spec_decode_metadata=spec_decode_metadata,
                 last_sampled_token_id=MagicMock(),
@@ -555,9 +550,8 @@ class TestSpeculativeDecodingManager:
 
         # When aux_hidden_states is empty, fall back to (hidden_states,).
         self.runner.drafter.prepare_inputs.reset_mock()
-        with patch(
-                "tpu_inference.runner.speculative_decoding_manager.device_array",
-                side_effect=lambda mesh, x, **kwargs: x):
+        with patch("vllm_jax.runner.speculative_decoding_manager.device_array",
+                   side_effect=lambda mesh, x, **kwargs: x):
             self.runner.speculative_decoding_manager.propose_eagle3_draft_token_ids(
                 spec_decode_metadata=spec_decode_metadata,
                 last_sampled_token_id=MagicMock(),

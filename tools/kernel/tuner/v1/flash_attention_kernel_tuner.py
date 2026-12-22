@@ -24,11 +24,10 @@ from tools.kernel.tuner.v1.common.kernel_tuner_base import (KernelTunerBase,
                                                             TunerConfig,
                                                             TuningCase,
                                                             TuningStatus)
-from tpu_inference.kernels.flash_attention.kernel import (BlockSizes,
-                                                          SegmentIds,
-                                                          flash_attention)
-from tpu_inference.kernels.flash_attention.tuned_params import (TunableParams,
-                                                                TuningKey)
+from vllm_jax.kernels.flash_attention.kernel import (BlockSizes, SegmentIds,
+                                                     flash_attention)
+from vllm_jax.kernels.flash_attention.tuned_params import (TunableParams,
+                                                           TuningKey)
 
 logger = logging.getLogger(__name__)
 

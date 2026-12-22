@@ -30,12 +30,12 @@ from jax.sharding import PartitionSpec as P
 
 from tests.layers.common.test_moe_hierarchical_dispatch import (
     _make_mesh, _mesh_id, requires_8_devices)
-from tpu_inference.layers.common import fused_ep_moe_v2, moe
-from tpu_inference.layers.common.moe import MoEBackend, moe_apply
-from tpu_inference.layers.common.process_weights.moe_weights import (
+from vllm_jax.layers.common import fused_ep_moe_v2, moe
+from vllm_jax.layers.common.moe import MoEBackend, moe_apply
+from vllm_jax.layers.common.process_weights.moe_weights import (
     FusedMoEWeights, _get_moe_weight_shardings)
-from tpu_inference.layers.common.sharding import (ShardingAxisName,
-                                                  ShardingAxisNameBase)
+from vllm_jax.layers.common.sharding import (ShardingAxisName,
+                                             ShardingAxisNameBase)
 
 NUM_EXPERTS, HIDDEN, INTER, TOPK = 16, 256, 256, 2
 _SUPPORTED_MESHES = [
@@ -267,10 +267,9 @@ def test_unsupported_reason(case, want):
         w2 = w2[:, :INTER - 128]
     elif case == "experts":
         w1 = w1[:NUM_EXPERTS - 4]
-    with (mock.patch("tpu_inference.envs.FORCE_MOE_RANDOM_ROUTING",
+    with (mock.patch("vllm_jax.envs.FORCE_MOE_RANDOM_ROUTING",
                      case == "random_routing"),
-          mock.patch("tpu_inference.envs.MOE_APPROX_TOPK",
-                     case == "approx_topk")):
+          mock.patch("vllm_jax.envs.MOE_APPROX_TOPK", case == "approx_topk")):
         reason = fused_ep_moe_v2.unsupported_reason(
             mesh, w1, w2, s1, s2,
             "swigluoai" if case == "activation" else "silu",

@@ -20,10 +20,10 @@ import pytest
 import torch
 from jax.sharding import Mesh
 
-from tpu_inference.core.mamba_prefix_caching import set_mamba_prefix_caching
-from tpu_inference.layers.vllm.custom_ops.gdn_attention_op import \
+from vllm_jax.core.mamba_prefix_caching import set_mamba_prefix_caching
+from vllm_jax.layers.vllm.custom_ops.gdn_attention_op import \
     VllmGatedDeltaNetAttention
-from tpu_inference.models.vllm.vllm_model_wrapper_context import \
+from vllm_jax.models.vllm.vllm_model_wrapper_context import \
     set_vllm_model_wrapper_context
 
 
@@ -39,7 +39,7 @@ def mesh():
 class TestVllmGatedDeltaNetAttention:
 
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.gdn_attention_core_tpu"
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.gdn_attention_core_tpu"
     )
     def test_forward_cuda_lora(self, mock_gdn_attention_core_tpu, mesh):
         attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
@@ -101,7 +101,7 @@ class TestVllmGatedDeltaNetAttention:
         assert torch.all(output[num_tokens:] == 0)
 
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.gdn_attention_core_tpu"
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.gdn_attention_core_tpu"
     )
     def test_forward_cuda_non_lora_no_gqa(self, mock_gdn_attention_core_tpu,
                                           mesh):
@@ -166,7 +166,7 @@ class TestVllmGatedDeltaNetAttention:
         assert torch.all(output[num_tokens:] == 0)
 
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.gdn_attention_core_tpu"
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.gdn_attention_core_tpu"
     )
     def test_forward_cuda_non_lora_gqa(self, mock_gdn_attention_core_tpu,
                                        mesh):
@@ -238,25 +238,23 @@ class TestVllmGatedDeltaNetAttention:
         assert torch.all(output[num_tokens:] == 0)
 
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.torch_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.torch_view",
         side_effect=lambda t: torch.as_tensor(np.array(t)),
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.jax_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.jax_view",
         side_effect=lambda t: jax.numpy.array(t.detach().cpu().numpy())
         if isinstance(t, torch.Tensor) else t,
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.get_forward_context"
-    )
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.get_forward_context")
     def test_gdn_attention_core_tpu_align_mode(self, mock_get_fc, mock_run_jax,
                                                mock_jax_v, mock_torch_v, mesh):
-        from tpu_inference.layers.common.attention_metadata import \
-            AttentionMetadata
-        from tpu_inference.layers.vllm.custom_ops.gdn_attention_op import \
+        from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+        from vllm_jax.layers.vllm.custom_ops.gdn_attention_op import \
             gdn_attention_core_tpu
 
         layer_name = "test_layer"
@@ -351,26 +349,25 @@ class TestVllmGatedDeltaNetAttention:
                                       [10, 20])
 
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.torch_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.torch_view",
         side_effect=lambda t: torch.as_tensor(np.array(t)),
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.jax_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.jax_view",
         side_effect=lambda t: jax.numpy.array(t.detach().cpu().numpy())
         if isinstance(t, torch.Tensor) else t,
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.get_forward_context"
-    )
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.get_forward_context")
     def test_gdn_attention_core_tpu_non_align_mode(self, mock_get_fc,
                                                    mock_run_jax, mock_jax_v,
                                                    mock_torch_v, mesh):
-        from tpu_inference.layers.common.attention_metadata import (
+        from vllm_jax.layers.common.attention_metadata import (
             AttentionMetadata, MambaMetadata)
-        from tpu_inference.layers.vllm.custom_ops.gdn_attention_op import \
+        from vllm_jax.layers.vllm.custom_ops.gdn_attention_op import \
             gdn_attention_core_tpu
 
         layer_name = "test_layer"
@@ -460,25 +457,24 @@ class TestVllmGatedDeltaNetAttention:
         assert "num_spec_tokens" not in call_kwargs
 
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.torch_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.torch_view",
         side_effect=lambda x: torch.from_numpy(np.array(x)),
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.jax_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.jax_view",
         side_effect=lambda x: jax.numpy.array(x.detach().numpy())
         if isinstance(x, torch.Tensor) else x,
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.get_forward_context"
-    )
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.get_forward_context")
     def test_gdn_attention_core_tpu_spec_decode_forwards_read_offsets(
             self, mock_get_fc, mock_run_jax, mock_jax_v, mock_torch_v, mesh):
-        from tpu_inference.layers.common.attention_metadata import (
+        from vllm_jax.layers.common.attention_metadata import (
             AttentionMetadata, MambaMetadata)
-        from tpu_inference.layers.vllm.custom_ops.gdn_attention_op import \
+        from vllm_jax.layers.vllm.custom_ops.gdn_attention_op import \
             gdn_attention_core_tpu
 
         layer_name = "test_layer"
@@ -560,29 +556,28 @@ class TestVllmGatedDeltaNetAttention:
         assert call_kwargs["num_spec_tokens"] == 3
 
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.torch_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.torch_view",
         side_effect=lambda t: torch.as_tensor(np.array(t)),
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.jax_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.jax_view",
         side_effect=lambda t: jax.numpy.array(t.detach().cpu().numpy())
         if isinstance(t, torch.Tensor) else t,
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.get_forward_context"
-    )
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.get_forward_context")
     def test_gdn_attention_core_tpu_align_mode_with_spec_decode(
             self, mock_get_fc, mock_run_jax, mock_jax_v, mock_torch_v, mesh):
         """Align mode + spec decode checkpoints verify windows into scratch
         slots and copies block-boundary states into the scheduler's mamba
         blocks after the kernel runs."""
-        from tpu_inference.layers.common.attention_metadata import (
+        from vllm_jax.layers.common.attention_metadata import (
             MAMBA_READ_OFFSET_FROM_BLOCK_TABLE, AttentionMetadata,
             MambaMetadata)
-        from tpu_inference.layers.vllm.custom_ops.gdn_attention_op import \
+        from vllm_jax.layers.vllm.custom_ops.gdn_attention_op import \
             gdn_attention_core_tpu
 
         layer_name = "test_layer"
@@ -678,27 +673,26 @@ class TestVllmGatedDeltaNetAttention:
         assert np.all(np.asarray(updated_rec[5:7]) == 0.0)
 
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.torch_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.torch_view",
         side_effect=lambda t: torch.as_tensor(np.array(t)),
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.jax_view",
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.jax_view",
         side_effect=lambda t: jax.numpy.array(t.detach().cpu().numpy())
         if isinstance(t, torch.Tensor) else t,
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.run_jax_gdn_attention"
     )
     @patch(
-        "tpu_inference.layers.vllm.custom_ops.gdn_attention_op.get_forward_context"
-    )
+        "vllm_jax.layers.vllm.custom_ops.gdn_attention_op.get_forward_context")
     def test_gdn_attention_core_tpu_align_spec_padded_conv_state_boundary_copy(
             self, mock_get_fc, mock_run_jax, mock_jax_v, mock_torch_v, mesh):
         """When conv_state has padded width (state_len > kernel_size - 1),
         boundary copy runs after re-concatenating the trailing slice."""
-        from tpu_inference.layers.common.attention_metadata import (
+        from vllm_jax.layers.common.attention_metadata import (
             AttentionMetadata, MambaMetadata)
-        from tpu_inference.layers.vllm.custom_ops.gdn_attention_op import \
+        from vllm_jax.layers.vllm.custom_ops.gdn_attention_op import \
             gdn_attention_core_tpu
 
         layer_name = "test_layer"

@@ -39,14 +39,13 @@ from vllm.model_executor.model_loader import get_model as vllm_get_model
 from vllm.scalar_type import scalar_types
 
 from tests.layers.common import utils as test_utils
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.vllm.interface.moe import FusedMoEFactory
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
-from tpu_inference.layers.vllm.quantization.awq import (VllmAWQConfig,
-                                                        VllmAWQLinearMethod,
-                                                        VllmAWQMoEMethod)
-from tpu_inference.layers.vllm.quantization.configs import \
-    VllmQuantLinearConfig
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.vllm.interface.moe import FusedMoEFactory
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.layers.vllm.quantization.awq import (VllmAWQConfig,
+                                                   VllmAWQLinearMethod,
+                                                   VllmAWQMoEMethod)
+from vllm_jax.layers.vllm.quantization.configs import VllmQuantLinearConfig
 
 P = PartitionSpec
 MODELS = ["Qwen/Qwen2.5-1.5B-Instruct-AWQ"]
@@ -194,7 +193,7 @@ def initialize_and_return_layer_weights(layer: torch.nn.Module):
 
 @pytest.fixture(autouse=True)
 def mock_get_pp_group():
-    with patch("tpu_inference.distributed.jax_parallel_state.get_pp_group",
+    with patch("vllm_jax.distributed.jax_parallel_state.get_pp_group",
                return_value=MagicMock(is_first_rank=True,
                                       is_last_rank=True,
                                       rank_in_group=0,
@@ -341,7 +340,7 @@ def test_column_parallel_linear(model, bias, mesh, enable_sp):
     vllm_config = engine_args.create_engine_config()
     vllm_config.additional_config["enable_sp"] = enable_sp
 
-    # Call tpu_inference code
+    # Call vllm_jax code
     vllm_config.model_config.dtype = torch.bfloat16
     quant_config = get_tpu_quantization_config(vllm_config, mesh)
     with set_current_vllm_config(vllm_config):
@@ -382,7 +381,7 @@ def test_qkv_parallel_linear(model, bias, mesh, enable_sp, fuse_matmuls):
     vllm_config = engine_args.create_engine_config()
     vllm_config.additional_config["enable_sp"] = enable_sp
 
-    # Call tpu_inference code
+    # Call vllm_jax code
     vllm_config.model_config.dtype = torch.bfloat16
     quant_config = get_tpu_quantization_config(vllm_config, mesh)
     with set_current_vllm_config(vllm_config):
@@ -427,7 +426,7 @@ def test_merged_column_parallel_linear(model, bias, mesh, fuse_matmuls,
     vllm_config = engine_args.create_engine_config()
     vllm_config.additional_config["enable_sp"] = enable_sp
 
-    # Call tpu_inference code
+    # Call vllm_jax code
     vllm_config.model_config.dtype = torch.bfloat16
     quant_config = get_tpu_quantization_config(vllm_config, mesh)
     with set_current_vllm_config(vllm_config):

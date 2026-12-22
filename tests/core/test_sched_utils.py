@@ -17,8 +17,7 @@ from unittest import mock
 
 import pytest
 
-from tpu_inference.core.sched.utils import \
-    patch_vllm_scheduler_for_continue_decode
+from vllm_jax.core.sched.utils import patch_vllm_scheduler_for_continue_decode
 
 
 @pytest.fixture(autouse=True)

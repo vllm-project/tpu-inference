@@ -16,8 +16,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tpu_inference.offload.cpu_backend import LocalCPUBackend
-from tpu_inference.offload.utils import CpuChunkId
+from vllm_jax.offload.cpu_backend import LocalCPUBackend
+from vllm_jax.offload.utils import CpuChunkId
 
 
 # Helper to create a mock jax array with a specific size in bytes

@@ -34,12 +34,12 @@ import pytest
 from jax.sharding import AxisType, Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from tpu_inference.layers.common import fused_moe_gmm
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  MESH_AXIS_NAMES_2D,
-                                                  ShardingAxisName,
-                                                  ShardingAxisName2D,
-                                                  ShardingAxisNameBase)
+from vllm_jax.layers.common import fused_moe_gmm
+from vllm_jax.layers.common.sharding import (MESH_AXIS_NAMES,
+                                             MESH_AXIS_NAMES_2D,
+                                             ShardingAxisName,
+                                             ShardingAxisName2D,
+                                             ShardingAxisNameBase)
 
 _NUM_DEVICES = len(jax.devices())
 _HAS_DUAL_CORE_CHIPS = _NUM_DEVICES >= 8 and any(
@@ -381,8 +381,7 @@ def _run_fused_moe(mesh: Mesh,
     jax.clear_caches()
     spy = mock.Mock(wraps=fused_moe_gmm._apply_hierarchical_dispatch_gather)
     try:
-        with (mock.patch("tpu_inference.envs.MOE_HIERARCHICAL_DISPATCH",
-                         enabled),
+        with (mock.patch("vllm_jax.envs.MOE_HIERARCHICAL_DISPATCH", enabled),
               mock.patch.object(fused_moe_gmm,
                                 "_apply_hierarchical_dispatch_gather",
                                 spy), jax.set_mesh(mesh)):
@@ -533,8 +532,7 @@ def _run_fused_moe_fold(mesh: Mesh, fold: bool, hierarchical: bool, **kwargs):
     Returns (output, times the separate routing gather was traced).
     """
     spy = mock.Mock(wraps=fused_moe_gmm.all_gather_topk_indices_and_weights)
-    with (mock.patch("tpu_inference.envs.MOE_FOLD_ROUTING_INTO_DISPATCH",
-                     fold),
+    with (mock.patch("vllm_jax.envs.MOE_FOLD_ROUTING_INTO_DISPATCH", fold),
           mock.patch.object(fused_moe_gmm,
                             "all_gather_topk_indices_and_weights", spy),
           mock.patch.object(fused_moe_gmm,

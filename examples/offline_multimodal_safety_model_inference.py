@@ -22,7 +22,7 @@ from vllm import LLM, EngineArgs
 from vllm.inputs import TokensPrompt
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-from tpu_inference.core import disagg_utils
+from vllm_jax.core import disagg_utils
 
 # --- Image Hosting Configuration ---
 SAFETY_IMAGES_URL = "https://huggingface.co/datasets/jiries/safety-classification-images/resolve/main/safety-images.zip"
@@ -478,6 +478,6 @@ if __name__ == "__main__":
     else:
         from unittest.mock import patch
 
-        from tpu_inference.core.core_tpu import DisaggEngineCoreProc
+        from vllm_jax.core.core_tpu import DisaggEngineCoreProc
         with patch("vllm.v1.engine.core.EngineCoreProc", DisaggEngineCoreProc):
             main(args)

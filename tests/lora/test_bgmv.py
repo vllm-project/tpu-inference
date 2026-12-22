@@ -16,7 +16,7 @@ import jax
 import torch
 import torchax
 
-from tpu_inference.lora.torch_lora_ops import bgmv_torch
+from vllm_jax.lora.torch_lora_ops import bgmv_torch
 
 
 def test_bgmv_torch():

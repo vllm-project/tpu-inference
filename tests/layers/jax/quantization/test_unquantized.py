@@ -22,15 +22,15 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.common.process_weights.moe_weights import \
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.common.process_weights.moe_weights import \
     process_unquantized_moe_weights
-from tpu_inference.layers.common.sharding import ShardingAxisName
-from tpu_inference.layers.jax.linear import (JaxEinsum, JaxLinear,
-                                             JaxMergedColumnParallelLinear)
-from tpu_inference.layers.jax.moe.moe import JaxRoutedExperts
-from tpu_inference.layers.jax.quantization import QuantizeMethodBase
-from tpu_inference.layers.jax.quantization.unquantized import (
+from vllm_jax.layers.common.sharding import ShardingAxisName
+from vllm_jax.layers.jax.linear import (JaxEinsum, JaxLinear,
+                                        JaxMergedColumnParallelLinear)
+from vllm_jax.layers.jax.moe.moe import JaxRoutedExperts
+from vllm_jax.layers.jax.quantization import QuantizeMethodBase
+from vllm_jax.layers.jax.quantization.unquantized import (
     UnquantizedConfig, UnquantizedMergedLinearMethod)
 
 

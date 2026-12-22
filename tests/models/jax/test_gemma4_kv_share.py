@@ -35,8 +35,8 @@ from flax import nnx
 from jax.sharding import Mesh
 from transformers import Gemma4TextConfig
 
-from tpu_inference.models.common.kv_share import compute_kv_share_map
-from tpu_inference.models.jax.gemma4 import Gemma4Model
+from vllm_jax.models.common.kv_share import compute_kv_share_map
+from vllm_jax.models.jax.gemma4 import Gemma4Model
 
 
 @pytest.fixture(scope="module")
@@ -56,9 +56,9 @@ def mock_get_pp_group():
                         is_last_rank=True,
                         rank_in_group=0,
                         world_size=1)
-    with patch("tpu_inference.models.jax.gemma4.get_pp_group",
+    with patch("vllm_jax.models.jax.gemma4.get_pp_group",
                return_value=mock_pp), patch(
-                   "tpu_inference.layers.jax.pp_utils.get_pp_group",
+                   "vllm_jax.layers.jax.pp_utils.get_pp_group",
                    return_value=mock_pp):
         yield
 

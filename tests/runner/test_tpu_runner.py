@@ -27,14 +27,14 @@ from vllm.config.multimodal import BaseDummyOptions
 from vllm.distributed.aux_output_connector.connector import \
     AuxOutputConnectorMetadata
 
-from tpu_inference.core.mamba_prefix_caching import set_mamba_prefix_caching
-from tpu_inference.layers.common.attention_metadata import \
+from vllm_jax.core.mamba_prefix_caching import set_mamba_prefix_caching
+from vllm_jax.layers.common.attention_metadata import \
     MAMBA_READ_OFFSET_FROM_BLOCK_TABLE
-from tpu_inference.models.common.interface import (ModelInterface,
-                                                   MultiModalInterface)
-from tpu_inference.runner import utils as runner_utils
-from tpu_inference.runner.routed_experts import TPUAuxOutputWorker
-from tpu_inference.runner.tpu_runner import TPUModelRunner
+from vllm_jax.models.common.interface import (ModelInterface,
+                                              MultiModalInterface)
+from vllm_jax.runner import utils as runner_utils
+from vllm_jax.runner.routed_experts import TPUAuxOutputWorker
+from vllm_jax.runner.tpu_runner import TPUModelRunner
 
 
 class TestTPUJaxRunner:
@@ -49,8 +49,8 @@ class TestTPUJaxRunner:
         with patch('jax.devices', return_value=self.mock_devices), \
              patch('jax.make_mesh', return_value=self.mock_mesh), \
              patch('jax.random.key', return_value=self.mock_rng_key), \
-             patch('tpu_inference.runner.tpu_runner.get_model', return_value=MagicMock()), \
-             patch('tpu_inference.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh):
+             patch('vllm_jax.runner.tpu_runner.get_model', return_value=MagicMock()), \
+             patch('vllm_jax.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh):
 
             model_config = ModelConfig(tokenizer_mode="auto",
                                        trust_remote_code=False,
@@ -145,7 +145,7 @@ class TestTPUJaxRunner:
                                       np.asarray(dummy_input_ids))
         self.mock_get_input_embed_fn.assert_not_called()
 
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_hybrid_kvcache(self, mock_sampling_metadata):
         # create hybrid kv cache config
         # 20 layers, 10 full attn + 10 sw attn
@@ -209,7 +209,7 @@ class TestTPUJaxRunner:
         self.runner.kv_cache_config = mock_kv_cache_config
         self.runner.use_hybrid_kvcache = True
 
-    @patch('tpu_inference.runner.tpu_runner.continue_decode')
+    @patch('vllm_jax.runner.tpu_runner.continue_decode')
     @patch('jax.device_get')
     def test_execute_continue_decode_with_routed_experts(
             self, mock_device_get, mock_continue_decode):
@@ -308,7 +308,7 @@ class TestTPUJaxRunner:
             None)
 
         # Execute target method
-        from tpu_inference.runner.tpu_runner import TPUModelRunner
+        from vllm_jax.runner.tpu_runner import TPUModelRunner
         TPUModelRunner._execute_continue_decode(runner, scheduler_output)
 
         mock_continue_decode.assert_called_once()
@@ -331,7 +331,7 @@ class TestTPUJaxRunner:
         assert scheduler_output.num_scheduled_tokens["req1"] == 1
         assert scheduler_output.num_scheduled_tokens["req2"] == 1
 
-    @patch('tpu_inference.runner.tpu_runner.continue_decode')
+    @patch('vllm_jax.runner.tpu_runner.continue_decode')
     @patch('jax.device_get')
     def test_execute_continue_decode_standard(self, mock_device_get,
                                               mock_continue_decode):
@@ -439,7 +439,7 @@ class TestTPUJaxRunner:
             None)
 
         # Execute target method
-        from tpu_inference.runner.tpu_runner import TPUModelRunner
+        from vllm_jax.runner.tpu_runner import TPUModelRunner
         TPUModelRunner._execute_continue_decode(runner, scheduler_output)
 
         # 1. Verify step capping logic: max_decode_steps = min(10, 5) = 5.
@@ -494,7 +494,7 @@ class TestTPUJaxRunner:
         assert mock_continue_decode.call_args.kwargs[
             "continue_decode_eos_check_interval"] == 1
 
-    @patch('tpu_inference.runner.tpu_runner.continue_decode')
+    @patch('vllm_jax.runner.tpu_runner.continue_decode')
     @patch('jax.device_get')
     def test_execute_continue_decode_eos_check_interval_config(
             self, mock_device_get, mock_continue_decode):
@@ -565,7 +565,7 @@ class TestTPUJaxRunner:
             None,
         )
 
-        from tpu_inference.runner.tpu_runner import TPUModelRunner
+        from vllm_jax.runner.tpu_runner import TPUModelRunner
         TPUModelRunner._execute_continue_decode(
             runner, MagicMock(num_scheduled_tokens={"req1": 1}))
 
@@ -573,7 +573,7 @@ class TestTPUJaxRunner:
         assert mock_continue_decode.call_args.kwargs[
             "continue_decode_eos_check_interval"] == 5
 
-    @patch('tpu_inference.runner.tpu_runner.continue_decode')
+    @patch('vllm_jax.runner.tpu_runner.continue_decode')
     @patch('jax.device_get')
     def test_execute_continue_decode_sharded(self, mock_device_get,
                                              mock_continue_decode):
@@ -683,7 +683,7 @@ class TestTPUJaxRunner:
             None)
 
         # Execute target method
-        from tpu_inference.runner.tpu_runner import TPUModelRunner
+        from vllm_jax.runner.tpu_runner import TPUModelRunner
         TPUModelRunner._execute_continue_decode(runner, scheduler_output)
 
         # Verify generated tokens are trimmed at EOS and placed in output
@@ -716,7 +716,7 @@ class TestTPUJaxRunner:
         assert req_mock2.output_token_ids == [4, 201, 202, 203, 204, 999]
         assert req_mock3.output_token_ids == [5, 6, 301, 302, 303, 304, 305]
 
-    @patch('tpu_inference.runner.tpu_runner.continue_decode')
+    @patch('vllm_jax.runner.tpu_runner.continue_decode')
     @patch('jax.device_get')
     def test_execute_continue_decode_async(self, mock_device_get,
                                            mock_continue_decode):
@@ -793,7 +793,7 @@ class TestTPUJaxRunner:
             np.array([0, 1, -1, -1, -1, -1, -1, -1],
                      dtype=np.int32), None, None, None, None, None, None, None)
 
-        from tpu_inference.runner.tpu_runner import TPUModelRunner
+        from vllm_jax.runner.tpu_runner import TPUModelRunner
         result = TPUModelRunner._execute_continue_decode(
             runner, scheduler_output)
 
@@ -886,8 +886,8 @@ class TestTPUJaxRunner:
         mesh_shape = (8, 1, 1, 1, 1, 1, 1)
 
         # Case A: envs.NEW_MODEL_DESIGN = True and envs.TPU_MESH_SORT_BY_COORDS = True
-        with patch('tpu_inference.runner.tpu_runner.envs.NEW_MODEL_DESIGN', True), \
-             patch('tpu_inference.runner.tpu_runner.envs.TPU_MESH_SORT_BY_COORDS', True):
+        with patch('vllm_jax.runner.tpu_runner.envs.NEW_MODEL_DESIGN', True), \
+             patch('vllm_jax.runner.tpu_runner.envs.TPU_MESH_SORT_BY_COORDS', True):
             runner_a = TPUModelRunner(vllm_config, devices=unordered_devices)
             assert runner_a.mesh.devices.shape == mesh_shape
             flat_results_a = runner_a.mesh.devices.flatten().tolist()
@@ -897,15 +897,15 @@ class TestTPUJaxRunner:
         # Assume create_device_mesh returns a dummy array
         dummy_mesh_array = np.array(unordered_devices).reshape(mesh_shape)
 
-        with patch('tpu_inference.runner.tpu_runner.envs.NEW_MODEL_DESIGN', True), \
-             patch('tpu_inference.runner.tpu_runner.envs.TPU_MESH_SORT_BY_COORDS', False), \
-             patch('tpu_inference.runner.tpu_runner.mesh_utils.create_device_mesh', return_value=dummy_mesh_array):
+        with patch('vllm_jax.runner.tpu_runner.envs.NEW_MODEL_DESIGN', True), \
+             patch('vllm_jax.runner.tpu_runner.envs.TPU_MESH_SORT_BY_COORDS', False), \
+             patch('vllm_jax.runner.tpu_runner.mesh_utils.create_device_mesh', return_value=dummy_mesh_array):
             runner_b = TPUModelRunner(vllm_config, devices=unordered_devices)
             assert runner_b.mesh.devices.shape == mesh_shape
             flat_results_b = runner_b.mesh.devices.flatten().tolist()
             assert flat_results_b == unordered_devices
 
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_populates_mamba_read_offsets(
             self, mock_sampling_metadata):
         """_prepare_inputs populates mamba.read_offsets when has_mamba_layers and speculative_config are enabled."""
@@ -954,10 +954,9 @@ class TestTPUJaxRunner:
             assert layer_md.mamba.read_offsets is not None
             assert int(np.asarray(layer_md.mamba.read_offsets)[0]) == 2
 
-    @patch("tpu_inference.runner.tpu_runner.extract_last_sampled_tokens")
+    @patch("vllm_jax.runner.tpu_runner.extract_last_sampled_tokens")
     @patch(
-        "tpu_inference.runner.tpu_runner.runner_utils.host_extract_sampled_tokens"
-    )
+        "vllm_jax.runner.tpu_runner.runner_utils.host_extract_sampled_tokens")
     def test_sample_from_logits_sync_updates_tokens_and_mamba_offset_before_propose(
         self,
         mock_host_extract,
@@ -1036,7 +1035,7 @@ class TestTPUJaxRunner:
         )
 
         with patch(
-                "tpu_inference.runner.tpu_runner.sample",
+                "vllm_jax.runner.tpu_runner.sample",
                 return_value=(
                     jnp.array([70], dtype=jnp.int32),
                     jnp.zeros((1, 16), dtype=jnp.float32),
@@ -1070,16 +1069,15 @@ class TestTPUJaxRunner:
             ("raw_logprobs", True, False),
         ],
     )
-    @patch("tpu_inference.runner.tpu_runner._jax_logprobs_materialize")
-    @patch("tpu_inference.runner.tpu_runner._jax_logprobs_copy_to_host_async",
+    @patch("vllm_jax.runner.tpu_runner._jax_logprobs_materialize")
+    @patch("vllm_jax.runner.tpu_runner._jax_logprobs_copy_to_host_async",
            side_effect=lambda x: x)
-    @patch("tpu_inference.runner.tpu_runner.compute_and_gather_logprobs")
-    @patch("tpu_inference.runner.tpu_runner.extend_logits_simple")
-    @patch("tpu_inference.runner.tpu_runner.process_and_extend_logits")
-    @patch("tpu_inference.runner.tpu_runner.extract_last_sampled_tokens")
+    @patch("vllm_jax.runner.tpu_runner.compute_and_gather_logprobs")
+    @patch("vllm_jax.runner.tpu_runner.extend_logits_simple")
+    @patch("vllm_jax.runner.tpu_runner.process_and_extend_logits")
+    @patch("vllm_jax.runner.tpu_runner.extract_last_sampled_tokens")
     @patch(
-        "tpu_inference.runner.tpu_runner.runner_utils.host_extract_sampled_tokens"
-    )
+        "vllm_jax.runner.tpu_runner.runner_utils.host_extract_sampled_tokens")
     def test_sample_from_logits_spec_decode_logprobs_target_logits_dtype(
         self,
         mock_host_extract,
@@ -1185,7 +1183,7 @@ class TestTPUJaxRunner:
         )
 
         with patch(
-                "tpu_inference.runner.tpu_runner.sample",
+                "vllm_jax.runner.tpu_runner.sample",
                 return_value=(
                     jnp.array([70], dtype=jnp.int32),
                     jnp.zeros((1, 16), dtype=jnp.float32),
@@ -1222,7 +1220,7 @@ class TestTPUJaxRunner:
     def test_jax_logprobs_materialize_spec_decode_zero_draft_tokens(self):
         from vllm.v1.outputs import LogprobsTensors
 
-        from tpu_inference.runner.tpu_runner import _jax_logprobs_materialize
+        from vllm_jax.runner.tpu_runner import _jax_logprobs_materialize
 
         # Simulate a prefill or 0-draft step with spec_decode enabled:
         # 4 padded draft slots (all -1 placeholders) + 2 bonus slots (tokens 42, 99).
@@ -1296,7 +1294,7 @@ class TestTPUJaxRunner:
         assert len(drafts) == max_num_reqs
         assert drafts[-1] == [30, 40, 10]
 
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_align_spec_decode_scratch_metadata(
             self, mock_sampling_metadata):
         """Align mode + spec decode passes the scratch group bases as
@@ -1396,8 +1394,7 @@ class TestTPUJaxRunner:
         assert window.mamba_read_offset == 3
 
     @patch(
-        "tpu_inference.runner.tpu_runner.runner_utils.host_extract_sampled_tokens"
-    )
+        "vllm_jax.runner.tpu_runner.runner_utils.host_extract_sampled_tokens")
     def test_modify_prev_results_corrects_mamba_offset_for_unscheduled_request(
             self, mock_host_extract):
         """When an async verify-window request is paused (unscheduled in the
@@ -1440,8 +1437,7 @@ class TestTPUJaxRunner:
             preempted.mamba_read_offset == MAMBA_READ_OFFSET_FROM_BLOCK_TABLE)
 
     def test_subtract_mamba_read_offsets_fn(self):
-        from tpu_inference.runner.tpu_runner import \
-            _subtract_mamba_read_offsets_fn
+        from vllm_jax.runner.tpu_runner import _subtract_mamba_read_offsets_fn
         offsets = jnp.array([5, MAMBA_READ_OFFSET_FROM_BLOCK_TABLE, 2, 3],
                             dtype=jnp.int32)
         num_rejected = jnp.array([1, 4, 3, 0], dtype=jnp.int32)
@@ -1495,7 +1491,7 @@ class TestTPUJaxRunner:
         self.runner.input_batch.init_mamba_pools.assert_called_once_with(
             128, scratch_slots_per_rank=0)
 
-    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    @patch('vllm_jax.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_pad_spec_decode_preserves_negative_drafts_for_token_zero(
             self, mock_sampling_metadata):
         """`Scheduler` `pad_spec_decode` (`[-1] * K` on `(k * block_size + 1)`
@@ -1504,12 +1500,12 @@ class TestTPUJaxRunner:
         as a phantom draft (greedy) nor zeroed out during recovery (random)."""
         from jax.sharding import NamedSharding, PartitionSpec
 
-        from tpu_inference.layers.common.sharding import ShardingAxisName
-        from tpu_inference.layers.jax.sample.rejection_sampler import \
+        from vllm_jax.layers.common.sharding import ShardingAxisName
+        from vllm_jax.layers.jax.sample.rejection_sampler import \
             RejectionSampler
-        from tpu_inference.layers.jax.sample.sampling_metadata import \
+        from vllm_jax.layers.jax.sample.sampling_metadata import \
             TPUSupportedSamplingMetadata
-        from tpu_inference.utils import device_array
+        from vllm_jax.utils import device_array
 
         self._create_mock_hybrid_kv_cache_config()
         self.runner.speculative_config = SimpleNamespace(
@@ -1628,9 +1624,9 @@ class TestTPUJaxRunnerMultimodalModelLoadedForTextOnly:
         with patch('jax.devices', return_value=self.mock_devices), \
              patch('jax.make_mesh', return_value=self.mock_mesh), \
              patch('jax.random.key', return_value=self.mock_rng_key), \
-             patch('tpu_inference.runner.tpu_runner.nnx.Rngs', return_value=self.mock_rng_key), \
-             patch('tpu_inference.runner.tpu_runner.get_model', return_value=self._model_get_model()), \
-             patch('tpu_inference.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh), \
+             patch('vllm_jax.runner.tpu_runner.nnx.Rngs', return_value=self.mock_rng_key), \
+             patch('vllm_jax.runner.tpu_runner.get_model', return_value=self._model_get_model()), \
+             patch('vllm_jax.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh), \
              patch('jax.device_put', side_effect=lambda x, *args, **kwargs: x):
 
             model_config = ModelConfig(tokenizer_mode="auto",
@@ -1759,9 +1755,9 @@ class TestTPUJaxRunnerDisableMM:
         with patch('jax.devices', return_value=self.mock_devices), \
              patch('jax.make_mesh', return_value=self.mock_mesh), \
              patch('jax.random.key', return_value=self.mock_rng_key), \
-             patch('tpu_inference.runner.tpu_runner.nnx.Rngs', return_value=self.mock_rng_key), \
-             patch('tpu_inference.runner.tpu_runner.get_model', return_value=self._model_get_model()), \
-             patch('tpu_inference.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh), \
+             patch('vllm_jax.runner.tpu_runner.nnx.Rngs', return_value=self.mock_rng_key), \
+             patch('vllm_jax.runner.tpu_runner.get_model', return_value=self._model_get_model()), \
+             patch('vllm_jax.runner.tpu_runner.make_optimized_mesh', return_value=self.mock_mesh), \
              patch('jax.device_put', side_effect=lambda x, *args, **kwargs: x):
 
             model_config = ModelConfig(tokenizer_mode="auto",
@@ -1800,7 +1796,7 @@ class TestTPUJaxRunnerDisableMM:
 
             assert runner.is_multimodal_model == still_mm_after_loading_model
 
-    @patch('tpu_inference.runner.tpu_runner.set_forward_context')
+    @patch('vllm_jax.runner.tpu_runner.set_forward_context')
     def test_execute_model_continue_decode_structured_output_guard(
             self, mock_set_forward_context):
         """_execute_model() should bypass continue decode if structured output is requested."""
@@ -1959,8 +1955,7 @@ class TestTPUJaxRunnerDisableMM:
     def test_process_continue_decode_outputs_routed_experts(self):
         """_process_continue_decode_outputs uses reconciled
         scheduled_cached_reqs.num_computed_tokens to compute token_start."""
-        from tpu_inference.runner.tpu_runner import \
-            _process_continue_decode_outputs
+        from vllm_jax.runner.tpu_runner import _process_continue_decode_outputs
 
         generated_tokens = np.array([[101], [102]], dtype=np.int32)
         actual_steps = 2
@@ -2003,8 +1998,7 @@ class TestTPUJaxRunnerDisableMM:
             self):
         """_process_continue_decode_outputs builds routed_experts_entries from
         snapshotted block_ids_by_req even after req_state is popped from runner.requests."""
-        from tpu_inference.runner.tpu_runner import \
-            _process_continue_decode_outputs
+        from vllm_jax.runner.tpu_runner import _process_continue_decode_outputs
 
         generated_tokens = np.array([[101], [102]], dtype=np.int32)
         actual_steps = 2
@@ -2044,8 +2038,7 @@ class TestTPUJaxRunnerDisableMM:
         """_routed_experts_step_entries sets is_resumed=True for requests in
         scheduled_new_reqs (how preempted requests resume since vllm#63373) as
         well as legacy scheduled_cached_reqs.resumed_req_ids."""
-        from tpu_inference.runner.tpu_runner import \
-            _routed_experts_step_entries
+        from vllm_jax.runner.tpu_runner import _routed_experts_step_entries
 
         runner = SimpleNamespace(
             dp_size=1,
@@ -2146,7 +2139,7 @@ class TestTPUJaxRunnerDisableMM:
 
     def test_precompile_continue_decode_variants(self):
         """_precompile_continue_decode warms all (num_reqs, attn_padded_num_reqs) and (do_sampling, logprobs) combinations."""
-        from tpu_inference.runner.compilation_manager import CompilationManager
+        from vllm_jax.runner.compilation_manager import CompilationManager
 
         runner = MagicMock()
         runner.mesh = self.mock_mesh
@@ -2194,7 +2187,7 @@ class TestTPUJaxRunnerDisableMM:
                 side_effect=lambda shape, dtype, sharding=None: np.zeros(
                     shape, dtype=dtype),
         ), patch(
-                "tpu_inference.runner.compilation_manager.device_array",
+                "vllm_jax.runner.compilation_manager.device_array",
                 side_effect=lambda mesh, x, sharding=None: x,
         ), patch.object(cm,
                         "_run_compilation",
@@ -2388,8 +2381,7 @@ def test_init_phased_profiling_enabled_without_dir_warns(monkeypatch):
             }}),
         parallel_config=SimpleNamespace(data_parallel_index=0),
     )
-    tpu_runner_logger = logging.getLogger(
-        "vllm.tpu_inference.runner.tpu_runner")
+    tpu_runner_logger = logging.getLogger("vllm.vllm_jax.runner.tpu_runner")
     original_level = tpu_runner_logger.level
     log_stream = io.StringIO()
     handler = logging.StreamHandler(log_stream)

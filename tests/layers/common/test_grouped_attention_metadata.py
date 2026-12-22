@@ -17,7 +17,7 @@ import jax
 import jax.numpy as jnp
 from absl.testing import absltest
 
-from tpu_inference.layers.common.attention_metadata import (
+from vllm_jax.layers.common.attention_metadata import (  # yapf: disable
     AttentionMetadata, GroupedAttentionMetadata)
 
 GROUP_0 = ("layers.0.attn", "layers.1.attn", "layers.2.attn")

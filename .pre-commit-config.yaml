@@ -75,7 +75,7 @@ repos:
   rev: v0.1.6
   hooks:
   - id: detect-missing-init
-    args: ['--create', "--track", "--python-folders", "tpu_inference"]
+    args: ['--create', "--track", "--python-folders", "vllm_jax"]
 - repo: local
   hooks:
   - id: signoff-commit
@@ -108,6 +108,14 @@ repos:
     entry: tools/check_internal_refs.py
     language: script
     types: [text]
+  - id: no-legacy-package-name
+    name: No use of the package's former name
+    # The source is in vllm_jax. The folder of the former name only forwards
+    # to it, so an import of the former name still works and no test would
+    # point it out.
+    entry: tools/check_legacy_package_name.py
+    language: script
+    types: [python]
   - id: suggestion
     name: Suggestion
     entry: bash -c 'echo "To bypass pre-commit hooks, add --no-verify to git commit."'

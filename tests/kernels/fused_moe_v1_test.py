@@ -19,7 +19,7 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 from jax.sharding import Mesh
 
-from tpu_inference.kernels.fused_moe.v1.kernel import fused_ep_moe, ref_moe
+from vllm_jax.kernels.fused_moe.v1.kernel import fused_ep_moe, ref_moe
 
 jax.config.parse_flags_with_absl()
 

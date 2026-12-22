@@ -26,19 +26,18 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 from tokamax._src.ops.gmm_v2.gmm_v2 import TilingRequest
 
-from tpu_inference.kernels.quantized_matmul.util import \
-    xla_quantized_batched_matmul
-from tpu_inference.layers.common.linear import (
+from vllm_jax.kernels.quantized_matmul.util import xla_quantized_batched_matmul
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES, ShardingAxisName
+from vllm_jax.utils import get_mesh_shape_product
+
+from vllm_jax.layers.common.linear import (  # isort: skip
     _GMM_TILING_VMEM_HEADROOM_BYTES, _pad_sharded_activation,
     _parse_einsum_dims, _safe_calculate_tiling, sharded_matmul,
     sharded_quantized_batched_matmul, sharded_quantized_matmul,
     xla_quantized_matmul)
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  ShardingAxisName)
-from tpu_inference.utils import get_mesh_shape_product
 
 
-@patch("tpu_inference.envs.NEW_MODEL_DESIGN", True)
+@patch("vllm_jax.envs.NEW_MODEL_DESIGN", True)
 class TestShardedMatmulPadding(unittest.TestCase):
 
     def setUp(self):
@@ -340,7 +339,7 @@ class TestShardedMatmulPadding(unittest.TestCase):
                             rhs_cfgs=None,
                             vmem_limit_bytes=vmem_limit)
         calc_target = (
-            "tpu_inference.layers.common.linear.calculate_tiling_from_request")
+            "vllm_jax.layers.common.linear.calculate_tiling_from_request")
 
         # Case 1: calculate_tiling picks (tm=48, tk=8192, tn=2304, lhs_buffer_count=3)
         # at full limit, but with 1 MiB headroom it would shrink tn to 1920.
@@ -378,7 +377,7 @@ class TestShardedMatmulPadding(unittest.TestCase):
             self.assertIs(tile_info, _safe_calculate_tiling)
             return jnp.zeros((lhs.shape[0], rhs.shape[2]), dtype=lhs.dtype)
 
-        with patch("tpu_inference.layers.common.linear.gmm_v2",
+        with patch("vllm_jax.layers.common.linear.gmm_v2",
                    side_effect=fake_gmm_v2):
             out = sharded_quantized_matmul(x,
                                            w_q,
