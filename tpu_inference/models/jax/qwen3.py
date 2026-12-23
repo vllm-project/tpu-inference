@@ -58,7 +58,9 @@ class Qwen3Attention(JaxModule):
                  mesh: Mesh,
                  kv_cache_dtype: str,
                  quant_config: VllmQuantConfig,
-                 prefix: str = ""):
+                 prefix: str = "",
+                 decode_query_size: int = 1):
+        self.decode_query_size = decode_query_size
         set_default_rope_theta(config, default_theta=1000000)
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
@@ -203,6 +205,7 @@ class Qwen3Attention(JaxModule):
             q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
+            decode_query_size=self.decode_query_size,
         )
         # (T, D)
         o = self.o_proj(outputs)
@@ -218,7 +221,8 @@ class Qwen3DecoderLayer(Qwen2DecoderLayer):
                  mesh: Mesh,
                  kv_cache_dtype: str,
                  quant_config: VllmQuantConfig,
-                 prefix: str = ""):
+                 prefix: str = "",
+                 decode_query_size: int = 1):
         rms_norm_eps = config.rms_norm_eps
         hidden_size = config.hidden_size
 
@@ -238,7 +242,8 @@ class Qwen3DecoderLayer(Qwen2DecoderLayer):
                                         mesh=mesh,
                                         kv_cache_dtype=kv_cache_dtype,
                                         quant_config=quant_config,
-                                        prefix=prefix + ".self_attn")
+                                        prefix=prefix + ".self_attn",
+                                        decode_query_size=decode_query_size)
         self.post_attention_layernorm = JaxRmsNorm(
             hidden_size,
             epsilon=rms_norm_eps,
@@ -293,6 +298,10 @@ class Qwen3Model(Qwen2Model):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        decode_query_size = (spec_config.num_speculative_tokens +
+                             1) if spec_config else 1
+
         self.start_layer, self.end_layer, self.layers = make_layers(
             hf_config.num_hidden_layers,
             lambda layer_index: Qwen3DecoderLayer(
@@ -304,6 +313,7 @@ class Qwen3Model(Qwen2Model):
                 kv_cache_dtype=vllm_config.cache_config.cache_dtype,
                 quant_config=vllm_config.quant_config,
                 prefix=f"{prefix}.layers.{layer_index}",
+                decode_query_size=decode_query_size,
             ))
         if self.is_last_rank:
             self.norm = JaxRmsNorm(
