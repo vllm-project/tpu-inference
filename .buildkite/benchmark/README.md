@@ -26,7 +26,7 @@ bash run_bm.sh <path_to_case.json> <TARGET_CASE_NAME>
 
 The `run_bm.sh` script is designed to be environment-aware. When running locally, please ensure the following preconditions and behaviors are noted:
 
-* **Prerequisites**: You must have a pre-configured Python environment with `vllm` and the `tpu-inference` packages already installed.
+* **Prerequisites**: You must have a pre-configured Python environment with `vllm` and the `vllm-jax-core` packages already installed.
 * **Dataset Handling (`GCS_BUCKET`)**: If `GCS_BUCKET` is *not* set, the script will skip downloading datasets from Google Cloud Storage. It will fallback to using local dataset files. Ensure your dataset exists locally unless the specific benchmark (`lm_eval`, etc.) does not require one.
 * **Log Uploads**: If `GCS_BUCKET` is *not* set, the script will silently skip uploading `bm_log.txt` and `vllm_log.txt` to GCS. Logs will remain in the local folder.
 * **Database Reporting (`GCP_DATABASE_ID`, etc.)**: If database-related variables (e.g., `GCP_PROJECT_ID`, `GCP_INSTANCE_ID`, `GCP_DATABASE_ID`) are *not* set, `report_result.sh` skips database reporting. Results will only be printed to stdout and saved in the local `.result` file.
