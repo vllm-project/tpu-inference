@@ -643,11 +643,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ROUTING_MOE_REMOTE_SCATTER":
     env_bool("ROUTING_MOE_REMOTE_SCATTER", default=True),
     # Opt-in: allocate GDN conv_state natively in float32 4-D
-    # [num_blocks, K-1, 1, dim] so kernels/gdn/v3/wrapper.py donates it
-    # in-place without full-pool copies. Off by default: it doubles the
-    # conv_state footprint (bf16 -> f32) for every GDN model. With
-    # disaggregated prefill/decode, both sides must use the same value: the
-    # transferred conv_state arrays take their shape and dtype from it.
+    # [num_blocks, K-1, 1, dim] so GDNLinearAttentionBackend (tokamax's
+    # fused_conv1d_gdn) donates it in-place without full-pool copies. Off by
+    # default: it doubles the conv_state footprint (bf16 -> f32) for every GDN
+    # model. With disaggregated prefill/decode, both sides must use the same
+    # value: the transferred conv_state arrays take their shape and dtype from
+    # it.
     "GDN_FP32_4D_CONV_STATE":
     env_bool("GDN_FP32_4D_CONV_STATE", default=False),
     # Gap between token-bucket padding sizes for TPU precompilation. When 0,
