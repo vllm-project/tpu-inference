@@ -33,8 +33,9 @@ setup(
         "**Upgrading an existing `pip` environment from any release before "
         "the rename to `vllm-jax`:**\n"
         "Standard `pip install -U vllm-tpu` uninstalls legacy files after "
-        "unpacking `vllm-jax`. Uninstall the legacy package first "
-        "(`pip uninstall -y vllm-tpu && pip install -U vllm-jax`), "
+        "unpacking `vllm-jax`. Uninstall the legacy packages first "
+        "(`pip uninstall -y vllm-tpu tpu-inference && "
+        "pip install -U vllm-jax`), "
         "or upgrade with `uv pip install -U vllm-tpu`.\n"),
     long_description_content_type="text/markdown",
     author="vLLM JAX Contributors",
