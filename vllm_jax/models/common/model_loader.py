@@ -115,7 +115,7 @@ def _get_model_architecture(config: PretrainedConfig) -> nnx.Module:
             return _MODEL_REGISTRY[arch]
     raise UnsupportedArchitectureError(
         f"Model architectures {architectures} not "
-        "registered in tpu-inference. Falling back to vLLM-native "
+        "registered in vllm-jax. Falling back to vLLM-native "
         f"Pytorch definition. JAX-native architectures: {list(_MODEL_REGISTRY.keys())}"
     )
 

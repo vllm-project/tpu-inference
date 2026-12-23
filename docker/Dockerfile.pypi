@@ -5,7 +5,8 @@
 #
 # Key differences from the standard Dockerfile:
 # 1. It builds a redistributable wheel (.whl) for vllm-tpu.
-# 2. It installs the 'tpu-inference' package from a package index.
+# 2. It builds the vllm-jax-core wheel from this checkout and installs it
+#    with the vllm-tpu wheel.
 # 3. Use this file if you are verifying the PyPI distribution flow or need 
 #    a production-ready wheel installation rather than an editable source build.
 # ==============================================================================

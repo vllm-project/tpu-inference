@@ -102,7 +102,7 @@ echo "--- The HOME variable is : $HOME ---"
 # whole harness with EXIT_TEMPFAIL so Buildkite retries the step. Returns normally
 # for anything else, leaving the caller to fail the usual way.
 #
-# The signature, raised from tpu_inference/worker/tpu_worker.py init_device ->
+# The signature, raised from vllm_jax/worker/tpu_worker.py init_device ->
 # jax.devices() inside a RayWorkerProc, looks like:
 #   RuntimeError: Unable to initialize backend 'tpu': INTERNAL: TPU initialization
 #   failed: GRPC_ERROR error message: START_SESSION failed. ... Max # of tries(=3) exhausted.
@@ -252,8 +252,8 @@ fi
 # Order TPU_VISIBLE_CHIPS indices by (NUMA node, PCI BDF) so that on 8-chip VMs
 # spanning two 4-chip trays (e.g. ct6e-standard-8t 2x4), prefill and decode each
 # receive a contiguous 2x2 tray even when /dev/vfio/* group IDs are interleaved.
-# Inline stdlib mirror of tpu_inference.tpu_info.get_ordered_chip_ids(): this
-# script runs on the Docker host where tpu_inference is not installed.
+# Inline stdlib mirror of vllm_jax.tpu_info.get_ordered_chip_ids(): this
+# script runs on the Docker host where vllm_jax is not installed.
 TOTAL_CHIPS_NEEDED=$(( NUM_HOSTS_PER_INSTANCE * 2 ))
 mapfile -t ORDERED_CHIPS < <(python3 - <<'PY' 2>/dev/null || true
 import glob
