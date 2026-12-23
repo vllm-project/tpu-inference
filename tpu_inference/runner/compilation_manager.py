@@ -256,19 +256,29 @@ class CompilationManager:
         # Every host must finish compiling before any host starts the warmup
         # collectives.
         _sync_hosts("flush_pre_warmup")
+        num_tasks = len(tasks)
         warmup_start = time.perf_counter()
         with jax.set_mesh(self.runner.mesh):
-            for name, fn, args, call_kwargs, warmup_handler in tasks:
+            tasks.reverse()
+            while tasks:
+                # Pop each task and explicitly delete `out` and input references
+                # at the end of each iteration. `tasks` holds materialized HBM
+                # device arrays across all buckets simultaneously, and Python
+                # evaluates the RHS call `warmup_handler(...)` before rebinding
+                # `out`, so `del out` frees the previous bucket's output buffer
+                # before the next (larger) bucket compiles and executes.
+                _name, fn, args, call_kwargs, warmup_handler = tasks.pop()
                 if warmup_handler is not None:
                     out = warmup_handler(fn, args, call_kwargs)
                 else:
                     out = fn(*args, **call_kwargs)
                 jax.tree.map(lambda r: r.block_until_ready(), out)
+                del out, args, call_kwargs, warmup_handler, fn
         warmup_elapsed = time.perf_counter() - warmup_start
-        if tasks:
+        if num_tasks:
             logger.info(
                 "Warm-up call pass finished in %.2f [secs] over %d tasks.",
-                warmup_elapsed, len(tasks))
+                warmup_elapsed, num_tasks)
 
     @time_function
     def capture_model(self) -> None:
@@ -346,8 +356,48 @@ class CompilationManager:
                 pass
             self._prev_stack_size = None
 
+    def _get_max_mm_precompile_tokens(self) -> int | None:
+        """Return the opt-in multimodal inputs_embeds precompilation token cap.
+
+        Disabled by default (`envs.MAX_MM_PRECOMPILE_TOKENS == 0`), returning
+        `None` so all `num_tokens_paddings` buckets are precompiled and
+        `VLLM_XLA_CHECK_RECOMPILATION=1` stays safe. When set to a positive
+        integer, floors the cap at the model's per-image token count from
+        `vision_config`.
+        """
+        env_cap = envs.MAX_MM_PRECOMPILE_TOKENS
+        if env_cap <= 0:
+            return None
+        hf_conf = getattr(self.runner.vllm_config.model_config, "hf_config",
+                          None)
+        vision_cfg = getattr(hf_conf, "vision_config", None)
+        mm_tokens = 0
+        for cfg in (vision_cfg, hf_conf):
+            for attr in ("default_output_length", "mm_tokens_per_image",
+                         "num_image_tokens"):
+                val = getattr(cfg, attr, None)
+                if type(val) is int and val > 0:
+                    mm_tokens = val
+                    break
+            if mm_tokens > 0:
+                break
+        cap = max(env_cap, mm_tokens)
+        paddings = getattr(self.runner, "num_tokens_paddings", None) or ()
+        if paddings:
+            # Ensure the cap covers at least the smallest bucket >= mm_tokens
+            # (or the smallest bucket overall) so a 1-image request does not
+            # miss its power-of-2 padding bucket (e.g. Gemma 4's 280 -> 512).
+            floor_target = mm_tokens if mm_tokens > 0 else min(paddings)
+            covering = [p for p in paddings if p >= floor_target]
+            if covering:
+                cap = max(cap, min(covering))
+        return cap
+
     def _precompile_input_embeddings_merger(self) -> None:
+        max_mm_tokens = self._get_max_mm_precompile_tokens()
         for num_tokens in self.runner.num_tokens_paddings:
+            if max_mm_tokens is not None and num_tokens > max_mm_tokens:
+                continue
             hidden_size = self.runner.vllm_config.model_config.get_hidden_size(
             )
             hf_conf = self.runner.vllm_config.model_config.hf_config
@@ -912,8 +962,11 @@ class CompilationManager:
         if embeds_hidden_size != hidden_size:
             hidden_sizes_to_compile.append(embeds_hidden_size)
 
+        max_mm_tokens = self._get_max_mm_precompile_tokens()
         for h_size in hidden_sizes_to_compile:
             for num_tokens in self.runner.num_tokens_paddings:
+                if max_mm_tokens is not None and num_tokens > max_mm_tokens:
+                    continue
                 for num_reqs in self.runner.attn_num_reqs_paddings:
                     sharding = NamedSharding(
                         self.runner.mesh,

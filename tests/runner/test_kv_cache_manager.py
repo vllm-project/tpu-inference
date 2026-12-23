@@ -3629,3 +3629,72 @@ class TestKVCacheManager:
             self.runner.max_model_len // 256)
         assert block_tables[1].max_num_blocks_per_req == (
             self.runner.max_model_len // (256 * 4))
+
+    @pytest.mark.parametrize(
+        "model_type,full_kv_env,disable_hybrid,with_gemma4_mtp,expect_sliding",
+        [
+            ("gemma4_text", "0", False, False, True),
+            ("gemma4_text", "1", False, False, False),
+            ("gemma4_text", "0", True, False, False),
+            ("gemma4_text", "0", False, True, False),
+            ("gpt_oss", "0", False, False, False),
+        ])
+    def test_jax_path_sliding_window_gating(self, monkeypatch, model_type,
+                                            full_kv_env, disable_hybrid,
+                                            with_gemma4_mtp, expect_sliding):
+        """JAX path emits SlidingWindowManager with padded mixed-dim pages only
+        for Gemma 4 (without MTP) when USE_FULL_KVCACHE_FOR_SLIDING_WINDOW=0
+        and disable_hybrid_kv_cache_manager is False."""
+        monkeypatch.setenv("USE_FULL_KVCACHE_FOR_SLIDING_WINDOW", full_kv_env)
+        self.runner.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = disable_hybrid
+        text_cfg = SimpleNamespace(
+            model_type=model_type,
+            layer_types=["sliding_attention", "full_attention"],
+            sliding_window=1024,
+            num_hidden_layers=2,
+            head_dim=256,
+            global_head_dim=512,
+            attention_k_eq_v=True,
+            num_key_value_heads=16,
+            num_global_key_value_heads=4,
+            num_kv_shared_layers=0,
+        )
+        self.runner.vllm_config.model_config.hf_config = text_cfg
+        self.runner.vllm_config.model_config.hf_text_config = text_cfg
+        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        self.runner.speculative_config = (SimpleNamespace(
+            method="gemma4_mtp", draft_model_config=None)
+                                          if with_gemma4_mtp else None)
+
+        with (
+                patch("vllm.config.ModelConfig.get_num_layers",
+                      return_value=2),
+                patch("vllm.config.ModelConfig.get_total_num_kv_heads",
+                      return_value=16),
+                patch("vllm.config.ModelConfig.get_head_size",
+                      return_value=256),
+                patch("tpu_inference.runner.kv_cache_manager.uses_gemma4_mtp",
+                      return_value=with_gemma4_mtp),
+        ):
+            layer_configs = (
+                self.runner.kv_cache_manager.get_kv_cache_layer_configs())
+
+        if expect_sliding:
+            sliding_page = self._attn_page_size(16, 256)
+            global_page = self._attn_page_size(4, 512)
+            expected_page = sliding_page + global_page
+            assert layer_configs["layer.0"].manager_cls is SlidingWindowManager
+            assert layer_configs[
+                "layer.0"].manager_config.params.sliding_window == 1024
+            assert layer_configs["layer.0"].spec.page_size_padded == (
+                expected_page)
+            assert layer_configs["layer.1"].spec.page_size_padded == (
+                expected_page)
+            assert self.runner.kv_cache_manager._mixed_head_dim_page_sizes == {
+                (4, 512): global_page,
+                (16, 256): sliding_page,
+            }
+        else:
+            assert layer_configs["layer.0"].manager_cls is FullAttentionManager
+            assert self.runner.kv_cache_manager._mixed_head_dim_page_sizes is None
+        assert layer_configs["layer.1"].manager_cls is FullAttentionManager
