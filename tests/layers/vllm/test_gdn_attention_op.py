@@ -908,7 +908,7 @@ class TestVllmGatedDeltaNetAttention:
 
         n_kq, n_v, d_k, d_v, kernel_size = 2, 4, 16, 16, 4
         conv_dim = (n_kq * d_k) * 2 + n_v * d_v
-        num_blocks, num_tokens, num_seqs = 6, 4, 2
+        num_blocks, num_tokens = 6, 4
 
         conv_state = jnp.zeros((num_blocks, kernel_size - 1, 1, conv_dim),
                                dtype=jnp.float32)
