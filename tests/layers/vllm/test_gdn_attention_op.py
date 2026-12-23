@@ -897,14 +897,22 @@ class TestVllmGatedDeltaNetAttention:
 
     def test_run_jax_gdn_attention_and_copy_slots_4d_conv_state(self):
         import jax.numpy as jnp
+        from jax.sharding import PartitionSpec
 
         from tpu_inference.layers.common.gdn_attention import (
             copy_gdn_state_slots, run_jax_gdn_attention)
-        from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
+        from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
+                                                          ShardingAxisName)
 
         devices = np.array([jax.devices()[0]]).reshape(
             (1, ) * len(MESH_AXIS_NAMES))
         full_mesh = Mesh(devices, MESH_AXIS_NAMES)
+        expected_spec = PartitionSpec(
+            ShardingAxisName.ATTN_DATA,
+            None,
+            None,
+            ShardingAxisName.ATTN_HEAD,
+        )
 
         n_kq, n_v, d_k, d_v, kernel_size = 2, 4, 16, 16, 4
         conv_dim = (n_kq * d_k) * 2 + n_v * d_v
@@ -946,6 +954,7 @@ class TestVllmGatedDeltaNetAttention:
         )
         assert new_conv.shape == (num_blocks, kernel_size - 1, 1, conv_dim)
         assert new_conv.dtype == jnp.float32
+        assert new_conv.sharding.spec == expected_spec
         assert np.all(np.asarray(new_conv[2]) == 5.0)
         assert out.shape == (num_tokens, n_v * d_v)
 
@@ -959,6 +968,7 @@ class TestVllmGatedDeltaNetAttention:
         )
         assert copied_conv.shape == (num_blocks, kernel_size - 1, 1, conv_dim)
         assert copied_conv.dtype == jnp.float32
+        assert copied_conv.sharding.spec == expected_spec
         assert np.all(np.asarray(copied_conv[4]) == 5.0)
         assert np.all(np.asarray(copied_rec[4]) == 9.0)
         assert np.all(np.asarray(copied_conv[5]) == 0.0)
