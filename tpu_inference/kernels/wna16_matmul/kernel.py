@@ -118,16 +118,25 @@ def _quarter_tiles(w_ref, tk: int, tn: int):
     return tiles
 
 
-def _kernel(x_ref, w_ref, s_ref, o_ref, acc_ref, xs_ref, *, group_size: int,
+def _kernel(x_ref, w_ref, s_ref, o_ref, acc_ref, *xs_ref, group_size: int,
             tk: int, tn: int):
+    # xs_ref (the (tm, 128) row-sum scratch) exists only on the per-channel
+    # path; the grouped path removes the offset per group instead.
     k = pl.program_id(2)
 
     @pl.when(k == 0)
     def _():
         acc_ref[...] = jnp.zeros_like(acc_ref)
-        xs_ref[...] = jnp.zeros_like(xs_ref)
+        if not group_size:
+            xs_ref[0][...] = jnp.zeros_like(xs_ref[0])
 
     x = x_ref[...]
+    if group_size:
+        # Row sums of x per group, shared by the two column quarter tiles.
+        xsums = [
+            x[:, lo:lo + group_size].astype(jnp.float32).sum(-1, keepdims=True)
+            for lo in range(0, tk, group_size)
+        ]
     for r0, c0, q in _quarter_tiles(w_ref, tk, tn):
         rows, cols = q.shape
         cs = slice(c0, c0 + cols)
@@ -139,18 +148,16 @@ def _kernel(x_ref, w_ref, s_ref, o_ref, acc_ref, xs_ref, *, group_size: int,
         acc = acc_ref[:, cs]
         for j in range(rows // group_size):
             lo = r0 + j * group_size
-            xg = x[:, lo:lo + group_size]
-            part = jnp.dot(xg,
+            part = jnp.dot(x[:, lo:lo + group_size],
                            q[j * group_size:(j + 1) * group_size],
                            preferred_element_type=jnp.float32)
             gi = lo // group_size
             sg = s_ref[gi:gi + 1, cs].astype(jnp.float32)
-            xsum = xg.astype(jnp.float32).sum(-1, keepdims=True)
-            acc = acc + (part - _CODE_OFFSET * xsum) * sg
+            acc = acc + (part - _CODE_OFFSET * xsums[gi]) * sg
         acc_ref[:, cs] = acc
     if not group_size:
-        xs_ref[...] += jnp.broadcast_to(
-            x.astype(jnp.float32).sum(-1, keepdims=True), xs_ref.shape)
+        xs_ref[0][...] += jnp.broadcast_to(
+            x.astype(jnp.float32).sum(-1, keepdims=True), xs_ref[0].shape)
 
     @pl.when(k == pl.num_programs(2) - 1)
     def _():
@@ -158,7 +165,7 @@ def _kernel(x_ref, w_ref, s_ref, o_ref, acc_ref, xs_ref, *, group_size: int,
             o_ref[...] = acc_ref[...].astype(o_ref.dtype)
         else:
             s = s_ref[...].astype(jnp.float32)
-            y = (acc_ref[...] - _CODE_OFFSET * xs_ref[:, :1]) * s
+            y = (acc_ref[...] - _CODE_OFFSET * xs_ref[0][:, :1]) * s
             o_ref[...] = y.astype(o_ref.dtype)
 
 
@@ -215,10 +222,8 @@ def wna16_matmul(x: jax.Array,
         ],
         out_specs=pl.BlockSpec((tm, tn), lambda i, j, kk: (i, j)),
         out_shape=jax.ShapeDtypeStruct((mp, n), x.dtype),
-        scratch_shapes=[
-            pltpu.VMEM((tm, tn), jnp.float32),
-            pltpu.VMEM((tm, 128), jnp.float32),
-        ],
+        scratch_shapes=[pltpu.VMEM((tm, tn), jnp.float32)] +
+        ([] if group_size else [pltpu.VMEM((tm, 128), jnp.float32)]),
         compiler_params=None if interpret else pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel", "arbitrary"),
             vmem_limit_bytes=_VMEM_LIMIT_BYTES),

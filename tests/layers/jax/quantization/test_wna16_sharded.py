@@ -17,14 +17,18 @@ The weight is packed once for the whole layer and then sharded, so these
 tests check that the packed weight and its 3D scale split correctly for
 row-parallel (input dim sharded, psum) and column-parallel layers, including
 a merged projection.
+
+They need 4 devices (a 2 x 2 data x model mesh). On hosts with fewer, such as
+the single-chip CI queue, `test_sharded_suite_on_cpu` runs them in a
+subprocess with 8 virtual CPU devices, so they are never silently skipped.
 """
 
-import os
-
-# Simulated CPU devices for the multi-device mesh; must be set before JAX.
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
-
 import functools
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import jax
@@ -45,6 +49,8 @@ from tpu_inference.layers.jax.quantization.compressed_tensors import \
     CompressedTensorsConfig
 
 _DATA, _MODEL = 2, 2
+# Not a multiple of _DATA, so the activation is padded and sliced back.
+_BATCH = 5
 
 
 @pytest.fixture(scope="module")
@@ -104,10 +110,11 @@ def test_linear_forward_matches_dequant(mesh, fused_kernel, parallel, strategy,
         _load(layer, tensors)
         assert method.process_weights_after_loading(layer)
         assert layer.weight.shape == (n_in // 4, out // 2)
-        x = jnp.asarray(rng.standard_normal((6, n_in)), dtype=jnp.bfloat16)
+        x = jnp.asarray(rng.standard_normal((_BATCH, n_in)),
+                        dtype=jnp.bfloat16)
         y = layer(x)
     expected = np.asarray(x, np.float32) @ dequant.T
-    assert y.shape == (6, out)
+    assert y.shape == (_BATCH, out)
     assert _rel_err(y, expected) < 1e-2
 
 
@@ -130,9 +137,47 @@ def test_merged_column_parallel_matches_dequant(mesh, fused_kernel):
         for shard_id in (1, 0):
             _load(layer, shards[shard_id][0], shard_id=shard_id)
         assert layer.quant_method.process_weights_after_loading(layer)
-        x = jnp.asarray(rng.standard_normal((4, n_in)), dtype=jnp.bfloat16)
+        x = jnp.asarray(rng.standard_normal((_BATCH, n_in)),
+                        dtype=jnp.bfloat16)
         y = layer(x)
     dequant = np.concatenate([d for _, d in shards], axis=0)
     expected = np.asarray(x, np.float32) @ dequant.T
-    assert y.shape == (4, sum(sizes))
+    assert y.shape == (_BATCH, sum(sizes))
     assert _rel_err(y, expected) < 1e-2
+
+
+@pytest.mark.skipif(len(jax.devices()) >= _DATA * _MODEL,
+                    reason="enough devices to run the tests in-process")
+def test_sharded_suite_on_cpu():
+    """Run the mesh tests above in a child process with 8 virtual CPU
+    devices (Pallas interpret mode) when this host has fewer than 4."""
+    repo_root = str(Path(__file__).resolve().parents[4])
+    env = os.environ.copy()
+    for var in ("COVERAGE_FILE", "COVERAGE_PROCESS_START",
+                "BUILDKITE_ANALYTICS_TOKEN", "JAX_PLATFORM_NAME",
+                "JAX_COMPILATION_CACHE_DIR", "BVT_ONLY"):
+        env.pop(var, None)
+    env["VLLM_DISABLE_COMPILE_CACHE"] = "1"
+    py_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}:{py_path}" if py_path else repo_root
+    env["JAX_PLATFORMS"] = "cpu"
+    env["PJRT_DEVICE"] = "CPU"
+    xla_flags = re.sub(r"--xla_force_host_platform_device_count=\S+", "",
+                       env.get("XLA_FLAGS", "")).strip()
+    env["XLA_FLAGS"] = (
+        f"{xla_flags} --xla_force_host_platform_device_count=8".strip())
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-v", "-o", "addopts=", __file__,
+            "-k", "not test_sharded_suite_on_cpu"
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"4-device CPU suite failed (rc={proc.returncode}):\n"
+        f"{proc.stdout}\n{proc.stderr}")
+    assert re.search(r"\b5 passed\b", proc.stdout), proc.stdout
+    assert not re.search(r"\b\d+ skipped\b", proc.stdout), proc.stdout

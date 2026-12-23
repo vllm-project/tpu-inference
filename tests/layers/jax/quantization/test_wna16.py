@@ -330,9 +330,11 @@ class TestWNA16FusedKernel:
                                                   use_bias=False,
                                                   quant_config=config,
                                                   prefix="mlp.gate_proj")
+            assert layer.quant_method.fused_kernel is not None
             for shard_id in (1, 0):
                 _load(layer, shards[shard_id][0], shard_id=shard_id)
             assert layer.quant_method.process_weights_after_loading(layer)
+            assert layer.weight.dtype == jnp.int32
             x = jnp.asarray(rng.standard_normal((3, n_in)), dtype=jnp.bfloat16)
             y = layer(x)
         dequant = np.concatenate([d for _, d in shards], axis=0)
