@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import jax
@@ -20,6 +21,7 @@ import numpy as np
 import pytest
 from flax.typing import PRNGKey
 from jax.sharding import Mesh
+from transformers import Qwen2Config
 from vllm.config import ModelConfig, set_current_vllm_config
 from vllm.model_executor.model_loader import LoadConfig, get_model_loader
 
@@ -191,3 +193,41 @@ class TestQwen2ForCausalLM:
 
         logits = model.compute_logits(hidden_states)
         assert logits.shape == (1, hf_config.vocab_size)
+
+
+class TestQwen2UntiedLmHead:
+    """lm_head construction when the embeddings are not tied.
+
+    These build the real Qwen2ForCausalLM with the decoder and lm_head layers
+    mocked, so they check how __init__ reads the lm_head hidden size.
+    """
+
+    @staticmethod
+    def _lm_head_kwargs(hf_config, rng, mesh):
+        vllm_config = MagicMock()
+        vllm_config.model_config.hf_config = hf_config
+        vllm_config.model_config.get_vocab_size.return_value = 128
+        vllm_config.model_config.dtype = jnp.bfloat16
+        with patch("tpu_inference.models.jax.qwen2.Qwen2Model"), \
+                patch("tpu_inference.models.jax.qwen2.JaxLmHead") as lm_head:
+            Qwen2ForCausalLM(vllm_config, rng, mesh)
+        lm_head.assert_called_once()
+        return lm_head.call_args.kwargs
+
+    def test_plain_config(self, rng, mesh):
+        # A plain Qwen2Config (e.g. Qwen2.5-7B) has no `text_config`.
+        hf_config = Qwen2Config(hidden_size=64,
+                                vocab_size=128,
+                                tie_word_embeddings=False)
+        assert not hasattr(hf_config, "text_config")
+        kwargs = self._lm_head_kwargs(hf_config, rng, mesh)
+        assert kwargs["hidden_size"] == 64
+        assert kwargs["vocab_size"] == 128
+
+    def test_nested_text_config(self, rng, mesh):
+        # Configs that nest the language attributes under `text_config`.
+        hf_config = SimpleNamespace(
+            tie_word_embeddings=False,
+            text_config=SimpleNamespace(hidden_size=96))
+        kwargs = self._lm_head_kwargs(hf_config, rng, mesh)
+        assert kwargs["hidden_size"] == 96
