@@ -34,14 +34,14 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs, EncoderCudaGraphConfig,
     EncoderCudaGraphReplayBuffers)
 
-from tpu_inference.distributed.jax_parallel_state import \
+from vllm_jax.distributed.jax_parallel_state import \
     init_pp_distributed_environment
-from tpu_inference.layers.common.utils import cpu_mesh_context
-from tpu_inference.layers.vllm.process_weights.cleanup_sharding import \
+from vllm_jax.layers.common.utils import cpu_mesh_context
+from vllm_jax.layers.vllm.process_weights.cleanup_sharding import \
     shard_model_to_tpu
-from tpu_inference.layers.vllm.quantization import get_tpu_quantization_config
-from tpu_inference.models.vllm.vllm_model_wrapper import _VllmRunner
-from tpu_inference.runner.mm_encoder_jit_manager import (
+from vllm_jax.layers.vllm.quantization import get_tpu_quantization_config
+from vllm_jax.models.vllm.vllm_model_wrapper import _VllmRunner
+from vllm_jax.runner.mm_encoder_jit_manager import (  # yapf: disable
     MMEncoderJITManager, _TorchaxEncoderModelAdapter)
 
 
@@ -351,7 +351,7 @@ class TestMMEncoderJITManagerInit:
 
     def test_maybe_create_supports_capture_axes(self):
         """Models with capture_axes (such as Gemma-4) should successfully create MMEncoderJITManager."""
-        from tpu_inference.runner.mm_encoder_jit_manager import \
+        from vllm_jax.runner.mm_encoder_jit_manager import \
             maybe_create_mm_encoder_jit_manager
 
         class _ModelWithAxes(_DummyModel):
@@ -480,7 +480,7 @@ def _build_mm_encoder_manager(engine_args: EngineArgs,
     # rebuilds the config from __dict__ and raises "Field 'sharding_config' not
     # found in VllmConfig" on any extra key. Same hasattr/delattr dance as
     # VllmModelWrapper.load_weights in
-    # tpu_inference/models/vllm/vllm_model_wrapper.py (which strips it from its
+    # vllm_jax/models/vllm/vllm_model_wrapper.py (which strips it from its
     # load-time config copy); keep the two in sync. Re-attached below because
     # the manager and the sharding helpers run against this same config.
     sharding_config = None

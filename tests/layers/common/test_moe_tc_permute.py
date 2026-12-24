@@ -30,10 +30,10 @@ from jax.sharding import PartitionSpec as P
 from tests.layers.common.test_moe_hierarchical_dispatch import (
     _MESH_SIZES, _make_mesh, _mesh_id, _sharded_hidden_states,
     requires_8_devices)
-from tpu_inference.layers.common import fused_moe_gmm
-from tpu_inference.layers.common.sharding import (ShardingAxisName,
-                                                  ShardingAxisNameBase)
-from tpu_inference.utils import get_mesh_shape_product
+from vllm_jax.layers.common import fused_moe_gmm
+from vllm_jax.layers.common.sharding import (ShardingAxisName,
+                                             ShardingAxisNameBase)
+from vllm_jax.utils import get_mesh_shape_product
 
 
 @pytest.fixture(autouse=True)
@@ -54,15 +54,14 @@ def base_sharding_axes():
         (40960, 32, 1.1, 1408),  # 1.1 x 1280 is 1408 plus float error
     ])
 def test_capacity(num_rows, num_shards, factor, expected):
-    with mock.patch("tpu_inference.envs.MOE_TC_PERMUTE_CAPACITY_FACTOR",
-                    factor):
+    with mock.patch("vllm_jax.envs.MOE_TC_PERMUTE_CAPACITY_FACTOR", factor):
         assert fused_moe_gmm.tc_permute_capacity(num_rows,
                                                  num_shards) == expected
 
 
 @pytest.mark.parametrize("factor", [0.0, -1.0])
 def test_capacity_rejects_non_positive_factor(factor):
-    with (mock.patch("tpu_inference.envs.MOE_TC_PERMUTE_CAPACITY_FACTOR",
+    with (mock.patch("vllm_jax.envs.MOE_TC_PERMUTE_CAPACITY_FACTOR",
                      factor), pytest.raises(ValueError)):
         fused_moe_gmm.tc_permute_capacity(40960, 32)
 
@@ -149,7 +148,7 @@ def _run_fused_moe(mesh: Mesh, tc_permute: bool, num_tokens: int,
     around the run."""
     jax.clear_caches()
     try:
-        with (mock.patch("tpu_inference.envs.MOE_TC_PERMUTE",
+        with (mock.patch("vllm_jax.envs.MOE_TC_PERMUTE",
                          tc_permute), jax.set_mesh(mesh)):
             out = fused_moe_gmm.fused_moe_func(
                 **_moe_inputs(mesh, num_tokens, skew),

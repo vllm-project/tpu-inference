@@ -70,8 +70,8 @@ def get_version():
 
 
 setup(
-    # The distribution is vllm-jax-core; physical source still lives under
-    # tpu_inference with vllm_jax installed alongside it as a singleton alias.
+    # The distribution is vllm-jax-core. The source is in vllm_jax;
+    # tpu_inference is a one-file package that forwards the former name to it.
     name="vllm-jax-core",
     version=get_version(),
     description="TPU backend for vLLM",
@@ -101,7 +101,7 @@ setup(
     ],
     entry_points={
         "vllm.general_plugins": [
-            "register_layers = tpu_inference.layers.vllm:register_layers",
+            "register_layers = vllm_jax.layers.vllm:register_layers",
         ],
     },
 )

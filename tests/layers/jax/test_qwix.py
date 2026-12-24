@@ -11,10 +11,10 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 from qwix._src.providers import ptq
 
-import tpu_inference.models.jax.utils.qwix.qwix_utils as quantize_qwix  # noqa: E402
-from tpu_inference import utils as real_utils
-from tpu_inference.models.common.model_loader import apply_qwix_quantization
-from tpu_inference.models.jax.utils.qwix.qwix_utils import (
+import vllm_jax.models.jax.utils.qwix.qwix_utils as quantize_qwix  # noqa: E402
+from vllm_jax import utils as real_utils
+from vllm_jax.models.common.model_loader import apply_qwix_quantization
+from vllm_jax.models.jax.utils.qwix.qwix_utils import (
     DEFAULT_MAX_NUM_BLOCKS_PER_REQ, DEFAULT_MAX_NUM_SEQS_FOR_MODEL_INPUTS,
     DEFAULT_NUM_TOKENS_FOR_MODEL_INPUTS)
 
@@ -28,9 +28,9 @@ module_mocks = {
     'jax.sharding': MagicMock(),
     'vllm': MagicMock(),
     'vllm.config': MagicMock(),
-    'tpu_inference': MagicMock(),
-    'tpu_inference.logger': MagicMock(init_logger=lambda name: MagicMock()),
-    'tpu_inference.models.jax.utils.qwix.qwix_utils': MagicMock(),
+    'vllm_jax': MagicMock(),
+    'vllm_jax.logger': MagicMock(init_logger=lambda name: MagicMock()),
+    'vllm_jax.models.jax.utils.qwix.qwix_utils': MagicMock(),
 }
 
 
@@ -136,16 +136,16 @@ class TestQwixQuantizeNnxModel(unittest.TestCase):
         self.model.vllm_config.sharding_config.total_dp_size = 1
 
         with patch(
-                "tpu_inference.models.jax.utils.qwix.qwix_utils.init_logger",
+                "vllm_jax.models.jax.utils.qwix.qwix_utils.init_logger",
                 return_value=MagicMock()
         ), patch(
-                "tpu_inference.utils.hbm_usage_gb",
+                "vllm_jax.utils.hbm_usage_gb",
                 return_value=[(0.0, 0.0), (0.0, 0.0)]
         ), patch(
-                "tpu_inference.models.jax.utils.qwix.qwix_utils.create_kv_caches",
+                "vllm_jax.models.jax.utils.qwix.qwix_utils.create_kv_caches",
                 return_value=self.mock_kv_caches
         ), patch(
-                "tpu_inference.models.jax.utils.qwix.qwix_utils.quantization_config_file_path_to_dict",
+                "vllm_jax.models.jax.utils.qwix.qwix_utils.quantization_config_file_path_to_dict",
                 return_value=self.qwix_config):
             returned_model = quantize_qwix.qwix_quantize_nnx_model(
                 model=self.model,
@@ -221,7 +221,7 @@ class TestApplyQwixQuantization(unittest.TestCase):
                       "Model should be returned as-is.")
         mock_nnx.jit.assert_not_called()
 
-    @patch('tpu_inference.models.common.model_loader.jax.jit')
+    @patch('vllm_jax.models.common.model_loader.jax.jit')
     def test_quantization_applied_from_dict(self, mock_jit):
         """
         Test that quantization is applied correctly when the config is a dictionary.
@@ -235,8 +235,7 @@ class TestApplyQwixQuantization(unittest.TestCase):
             }
         }
 
-        with patch('tpu_inference.utils.get_padded_num_heads',
-                   return_value=128):
+        with patch('vllm_jax.utils.get_padded_num_heads', return_value=128):
             apply_qwix_quantization(self.mock_vllm_config,
                                     self.mock_model,
                                     self.mock_rng,
@@ -303,10 +302,8 @@ class TestApplyQwixQuantizationLogic(unittest.TestCase):
         self.mock_rng = MagicMock(name="mock_rng")
         self.mock_mesh = MagicMock(name="mock_mesh", shape={"model": 1})
 
-    @patch(
-        'tpu_inference.models.jax.utils.qwix.qwix_utils.qwix_quantize_nnx_model'
-    )
-    @patch('tpu_inference.models.jax.utils.qwix.qwix_utils.utils')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.qwix_quantize_nnx_model')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.utils')
     def test_apply_qwix_quantization_with_layer_types_validation_error(
             self, mock_utils, mock_quantize_func):
         """Test that ValueError is raised when layer_types length doesn't match num_hidden_layers."""
@@ -336,10 +333,8 @@ class TestApplyQwixQuantizationLogic(unittest.TestCase):
                                                   self.mock_rng,
                                                   self.mock_mesh, False)
 
-    @patch(
-        'tpu_inference.models.jax.utils.qwix.qwix_utils.qwix_quantize_nnx_model'
-    )
-    @patch('tpu_inference.models.jax.utils.qwix.qwix_utils.utils')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.qwix_quantize_nnx_model')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.utils')
     def test_apply_qwix_quantization_with_layer_types_and_global_heads(
             self, mock_utils, mock_quantize_func):
         """Test layer_types correctly processes sliding and global kv heads."""
@@ -414,10 +409,8 @@ class TestApplyQwixQuantizationLogic(unittest.TestCase):
             self.mock_mesh, False)
         self.assertIs(result2, self.mock_model)
 
-    @patch(
-        'tpu_inference.models.jax.utils.qwix.qwix_utils.qwix_quantize_nnx_model'
-    )
-    @patch('tpu_inference.models.jax.utils.qwix.qwix_utils.utils')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.qwix_quantize_nnx_model')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.utils')
     def test_apply_to_abstract_model(self, mock_utils, mock_quantize_func):
         """Test quantization is correctly applied to an abstract model factory."""
         mock_utils.get_padded_num_heads.return_value = 8
@@ -529,10 +522,9 @@ class TestLoadRandomWeightsIntoQwixAbstractModel(unittest.TestCase):
             self.model.weight_loader.scale_dtype = jnp.float16
             self.model.weight_loader.scale_shape_map_for_random_weight_loading = {}
 
-    @patch('tpu_inference.models.jax.utils.qwix.qwix_utils.nnx.iter_graph')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.nnx.iter_graph')
     @patch(
-        'tpu_inference.models.jax.utils.qwix.qwix_utils.get_random_sharded_array'
-    )
+        'vllm_jax.models.jax.utils.qwix.qwix_utils.get_random_sharded_array')
     def test_successful_initialization(self, mock_get_random_array,
                                        mock_iter_graph):
         """Test that variables are correctly initialized."""
@@ -575,7 +567,7 @@ class TestLoadRandomWeightsIntoQwixAbstractModel(unittest.TestCase):
             quantize_qwix.load_random_weights_into_qwix_abstract_model(
                 self.rng, self.model, self.mesh, invalid_config)
 
-    @patch('tpu_inference.models.jax.utils.qwix.qwix_utils.nnx.iter_graph')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.nnx.iter_graph')
     def test_param_shape_setting_no_scale_map(self, mock_iter_graph):
         """Test correct scale shape calculation when not in the map."""
         with jax.set_mesh(self.mesh):
@@ -595,7 +587,7 @@ class TestLoadRandomWeightsIntoQwixAbstractModel(unittest.TestCase):
                 quantize_qwix.load_random_weights_into_qwix_abstract_model(
                     self.rng, self.model, self.mesh, self.quantization_config)
 
-    @patch('tpu_inference.models.jax.utils.qwix.qwix_utils.nnx.iter_graph')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.nnx.iter_graph')
     def test_param_shape_setting_with_scale_map(self, mock_iter_graph):
         """Test correct scale shape calculation when in the map."""
         with jax.set_mesh(self.mesh):
@@ -658,7 +650,7 @@ class TestLoadRandomWeightsIntoQwixAbstractModel(unittest.TestCase):
         mock_randint.assert_not_called()
         mock_normal.assert_called_once()
 
-    @patch("tpu_inference.models.jax.utils.qwix.qwix_utils.logger.warning")
+    @patch("vllm_jax.models.jax.utils.qwix.qwix_utils.logger.warning")
     @patch("jax.make_array_from_callback")
     def test_get_random_sharded_array_sharding_fallback(
             self, mock_make_array, mock_logger_warning):
@@ -701,8 +693,7 @@ class TestManualQwixQuantization(unittest.TestCase):
         self.calibration_method = 'max'
 
     @patch(
-        'tpu_inference.models.jax.utils.qwix.qwix_utils.ptq.create_quantized_param'
-    )
+        'vllm_jax.models.jax.utils.qwix.qwix_utils.ptq.create_quantized_param')
     def test_manually_quantize_qwix_weight(self, mock_create_param):
         """Test that manually_quantize_qwix_weight calls ptq.create_quantized_param correctly."""
         quantize_qwix.manually_quantize_qwix_weight(
@@ -727,7 +718,7 @@ class TestManualQwixQuantization(unittest.TestCase):
         self.assertEqual(passed_how_to_quantize.calibration_method,
                          self.calibration_method)
 
-    @patch('tpu_inference.models.jax.utils.qwix.qwix_utils.ptq.quantize_act')
+    @patch('vllm_jax.models.jax.utils.qwix.qwix_utils.ptq.quantize_act')
     @patch('qwix.pallas.get_current_rule')
     def test_manually_quantize_qwix_activation(self, mock_get_rule,
                                                mock_quantize_act):
@@ -904,12 +895,12 @@ class TestGetDefaultQwixQuantizationConfig(unittest.TestCase):
         # Patch the constants in the module where the function resides
         self.patchers = [
             patch(
-                "tpu_inference.models.jax.utils.qwix.qwix_utils.DEFAULT_LLAMA4_FP8_CONFIG",
+                "vllm_jax.models.jax.utils.qwix.qwix_utils.DEFAULT_LLAMA4_FP8_CONFIG",
                 self.mock_llama_config),
             patch(
-                "tpu_inference.models.jax.utils.qwix.qwix_utils.DEFAULT_GPT_OSS_FP4_CONFIG",
+                "vllm_jax.models.jax.utils.qwix.qwix_utils.DEFAULT_GPT_OSS_FP4_CONFIG",
                 self.mock_gpt_oss_config),
-            patch("tpu_inference.models.jax.utils.qwix.qwix_utils.logger",
+            patch("vllm_jax.models.jax.utils.qwix.qwix_utils.logger",
                   MagicMock())
         ]
         for p in self.patchers:

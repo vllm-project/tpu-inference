@@ -177,7 +177,7 @@ ray stop --force >/dev/null 2>&1 || true
 # receive a contiguous 2x2 tray even when /dev/vfio/* group IDs are interleaved.
 TOTAL_CHIPS_NEEDED=$(( NUM_HOSTS_PER_INSTANCE * 2 ))
 mapfile -t ORDERED_CHIPS < <(python3 -c '
-from tpu_inference.tpu_info import get_ordered_chip_ids
+from vllm_jax.tpu_info import get_ordered_chip_ids
 for chip_id in get_ordered_chip_ids():
     print(chip_id)
 ' 2>/dev/null || true)
@@ -276,7 +276,7 @@ start_instance() {
       --no-enable-prefix-caching \
       --max-num-batched-tokens 1024 \
       --tensor-parallel-size "${TENSOR_PARALLEL_SIZE}" \
-      --kv-transfer-config "{\"kv_connector\":\"TPUConnector\",\"kv_connector_module_path\":\"tpu_inference.distributed.tpu_connector\",\"kv_role\":\"${kv_role}\"}" \
+      --kv-transfer-config "{\"kv_connector\":\"TPUConnector\",\"kv_connector_module_path\":\"vllm_jax.distributed.tpu_connector\",\"kv_role\":\"${kv_role}\"}" \
       >"$LOG_DIR/${role}.txt" 2>&1 &
   PIDS+=($!)
   eval "${role^^}_VLLM_PID=$!"

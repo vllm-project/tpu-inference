@@ -20,7 +20,7 @@ import numpy as np
 from flax import nnx
 from jax.sharding import Mesh
 
-from tpu_inference.layers.jax.layers import DenseFFW, Embedder, RMSNorm
+from vllm_jax.layers.jax.layers import DenseFFW, Embedder, RMSNorm
 
 
 class TestLayers(unittest.TestCase):

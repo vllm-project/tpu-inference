@@ -46,16 +46,15 @@ class MockVllmConfig:
 
 @patch("vllm.v1.executor.ray_executor_v2.RayExecutorV2.__init__",
        lambda x, y: None)
-@patch("tpu_inference.executors.ray_distributed_executor_v2.ray")
-@patch("tpu_inference.executors.ray_distributed_executor_v2.current_platform")
-@patch("tpu_inference.executors.ray_distributed_executor_v2.get_ip",
+@patch("vllm_jax.executors.ray_distributed_executor_v2.ray")
+@patch("vllm_jax.executors.ray_distributed_executor_v2.current_platform")
+@patch("vllm_jax.executors.ray_distributed_executor_v2.get_ip",
        return_value="127.0.0.1")
-@patch(
-    "tpu_inference.executors.ray_distributed_executor_v2._wait_until_pg_ready")
+@patch("vllm_jax.executors.ray_distributed_executor_v2._wait_until_pg_ready")
 class TestTpuRayDistributedExecutorV2(unittest.TestCase):
 
     def setUp(self):
-        from tpu_inference.executors.ray_distributed_executor_v2 import \
+        from vllm_jax.executors.ray_distributed_executor_v2 import \
             RayDistributedExecutorV2
         self.RayDistributedExecutorV2 = RayDistributedExecutorV2
 
@@ -362,10 +361,10 @@ class TestTpuRayDistributedExecutorV2(unittest.TestCase):
         with patch(
                 "vllm.v1.executor.ray_executor_v2.RayExecutorV2._init_executor",
                 fake_super_init), patch(
-                    "tpu_inference.executors.ray_distributed_executor_v2."
+                    "vllm_jax.executors.ray_distributed_executor_v2."
                     "maybe_install_hybrid_coordinator_hooks"
                 ) as mock_hooks, patch(
-                    "tpu_inference.executors.ray_distributed_executor_v2."
+                    "vllm_jax.executors.ray_distributed_executor_v2."
                     "set_node_kv_ip_port") as mock_set_kv:
             try:
                 executor._init_executor()

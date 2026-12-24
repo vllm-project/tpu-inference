@@ -36,9 +36,9 @@ from tools.kernel.tuner.v1.common.tuner_datatypes import (RunConfig,
                                                           TuningCase,
                                                           TuningStatus)
 from tools.kernel.tuner.v1.common.tuning_case_logger import TuningCaseLogger
-from tpu_inference.kernels.sparse_core.ragged_gather_reduce_tuned_params import (
+from vllm_jax.kernels.sparse_core.ragged_gather_reduce_tuned_params import (
     TunableParams, TuningKey)
-from tpu_inference.kernels.sparse_core.ragged_gather_reduce_v2 import \
+from vllm_jax.kernels.sparse_core.ragged_gather_reduce_v2 import \
     ragged_gather_reduce
 
 logger = logging.getLogger(__name__)

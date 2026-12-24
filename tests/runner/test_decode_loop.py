@@ -21,18 +21,17 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu_inference import envs
-from tpu_inference.layers.common.attention_metadata import (
+from vllm_jax import envs
+from vllm_jax.layers.common.attention_metadata import (
     AttentionMetadata, GroupedAttentionMetadata, MambaMetadata)
-from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
-from tpu_inference.layers.jax.sample import sampling
-from tpu_inference.layers.jax.sample.sampling_metadata import \
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES
+from vllm_jax.layers.jax.sample import sampling
+from vllm_jax.layers.jax.sample.sampling_metadata import \
     TPUSupportedSamplingMetadata
-from tpu_inference.runner import decode_loop as decode_loop_module
-from tpu_inference.runner.decode_loop import (TpuSamplingState,
-                                              _decode_core_impl, _split_rngs,
-                                              _update_loop_state,
-                                              continue_decode)
+from vllm_jax.runner import decode_loop as decode_loop_module
+from vllm_jax.runner.decode_loop import (TpuSamplingState, _decode_core_impl,
+                                         _split_rngs, _update_loop_state,
+                                         continue_decode)
 
 
 def test_update_loop_state_basic():

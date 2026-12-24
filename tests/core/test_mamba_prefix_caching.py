@@ -18,9 +18,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tpu_inference.core.mamba_prefix_caching import (
-    mamba_manager_params, mamba_prefix_caching_enabled,
-    set_mamba_prefix_caching)
+from vllm_jax.core.mamba_prefix_caching import (mamba_manager_params,
+                                                mamba_prefix_caching_enabled,
+                                                set_mamba_prefix_caching)
 
 
 @dataclasses.dataclass

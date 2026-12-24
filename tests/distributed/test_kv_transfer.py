@@ -22,8 +22,7 @@ import numpy as np
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
-from tpu_inference.distributed.kv_transfer import (copy_to_host,
-                                                   multi_layer_copy)
+from vllm_jax.distributed.kv_transfer import copy_to_host, multi_layer_copy
 
 P = jax.sharding.PartitionSpec
 

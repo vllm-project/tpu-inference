@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu_inference.models.jax.utils.multi_modal_utils import (
+from vllm_jax.models.jax.utils.multi_modal_utils import (
     merge_multimodal_embeddings, normalize_mm_grid_thw,
     split_mm_embeddings_by_grid)
 

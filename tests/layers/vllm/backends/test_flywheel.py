@@ -22,16 +22,15 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import \
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from tpu_inference.layers.common import attention_backend
-from tpu_inference.layers.common.flywheel_attention import \
-    FlywheelAttentionBackend
-from tpu_inference.layers.common.flywheel_linear_attention import \
+from vllm_jax.layers.common import attention_backend
+from vllm_jax.layers.common.flywheel_attention import FlywheelAttentionBackend
+from vllm_jax.layers.common.flywheel_linear_attention import \
     FlywheelLinearAttentionBackend
-from tpu_inference.layers.vllm import register_layers
-from tpu_inference.layers.vllm.backends import flywheel
-from tpu_inference.layers.vllm.custom_ops.gdn_attention_op import \
+from vllm_jax.layers.vllm import register_layers
+from vllm_jax.layers.vllm.backends import flywheel
+from vllm_jax.layers.vllm.custom_ops.gdn_attention_op import \
     VllmGatedDeltaNetAttention
-from tpu_inference.platforms.tpu_platform import TpuPlatform
+from vllm_jax.platforms.tpu_platform import TpuPlatform
 
 FLYWHEEL_VLLM_BACKEND = f"{flywheel.__name__}.FlywheelPallasAttentionBackend"
 

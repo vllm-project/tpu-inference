@@ -24,8 +24,8 @@ from flax import nnx
 from jax.sharding import (Mesh, NamedSharding, PartitionSpec,
                           SingleDeviceSharding)
 
-from tpu_inference.layers.jax import JaxModule, JaxModuleList
-from tpu_inference.models.common.pathways_dummy_loader import (
+from vllm_jax.layers.jax import JaxModule, JaxModuleList
+from vllm_jax.models.common.pathways_dummy_loader import (
     _HIGH, _LOW, PathwaysDummyModelLoader, _process_weights_after_loading_jax,
     create_dummy_weights_on_tpu, is_pathways_dummy_load,
     load_dummy_weights_jax)
@@ -57,16 +57,15 @@ def single_device_mesh() -> Mesh:
 class TestIsPathwaysDummyLoad:
     """Tests for the is_pathways_dummy_load() helper function."""
 
-    @patch("tpu_inference.models.common.pathways_dummy_loader.vllm_envs")
+    @patch("vllm_jax.models.common.pathways_dummy_loader.vllm_envs")
     def test_returns_false_when_not_using_pathways(self, mock_envs):
         """Should return False when VLLM_TPU_USING_PATHWAYS is False."""
         mock_envs.VLLM_TPU_USING_PATHWAYS = False
         assert is_pathways_dummy_load() is False
 
     @patch(
-        "tpu_inference.models.common.pathways_dummy_loader.get_current_vllm_config"
-    )
-    @patch("tpu_inference.models.common.pathways_dummy_loader.vllm_envs")
+        "vllm_jax.models.common.pathways_dummy_loader.get_current_vllm_config")
+    @patch("vllm_jax.models.common.pathways_dummy_loader.vllm_envs")
     def test_returns_true_for_dummy_format(self, mock_envs, mock_get_config):
         """Should return True when using Pathways with load_format='dummy'."""
         mock_envs.VLLM_TPU_USING_PATHWAYS = True
@@ -76,9 +75,8 @@ class TestIsPathwaysDummyLoad:
         assert is_pathways_dummy_load() is True
 
     @patch(
-        "tpu_inference.models.common.pathways_dummy_loader.get_current_vllm_config"
-    )
-    @patch("tpu_inference.models.common.pathways_dummy_loader.vllm_envs")
+        "vllm_jax.models.common.pathways_dummy_loader.get_current_vllm_config")
+    @patch("vllm_jax.models.common.pathways_dummy_loader.vllm_envs")
     def test_returns_true_for_pathways_dummy_format(self, mock_envs,
                                                     mock_get_config):
         """Should return True when using Pathways with load_format='pathways_dummy'."""
@@ -89,9 +87,8 @@ class TestIsPathwaysDummyLoad:
         assert is_pathways_dummy_load() is True
 
     @patch(
-        "tpu_inference.models.common.pathways_dummy_loader.get_current_vllm_config"
-    )
-    @patch("tpu_inference.models.common.pathways_dummy_loader.vllm_envs")
+        "vllm_jax.models.common.pathways_dummy_loader.get_current_vllm_config")
+    @patch("vllm_jax.models.common.pathways_dummy_loader.vllm_envs")
     def test_returns_false_for_other_load_formats(self, mock_envs,
                                                   mock_get_config):
         """Should return False for non-dummy load formats even with Pathways."""
@@ -219,7 +216,7 @@ class TestLoadDummyWeightsJax:
         assert np.all(np.array(model.weight.value) == 0.0)
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
+                "vllm_jax.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
         ):
             load_dummy_weights_jax(model, mesh)
 
@@ -234,7 +231,7 @@ class TestLoadDummyWeightsJax:
         model = _NestedModel()
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
+                "vllm_jax.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
         ):
             load_dummy_weights_jax(model, mesh)
 
@@ -248,7 +245,7 @@ class TestLoadDummyWeightsJax:
         model = _SimpleLinear(4, 8)
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
+                "vllm_jax.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
         ) as mock_process:
             load_dummy_weights_jax(model, mesh)
             mock_process.assert_called_once_with(model)
@@ -258,7 +255,7 @@ class TestLoadDummyWeightsJax:
         model = _SimpleLinear(4, 8, dtype=jnp.bfloat16)
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
+                "vllm_jax.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
         ):
             load_dummy_weights_jax(model, mesh)
 
@@ -271,7 +268,7 @@ class TestLoadDummyWeightsJax:
         model.weight.set_metadata("sharding", sharding)
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
+                "vllm_jax.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
         ):
             load_dummy_weights_jax(model, mesh)
 
@@ -285,7 +282,7 @@ class TestLoadDummyWeightsJax:
         model.weight.set_metadata("sharding", SingleDeviceSharding(device))
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
+                "vllm_jax.models.common.pathways_dummy_loader._process_weights_after_loading_jax"
         ):
             load_dummy_weights_jax(model, mesh)
 
@@ -303,7 +300,7 @@ class TestProcessWeightsAfterLoadingJax:
 
     def test_calls_quant_method_process_weights(self):
         """Should call process_weights_after_loading on quant method."""
-        from tpu_inference.layers.jax.quantization import QuantizeMethodBase
+        from vllm_jax.layers.jax.quantization import QuantizeMethodBase
 
         # Create a concrete subclass of QuantizeMethodBase so isinstance checks pass
         class FakeQuantMethod(QuantizeMethodBase):
@@ -380,10 +377,10 @@ class TestPathwaysDummyModelLoader:
         model = _SimpleLinear(4, 8)
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader.load_dummy_weights_jax"
+                "vllm_jax.models.common.pathways_dummy_loader.load_dummy_weights_jax"
         ) as mock_load_jax:
             with patch(
-                    "tpu_inference.models.common.pathways_dummy_loader.jax.sharding.get_mesh",
+                    "vllm_jax.models.common.pathways_dummy_loader.jax.sharding.get_mesh",
                     return_value=mesh,
             ):
                 loader.load_weights(model, model_config=MagicMock())
@@ -399,7 +396,7 @@ class TestPathwaysDummyModelLoader:
         model = MagicMock()  # Not a JaxModule
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader.load_dummy_weights_jax"
+                "vllm_jax.models.common.pathways_dummy_loader.load_dummy_weights_jax"
         ) as mock_load_jax:
             loader.load_weights(model, model_config=MagicMock())
             mock_load_jax.assert_not_called()
@@ -411,7 +408,7 @@ class TestPathwaysDummyModelLoader:
         model = _SimpleLinear(4, 8)
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader.jax.sharding.get_mesh",
+                "vllm_jax.models.common.pathways_dummy_loader.jax.sharding.get_mesh",
                 return_value=None,
         ):
             with pytest.raises(RuntimeError, match="active JAX mesh"):
@@ -434,11 +431,11 @@ class TestPathwaysDummyModelLoader:
         mock_model.eval.return_value = mock_model
 
         with patch(
-                "tpu_inference.models.common.pathways_dummy_loader.initialize_model",
+                "vllm_jax.models.common.pathways_dummy_loader.initialize_model",
                 return_value=mock_model,
         ) as mock_init:
             with patch(
-                    "tpu_inference.models.common.pathways_dummy_loader.process_weights_after_loading"
+                    "vllm_jax.models.common.pathways_dummy_loader.process_weights_after_loading"
             ) as mock_process:
                 result = loader.load_model(
                     vllm_config=mock_vllm_config,

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for tpu_inference.models.vllm.transformers_backend.global_view."""
+"""Tests for vllm_jax.models.vllm.transformers_backend.global_view."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,7 +25,7 @@ from vllm.model_executor.models.transformers.fusers import \
 from vllm.model_executor.models.transformers.fusers import \
     packed_qkv as fusers_packed_qkv  # noqa: E402
 
-from tpu_inference.models.vllm import transformers_backend  # noqa: E402
+from vllm_jax.models.vllm import transformers_backend  # noqa: E402
 
 # codegemma-2b: 8 attention heads, 1 KV head.
 _MODEL_CONFIG = SimpleNamespace(use_mla=False,

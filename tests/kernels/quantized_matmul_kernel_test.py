@@ -5,9 +5,9 @@ import jax.numpy as jnp
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.quantized_matmul import (blockwise_kernel, kernel,
-                                                    tuned_block_sizes, util)
-from tpu_inference.layers.common.linear import xla_quantized_matmul
+from vllm_jax.kernels.quantized_matmul import (blockwise_kernel, kernel,
+                                               tuned_block_sizes, util)
+from vllm_jax.layers.common.linear import xla_quantized_matmul
 
 per_channel_kernel = kernel.quantized_matmul_kernel
 blockwise_kernel = blockwise_kernel.quantized_matmul_kernel

@@ -12,9 +12,9 @@ from vllm.config import (CacheConfig, DeviceConfig, ModelConfig,
                          VllmConfig)
 from vllm.config.load import LoadConfig
 
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.runner import utils as runner_utils
-from tpu_inference.spec_decode.jax.eagle3 import Eagle3Proposer
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.runner import utils as runner_utils
+from vllm_jax.spec_decode.jax.eagle3 import Eagle3Proposer
 
 # Use a real model dir for config, but we will mock model loading/execution
 model_dir = "meta-llama/Llama-3.1-8B-Instruct"
@@ -372,7 +372,7 @@ def test_update_inputs_for_loop_speculation_mrope():
 
 def test_get_draft_block_tables_dp_reordering():
     """Verify draft block tables are reordered per DP rank and zero-padded."""
-    from tpu_inference.spec_decode.jax.utils import get_draft_block_tables
+    from vllm_jax.spec_decode.jax.utils import get_draft_block_tables
 
     mock_runner = mock.MagicMock()
     mock_runner.dp_size = 2
@@ -495,9 +495,9 @@ def test_load_model_binds_target_weights_and_refreshes_on_resync():
     )
 
     with mock.patch(
-            "tpu_inference.spec_decode.jax.eagle3.get_model",
+            "vllm_jax.spec_decode.jax.eagle3.get_model",
             return_value=mock_iface) as mock_get_model, mock.patch(
-                "tpu_inference.spec_decode.jax.eagle3.resolve_model_impl_type",
+                "vllm_jax.spec_decode.jax.eagle3.resolve_model_impl_type",
                 return_value="flax_nnx"):
         proposer.load_model(target_state)
 

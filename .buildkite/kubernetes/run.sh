@@ -117,7 +117,7 @@ fi
 export WORKLOAD_IMAGE
 
 # A name the step has not set is skipped rather than injected empty -
-# tpu_inference rejects MODEL_IMPL_TYPE="" where it wants the variable absent.
+# vllm_jax rejects MODEL_IMPL_TYPE="" where it wants the variable absent.
 FORWARD=(
   # Left unset on purpose: naming an unset variable is how the launcher is asked
   # to read it from Secret Manager, so no value appears in this repo. Without

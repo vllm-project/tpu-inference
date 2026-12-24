@@ -171,16 +171,16 @@ export RUN_KERNEL_TESTS=0
 export RUN_KERNEL_COLLECTIVES_TESTS=0
 
 # Trigger general kernel tests if any of the following are modified:
-# - tpu_inference/kernels/* or tests/kernels/*
+# - vllm_jax/kernels/* or tests/kernels/*
 # - tests/conftest.py or requirements.txt
-if echo "$FILES_CHANGED" | grep -qE '^(tpu_inference/kernels|tests/kernels|tests/conftest.py|requirements.txt)'; then
+if echo "$FILES_CHANGED" | grep -qE '^(vllm_jax/kernels|tests/kernels|tests/conftest.py|requirements.txt)'; then
     export RUN_KERNEL_TESTS=1
 fi
 
 # Trigger collective-specific kernel tests if any of the following are modified:
-# - tpu_inference/kernels/collectives/* or tests/kernels/collectives/*
+# - vllm_jax/kernels/collectives/* or tests/kernels/collectives/*
 # - tests/conftest.py or requirements.txt
-if echo "$FILES_CHANGED" | grep -qE '^(tpu_inference/kernels/collectives|tests/kernels/collectives|tests/conftest.py|requirements.txt)'; then
+if echo "$FILES_CHANGED" | grep -qE '^(vllm_jax/kernels/collectives|tests/kernels/collectives|tests/conftest.py|requirements.txt)'; then
     export RUN_KERNEL_COLLECTIVES_TESTS=1
 fi
 

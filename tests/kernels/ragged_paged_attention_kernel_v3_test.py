@@ -21,10 +21,10 @@ from absl.testing import absltest, parameterized
 from jax._src import dtypes
 from jax._src import test_util as jtu
 
-from tpu_inference.kernels.ragged_paged_attention.v3.kernel import (
+from vllm_jax.kernels.ragged_paged_attention.v3.kernel import (
     ragged_paged_attention, ref_ragged_paged_attention)
-from tpu_inference.kernels.ragged_paged_attention.v3.util import (
-    align_to, cdiv, get_dtype_packing)
+from vllm_jax.kernels.ragged_paged_attention.v3.util import (align_to, cdiv,
+                                                             get_dtype_packing)
 
 jax.config.parse_flags_with_absl()
 
@@ -755,7 +755,7 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
         # get_default_block_sizes branches on the TPU version; pin it so the
         # test runs on any host (including CPU CI).
         self._patches = []
-        import tpu_inference.kernels.ragged_paged_attention.v3.kernel as k
+        import vllm_jax.kernels.ragged_paged_attention.v3.kernel as k
         self._k = k
         p = mock.patch.object(k, "get_tpu_version", return_value=7)
         p.start()
@@ -779,7 +779,7 @@ class GetDefaultBlockSizesTest(parameterized.TestCase):
                                                case=case)
 
     def test_kernel_has_no_env_dependency(self):
-        # The kernel module must not import tpu_inference.envs (self-contained).
+        # The kernel module must not import vllm_jax.envs (self-contained).
         import inspect
         src = inspect.getsource(self._k)
         self.assertNotIn("import envs", src)

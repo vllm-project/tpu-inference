@@ -14,7 +14,7 @@ The ingredients for integrating a new model type consist of:
 It is helpful to familiarize with the code organization before beginning model development:
 
 ```bash
-tpu_inference
+vllm_jax
 ├── layers
 │   ├── jax # Provide pre-implemented building blocks for vllm-jax models.
 │   │    ├── __init__.py # Definition of JaxModule to provide pytorch-like APIs (e.g. named_parameters)
@@ -33,11 +33,11 @@ tpu_inference
        └── utils
 ```
 
-- Registration of new Jax model types should be performed in [`tpu_inference/models/common/model_loader.py`](https://github.com/vllm-project/tpu-inference/blob/main/tpu_inference/models/common/model_loader.py)
-- New Jax model definitions should be added to [`tpu_inference/models/jax`](https://github.com/vllm-project/tpu-inference/tree/main/tpu_inference/models/jax).
-- Commonly used layers (e.g. embedding, feed-forward) can be imported from [`tpu_inference/layers/jax`](https://github.com/vllm-project/tpu-inference/tree/main/tpu_inference/layers/jax).
-- Model-specific layer implementations should be added directly to the modeling file itself (e.g. for DeepSeek-V3: [`tpu_inference/models/jax/deepseek_v3.py`](https://github.com/vllm-project/tpu-inference/blob/main/tpu_inference/models/jax/deepseek_v3.py)).
-- Custom (Qwix) quantization configs (yaml files) should be stored in [`tpu_inference/models/jax/utils/quantization/configs`](https://github.com/vllm-project/tpu-inference/tree/main/tpu_inference/models/jax/utils/quantization/configs).
+- Registration of new Jax model types should be performed in [`vllm_jax/models/common/model_loader.py`](https://github.com/vllm-project/tpu-inference/blob/main/vllm_jax/models/common/model_loader.py)
+- New Jax model definitions should be added to [`vllm_jax/models/jax`](https://github.com/vllm-project/tpu-inference/tree/main/vllm_jax/models/jax).
+- Commonly used layers (e.g. embedding, feed-forward) can be imported from [`vllm_jax/layers/jax`](https://github.com/vllm-project/tpu-inference/tree/main/vllm_jax/layers/jax).
+- Model-specific layer implementations should be added directly to the modeling file itself (e.g. for DeepSeek-V3: [`vllm_jax/models/jax/deepseek_v3.py`](https://github.com/vllm-project/tpu-inference/blob/main/vllm_jax/models/jax/deepseek_v3.py)).
+- Custom (Qwix) quantization configs (yaml files) should be stored in [`vllm_jax/models/jax/utils/quantization/configs`](https://github.com/vllm-project/tpu-inference/tree/main/vllm_jax/models/jax/utils/quantization/configs).
 
 ## Model Implementation
 

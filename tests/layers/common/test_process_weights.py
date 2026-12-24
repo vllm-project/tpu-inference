@@ -20,13 +20,13 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.common.process_weights.linear_weights import (
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.common.process_weights.linear_weights import (
     LinearWeights, shard_linear_weights)
-from tpu_inference.layers.common.process_weights.moe_weights import (
+from vllm_jax.layers.common.process_weights.moe_weights import (
     FusedMoEWeights, W13PaddingConfig, _process_quantized_moe_weights_impl,
     get_w13_padding_config, process_w13_for_gmm)
-from tpu_inference.layers.common.sharding import ShardingAxisName
+from vllm_jax.layers.common.sharding import ShardingAxisName
 
 
 class TestProcessWeights(unittest.TestCase):

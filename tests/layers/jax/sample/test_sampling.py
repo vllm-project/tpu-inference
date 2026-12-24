@@ -17,7 +17,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
-# /home/pooyam/tpu_inference/tests/models/jax/layers/test_sampling.py
+# /home/pooyam/vllm_jax/tests/models/jax/layers/test_sampling.py
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -27,13 +27,12 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 from vllm.v1.outputs import LogprobsTensors
 
-from tpu_inference import envs
-from tpu_inference.layers.common.binary_search import topp_mask
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  ShardingAxisName,
-                                                  ShardingAxisNameBase)
-from tpu_inference.layers.jax.sample import sampling
-from tpu_inference.layers.jax.sample.sampling import (
+from vllm_jax import envs
+from vllm_jax.layers.common.binary_search import topp_mask
+from vllm_jax.layers.common.sharding import (MESH_AXIS_NAMES, ShardingAxisName,
+                                             ShardingAxisNameBase)
+from vllm_jax.layers.jax.sample import sampling
+from vllm_jax.layers.jax.sample.sampling import (
     PromptLogprobsAsyncData, PromptLogprobsReqSnap, _apply_sampling_transforms,
     _apply_sampling_transforms_microbatched, _can_sample_distributed,
     _distributed_sampling_fits, _distributed_topk_sample,
@@ -41,7 +40,7 @@ from tpu_inference.layers.jax.sample.sampling import (
     _topk_prefilter_chunk, _topp_mask_sorted, compute_logprobs,
     compute_prompt_logprobs, distributed_sampling_allowed, gather_logprobs,
     sample, with_distributed_sampling_support)
-from tpu_inference.layers.jax.sample.sampling_metadata import \
+from vllm_jax.layers.jax.sample.sampling_metadata import \
     TPUSupportedSamplingMetadata
 
 
@@ -620,7 +619,7 @@ class TestProcessedLogprobs:
     def test_decode_loop_sampler_keeps_tokens_sharded(self):
         """The fused decode loop consumes the tokens inside its own jit, so
         its sampler opts in."""
-        from tpu_inference.runner import decode_loop
+        from vllm_jax.runner import decode_loop
         mesh = self._local_dp_mesh()
         batch_size = mesh.shape["data"] * 4
         logits = jax.random.normal(jax.random.key(3), (batch_size, 512),
@@ -904,8 +903,8 @@ def test_prompt_targets_do_not_cross_a_chunk_boundary():
     """
     from unittest.mock import MagicMock
 
-    from tpu_inference.layers.jax.sample.sampling import (
-        PromptLogprobsReqSnap, _build_prompt_target_ids)
+    from vllm_jax.layers.jax.sample.sampling import (PromptLogprobsReqSnap,
+                                                     _build_prompt_target_ids)
 
     def snap(offset, start_idx, num_logits, prompt_token_ids):
         st = MagicMock()

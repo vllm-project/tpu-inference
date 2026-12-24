@@ -24,19 +24,19 @@ from jax.sharding import Mesh
 from vllm.config import ModelConfig, VllmConfig
 
 from tests.layers.common import utils as test_utils
-from tpu_inference.layers.common.moe import MoEBackend
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  ShardingAxisNameBase)
-from tpu_inference.layers.jax.linear import (JaxEinsum, JaxLinear,
-                                             JaxMergedColumnParallelLinear)
-from tpu_inference.layers.jax.moe.moe import JaxMoE
-from tpu_inference.layers.jax.quantization.configs import QuantLinearConfig
+from vllm_jax.layers.common.moe import MoEBackend
+from vllm_jax.layers.common.sharding import (MESH_AXIS_NAMES,
+                                             ShardingAxisNameBase)
+from vllm_jax.layers.jax.linear import (JaxEinsum, JaxLinear,
+                                        JaxMergedColumnParallelLinear)
+from vllm_jax.layers.jax.moe.moe import JaxMoE
+from vllm_jax.layers.jax.quantization.configs import QuantLinearConfig
 # yapf: disable
-from tpu_inference.layers.jax.quantization.fp8 import (
-    Fp8Config, Fp8TensorwiseLinearMethod)
-from tpu_inference.layers.jax.quantization.unquantized import \
+from vllm_jax.layers.jax.quantization.fp8 import (Fp8Config,
+                                                  Fp8TensorwiseLinearMethod)
+from vllm_jax.layers.jax.quantization.unquantized import \
     UnquantizedLinearMethod
-from tpu_inference.models.jax.deepseek_v3 import DeepSeekV3Router
+from vllm_jax.models.jax.deepseek_v3 import DeepSeekV3Router
 
 
 def quantize_to_fp8_block_3d(weight: jax.Array,

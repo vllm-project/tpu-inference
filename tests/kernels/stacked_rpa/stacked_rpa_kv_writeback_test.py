@@ -29,7 +29,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu_inference.kernels.experimental.stacked_rpa import wrapper
+from vllm_jax.kernels.experimental.stacked_rpa import wrapper
 
 NUM_KV_HEADS = 1
 NUM_Q_HEADS = 8

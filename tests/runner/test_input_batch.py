@@ -19,7 +19,7 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
-from tpu_inference.runner.input_batch import CachedRequestState, InputBatch
+from vllm_jax.runner.input_batch import CachedRequestState, InputBatch
 
 # Default parameters for creating InputBatch instances in tests
 MAX_NUM_REQS = 8
@@ -761,7 +761,7 @@ def test_mamba_scratch_pool_at_top_of_each_shard():
     """With `scratch_slots_per_rank` set (align mode + spec decode), request
     slot groups come from the top of each rank's shard so the rows below stay
     free for the scheduler's mamba block pool."""
-    from tpu_inference.layers.common.attention_metadata import \
+    from vllm_jax.layers.common.attention_metadata import \
         MAMBA_READ_OFFSET_FROM_BLOCK_TABLE
 
     # 2 DP ranks, 2 requests/rank, stride 4 (3 spec tokens) -> 8 scratch rows

@@ -11,13 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""BVT unit tests for the ``vllm_jax`` <-> ``tpu_inference`` singleton alias
-and transitional empty meta-package definitions."""
+"""BVT unit tests for ``tpu_inference``, the package's former name, resolving
+to ``vllm_jax`` (``vllm_jax/_legacy_alias.py``), and for the transitional empty
+meta-package definitions."""
 
 import os
 import subprocess
 import sys
 import textwrap
+import warnings
 from pathlib import Path
 
 import pytest
@@ -64,13 +66,13 @@ def test_import_vllm_jax_first_preserves_singleton_identity() -> None:
         assert vllm_jax is tpu_inference
         assert sys.modules["vllm_jax"] is sys.modules["tpu_inference"]
         assert vj_envs is ti_envs
-        # `from vllm_jax import envs` reads the existing attribute and
+        # `from tpu_inference import envs` reads the existing attribute and
         # registers no sys.modules entry; import the submodule to check it.
-        import vllm_jax.envs
+        import tpu_inference.envs
         assert sys.modules["vllm_jax.envs"] is sys.modules["tpu_inference.envs"]
         assert vj_init_logger is ti_init_logger
-        assert vllm_jax.__name__ == "tpu_inference"
-        assert vj_envs.__name__ == "tpu_inference.envs"
+        assert vllm_jax.__name__ == "vllm_jax"
+        assert vj_envs.__name__ == "vllm_jax.envs"
 
         alias_warnings = [
             w for w in caught
@@ -93,10 +95,17 @@ def test_import_tpu_inference_first_preserves_singleton_identity() -> None:
         assert tpu_inference is vllm_jax
         assert sys.modules["vllm_jax"] is sys.modules["tpu_inference"]
         assert ti_envs is vj_envs
-        # `from vllm_jax import envs` reads the existing attribute and
+        # `from tpu_inference import envs` reads the existing attribute and
         # registers no sys.modules entry; import the submodule to check it.
-        import vllm_jax.envs
+        import tpu_inference.envs
         assert sys.modules["vllm_jax.envs"] is sys.modules["tpu_inference.envs"]
+
+        # The class path a vLLM from before the rename asks for.
+        import importlib
+        former = importlib.import_module("tpu_inference.platforms.tpu_platform")
+        import vllm_jax.platforms.tpu_platform
+        assert former is vllm_jax.platforms.tpu_platform
+        assert former.TpuPlatform.__module__ == "vllm_jax.platforms.tpu_platform"
     """)
 
 
@@ -109,16 +118,45 @@ def test_find_spec_and_deep_submodule_import() -> None:
         assert "vllm_jax" not in sys.modules
         assert "tpu_inference" not in sys.modules
 
-        root_spec = importlib.util.find_spec("vllm_jax")
+        root_spec = importlib.util.find_spec("tpu_inference")
         assert root_spec is not None
 
-        sub_spec = importlib.util.find_spec("vllm_jax.envs")
+        sub_spec = importlib.util.find_spec("tpu_inference.envs")
         assert sub_spec is not None
 
-        import vllm_jax.envs
+        import tpu_inference.envs
         assert sys.modules["vllm_jax"] is sys.modules["tpu_inference"]
         assert sys.modules["vllm_jax.envs"] is sys.modules["tpu_inference.envs"]
     """)
+
+
+@pytest.mark.bvt
+def test_module_path_in_the_former_name_maps_to_vllm_jax() -> None:
+    from vllm_jax._legacy_alias import canonical_module_path
+
+    assert (
+        canonical_module_path("tpu_inference.offload.tpu_offload_connector") ==
+        "vllm_jax.offload.tpu_offload_connector")
+    assert canonical_module_path("tpu_inference") == "vllm_jax"
+    for unchanged in ("vllm_jax.offload.tpu_offload_connector",
+                      "tpu_inference_extra.connector",
+                      "other.tpu_inference.connector", None):
+        assert canonical_module_path(unchanged) == unchanged
+
+
+@pytest.mark.bvt
+def test_module_path_in_the_former_name_warns() -> None:
+    from vllm_jax._legacy_alias import warn_if_former_name
+
+    setting = "kv_connector_module_path"
+    with pytest.warns(FutureWarning,
+                      match="vllm_jax.distributed.tpu_connector"):
+        warn_if_former_name("tpu_inference.distributed.tpu_connector", setting)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warn_if_former_name("vllm_jax.distributed.tpu_connector", setting)
+        warn_if_former_name(None, setting)
 
 
 @pytest.mark.bvt

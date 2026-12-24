@@ -15,12 +15,13 @@ from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig,
                                         KVCacheGroup, MambaSpec)
 from vllm.v1.request import Request, RequestStatus
 
-from tpu_inference.core.hybrid_coordinator import (
+from vllm_jax.core.mamba_prefix_caching import (mamba_manager_params,
+                                                set_mamba_prefix_caching)
+
+from vllm_jax.core.hybrid_coordinator import (  # isort: skip
     MambaBlockPool, MirrorMambaBlockPool, TPUDualBlockPool,
     TPUHybridKVCacheCoordinator, TPUKVCacheManager,
     install_hybrid_coordinator_hooks, set_mamba_num_blocks)
-from tpu_inference.core.mamba_prefix_caching import (mamba_manager_params,
-                                                     set_mamba_prefix_caching)
 
 
 def _make_mock_hybrid_kv_cache_config(
@@ -623,7 +624,7 @@ class TestHybridCoordinatorHooks:
         assert callable(coord_mod.get_kv_cache_coordinator)
 
     def test_tpu_get_kv_cache_coordinator_resolves_from_global(self):
-        from tpu_inference.core.hybrid_coordinator import (
+        from vllm_jax.core.hybrid_coordinator import (
             TPUHybridKVCacheCoordinator, set_mamba_num_blocks,
             tpu_get_kv_cache_coordinator)
 
@@ -652,7 +653,7 @@ class TestHybridCoordinatorHooks:
         scheduler budget (`>= 2`, up to `custom_mamba_cache_multiplier`), while
         runner-side verify-window scratch slots are sized separately via
         `gdn_spec_scratch_slots_per_rank` / `gdn_spec_scratch_num_blocks`."""
-        from tpu_inference.core.hybrid_coordinator import (
+        from vllm_jax.core.hybrid_coordinator import (
             DEFAULT_MAMBA_CACHE_MULTIPLIER, gdn_spec_scratch_num_blocks,
             gdn_spec_scratch_slots_per_rank, mamba_blocks_per_request)
 
@@ -689,9 +690,8 @@ class TestHybridCoordinatorHooks:
                                            dp_size=2) == 0
 
     def test_propagate_mamba_num_blocks_publishes_worker_value(self):
-        import tpu_inference.core.hybrid_coordinator as hc_mod
-        from tpu_inference.core.hybrid_coordinator import \
-            propagate_mamba_num_blocks
+        import vllm_jax.core.hybrid_coordinator as hc_mod
+        from vllm_jax.core.hybrid_coordinator import propagate_mamba_num_blocks
 
         hc_mod._GLOBAL_MAMBA_NUM_BLOCKS = None
         cfg = _make_mock_hybrid_kv_cache_config(num_attn_blocks=100,
@@ -722,9 +722,8 @@ class TestHybridCoordinatorHooks:
         assert hc_mod.get_mamba_num_blocks() is None
 
     def test_executor_mixin_publishes_after_workers_allocate(self):
-        import tpu_inference.core.hybrid_coordinator as hc_mod
-        from tpu_inference.core.hybrid_coordinator import \
-            MambaPoolSyncExecutorMixin
+        import vllm_jax.core.hybrid_coordinator as hc_mod
+        from vllm_jax.core.hybrid_coordinator import MambaPoolSyncExecutorMixin
 
         cfg = _make_mock_hybrid_kv_cache_config(num_attn_blocks=100,
                                                 mamba_num_blocks=None)
@@ -756,8 +755,7 @@ class TestHybridCoordinatorHooks:
         assert hc_mod.get_mamba_num_blocks() == 640
 
     def test_executor_mixin_publishes_num_gpu_blocks_override(self):
-        from tpu_inference.core.hybrid_coordinator import \
-            MambaPoolSyncExecutorMixin
+        from vllm_jax.core.hybrid_coordinator import MambaPoolSyncExecutorMixin
 
         vllm_config = _make_mock_vllm_config(dp_size=1, max_num_seqs=8)
         vllm_config.cache_config.num_gpu_blocks_override = None
@@ -783,8 +781,8 @@ class TestHybridCoordinatorHooks:
         assert vllm_config.cache_config.num_gpu_blocks_override == 3456
 
     def test_tpu_get_kv_cache_coordinator_resolves_from_kv_cache_config(self):
-        import tpu_inference.core.hybrid_coordinator as hc_mod
-        from tpu_inference.core.hybrid_coordinator import \
+        import vllm_jax.core.hybrid_coordinator as hc_mod
+        from vllm_jax.core.hybrid_coordinator import \
             tpu_get_kv_cache_coordinator
 
         hc_mod._GLOBAL_MAMBA_NUM_BLOCKS = None
@@ -797,7 +795,7 @@ class TestHybridCoordinatorHooks:
     def test_maybe_install_hooks_gated_on_align_prefix_caching(self):
         from unittest.mock import patch
 
-        import tpu_inference.core.hybrid_coordinator as hc_mod
+        import vllm_jax.core.hybrid_coordinator as hc_mod
 
         vllm_config = _make_mock_vllm_config(dp_size=1, max_num_seqs=8)
         vllm_config.cache_config.enable_prefix_caching = True
@@ -814,8 +812,8 @@ class TestHybridCoordinatorHooks:
     def test_tpu_get_kv_cache_coordinator_raises_if_missing(self):
         import pytest
 
-        import tpu_inference.core.hybrid_coordinator as hc_mod
-        from tpu_inference.core.hybrid_coordinator import \
+        import vllm_jax.core.hybrid_coordinator as hc_mod
+        from vllm_jax.core.hybrid_coordinator import \
             tpu_get_kv_cache_coordinator
         hc_mod._GLOBAL_MAMBA_NUM_BLOCKS = None
 

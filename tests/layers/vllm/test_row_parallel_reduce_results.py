@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tpu_inference.layers.vllm.custom_ops.linear import VllmRowParallelLinear
+from vllm_jax.layers.vllm.custom_ops.linear import VllmRowParallelLinear
 
 
 def _bare_layer(reduce_results: bool) -> VllmRowParallelLinear:

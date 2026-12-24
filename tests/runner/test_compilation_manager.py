@@ -9,16 +9,13 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh, PartitionSpec
 
-from tpu_inference.layers.common.attention_metadata import \
-    SharedAttentionMetadata
-from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
-                                                  ShardingAxisName)
-from tpu_inference.layers.jax.sample.sampling import \
-    logprobs_use_processed_logits
-from tpu_inference.layers.jax.sample.sampling_metadata import \
+from vllm_jax.layers.common.attention_metadata import SharedAttentionMetadata
+from vllm_jax.layers.common.sharding import MESH_AXIS_NAMES, ShardingAxisName
+from vllm_jax.layers.jax.sample.sampling import logprobs_use_processed_logits
+from vllm_jax.layers.jax.sample.sampling_metadata import \
     TPUSupportedSamplingMetadata
-from tpu_inference.runner.compilation_manager import (CompilationManager,
-                                                      _describe_signature)
+from vllm_jax.runner.compilation_manager import (CompilationManager,
+                                                 _describe_signature)
 
 
 class TestDescribeSignature:
@@ -166,7 +163,7 @@ class TestMultiHostLockstep:
             ()), (), {}, None)]
         manager = self._manager(tasks)
         with mock.patch("jax.process_count", return_value=2), mock.patch(
-                "tpu_inference.runner.compilation_manager.multihost_utils."
+                "vllm_jax.runner.compilation_manager.multihost_utils."
                 "sync_global_devices",
                 side_effect=lambda name: events.append(name)):
             manager._flush_compilations()
@@ -175,7 +172,7 @@ class TestMultiHostLockstep:
     def test_no_barrier_on_single_host(self):
         manager = self._manager([])
         with mock.patch("jax.process_count", return_value=1), mock.patch(
-                "tpu_inference.runner.compilation_manager.multihost_utils."
+                "vllm_jax.runner.compilation_manager.multihost_utils."
                 "sync_global_devices") as mock_sync:
             manager._flush_compilations()
         mock_sync.assert_not_called()

@@ -28,9 +28,9 @@ from jax.sharding import PartitionSpec as P
 
 from tests.layers.common.test_moe_hierarchical_dispatch import (
     _make_mesh, _sharded_hidden_states, requires_8_devices)
-from tpu_inference.layers.common import fused_moe_gmm
-from tpu_inference.layers.common.sharding import (ShardingAxisName,
-                                                  ShardingAxisNameBase)
+from vllm_jax.layers.common import fused_moe_gmm
+from vllm_jax.layers.common.sharding import (ShardingAxisName,
+                                             ShardingAxisNameBase)
 
 
 @pytest.fixture(autouse=True)

@@ -17,10 +17,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu_inference.layers.common.attention_metadata import AttentionMetadata
-from tpu_inference.layers.common.dflash_attention_interface import \
+from vllm_jax.layers.common.attention_metadata import AttentionMetadata
+from vllm_jax.layers.common.dflash_attention_interface import \
     dflash_concat_attention
-from tpu_inference.models.jax.qwen3_dflash import Qwen3DFlashAttention
+from vllm_jax.models.jax.qwen3_dflash import Qwen3DFlashAttention
 
 
 def _make_attention_metadata(query_start_loc: list[int]) -> AttentionMetadata:
@@ -189,9 +189,9 @@ def test_qwen3_dflash_attention_concat_impl(monkeypatch):
         else:
             return kv_cache + 2.0, jnp.full_like(q, 7.0)
 
-    monkeypatch.setattr("tpu_inference.models.jax.qwen3_dflash.apply_rope",
+    monkeypatch.setattr("vllm_jax.models.jax.qwen3_dflash.apply_rope",
                         lambda x, *_args, **_kwargs: x)
-    monkeypatch.setattr("tpu_inference.models.jax.qwen3_dflash.attention",
+    monkeypatch.setattr("vllm_jax.models.jax.qwen3_dflash.attention",
                         fake_attention)
 
     attention = _build_stub_attention("concat_dense")
@@ -255,9 +255,9 @@ def test_qwen3_dflash_attention_additive_legacy_impl(monkeypatch):
     def fail_concat(*_args, **_kwargs):
         raise AssertionError("concat path should not run for additive_legacy")
 
-    monkeypatch.setattr("tpu_inference.models.jax.qwen3_dflash.apply_rope",
+    monkeypatch.setattr("vllm_jax.models.jax.qwen3_dflash.apply_rope",
                         lambda x, *_args, **_kwargs: x)
-    monkeypatch.setattr("tpu_inference.models.jax.qwen3_dflash.attention",
+    monkeypatch.setattr("vllm_jax.models.jax.qwen3_dflash.attention",
                         fake_attention)
 
     attention = _build_stub_attention("additive_legacy")
@@ -283,7 +283,7 @@ def test_qwen3_dflash_attention_unknown_impl_raises(monkeypatch):
     target_hidden_states = jnp.array([[[3.0]], [[4.0]]], dtype=jnp.float32)
     kv_cache = jnp.array([0.0], dtype=jnp.float32)
 
-    monkeypatch.setattr("tpu_inference.models.jax.qwen3_dflash.apply_rope",
+    monkeypatch.setattr("vllm_jax.models.jax.qwen3_dflash.apply_rope",
                         lambda x, *_args, **_kwargs: x)
 
     attention = _build_stub_attention("bad_impl")
