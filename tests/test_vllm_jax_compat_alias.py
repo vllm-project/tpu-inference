@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import warnings
 from pathlib import Path
 
 import pytest
@@ -141,6 +142,21 @@ def test_module_path_in_the_former_name_maps_to_vllm_jax() -> None:
                       "tpu_inference_extra.connector",
                       "other.tpu_inference.connector", None):
         assert canonical_module_path(unchanged) == unchanged
+
+
+@pytest.mark.bvt
+def test_module_path_in_the_former_name_warns() -> None:
+    from vllm_jax._legacy_alias import warn_if_former_name
+
+    setting = "kv_connector_module_path"
+    with pytest.warns(FutureWarning,
+                      match="vllm_jax.distributed.tpu_connector"):
+        warn_if_former_name("tpu_inference.distributed.tpu_connector", setting)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warn_if_former_name("vllm_jax.distributed.tpu_connector", setting)
+        warn_if_former_name(None, setting)
 
 
 @pytest.mark.bvt

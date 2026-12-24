@@ -28,6 +28,7 @@ import importlib.abc
 import importlib.machinery
 import importlib.util
 import sys
+import warnings
 from types import ModuleType
 
 _CANONICAL = "vllm_jax"
@@ -122,3 +123,20 @@ def canonical_module_path(path: str | None) -> str | None:
                              or path.startswith(f"{_LEGACY}.")):
         return _CANONICAL + path[len(_LEGACY):]
     return path
+
+
+def warn_if_former_name(path: str | None, setting: str) -> None:
+    """Warn when ``path``, the value of ``setting``, uses the former name.
+
+    Only for a path a user typed. An import of ``tpu_inference`` stays
+    silent, because vLLM from before the rename does that itself.
+    """
+    if not isinstance(path, str):
+        return
+    canonical = canonical_module_path(path)
+    if canonical != path:
+        warnings.warn(
+            f"{setting}={path!r} uses the package's former name, which a "
+            f"later release removes. Use {canonical!r}.",
+            FutureWarning,
+            stacklevel=2)
