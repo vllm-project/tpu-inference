@@ -384,6 +384,117 @@ class TokamaxGDNAttentionTest(gdn_attention_v3_test.GDNAttentionTest):
                                    rtol=2e-2,
                                    atol=2e-2)
 
+    def test_run_jax_gdn_attention_fp32_4d_conv_state(self):
+        """Runs run_jax_gdn_attention with 4D float32 conv_state."""
+        n_kq, n_v, d_k, d_v, kernel_size = 2, 8, 128, 128, 4
+        conv_dim = 2 * n_kq * d_k + n_v * d_v
+        lengths = [1, 1, 1, 1, 128, 160]
+        num_seqs = len(lengths)
+        num_tokens = sum(lengths)
+        q_loc = jnp.array(np.concatenate([[0], np.cumsum(lengths)]),
+                          dtype=jnp.int32)
+        distribution = jnp.array([4, 4, num_seqs], dtype=jnp.int32)
+        seq_lens = jnp.array([32, 17, 9, 64, 128, 224], dtype=jnp.int32)
+        read_state_indices = jnp.arange(1, num_seqs + 1, dtype=jnp.int32)
+        state_indices = jnp.arange(num_seqs + 1,
+                                   2 * num_seqs + 1,
+                                   dtype=jnp.int32)
+        num_blocks = 2 * num_seqs + 2
+
+        rngs = iter(jax.random.split(jax.random.key(43), 10))
+        qkv = jax.random.normal(next(rngs), (num_tokens, conv_dim),
+                                dtype=jnp.bfloat16)
+        b = jax.random.normal(next(rngs), (num_tokens, n_v),
+                              dtype=jnp.bfloat16)
+        a = jax.random.normal(next(rngs), (num_tokens, n_v),
+                              dtype=jnp.bfloat16)
+        conv_state_3d = jax.random.normal(
+            next(rngs),
+            (num_blocks, kernel_size - 1, conv_dim),
+            dtype=jnp.float32,
+        )
+        conv_state_4d = conv_state_3d[:, :, None, :]
+        recurrent_state = jax.random.normal(next(rngs),
+                                            (num_blocks, n_v, d_k, d_v),
+                                            dtype=jnp.float32) * 0.1
+        conv_weight = jax.random.normal(next(rngs), (conv_dim, 1, kernel_size),
+                                        dtype=jnp.bfloat16)
+        conv_bias = jax.random.normal(next(rngs), (conv_dim, ),
+                                      dtype=jnp.bfloat16)
+        a_log = jax.random.normal(next(rngs), (n_v, ), dtype=jnp.float32)
+        dt_bias = jax.random.normal(next(rngs), (n_v, ), dtype=jnp.float32)
+
+        devices = np.array([jax.devices()[0]]).reshape(
+            (1, ) * len(MESH_AXIS_NAMES))
+        mesh = Mesh(devices, MESH_AXIS_NAMES)
+
+        (new_conv, new_rec), out = gdn_attention.run_jax_gdn_attention(
+            j_mixed_qkv=qkv,
+            j_b=b,
+            j_a=a,
+            conv_state=conv_state_4d,
+            recurrent_state=recurrent_state,
+            j_conv_weight=conv_weight,
+            j_conv_bias=conv_bias,
+            j_A_log=a_log,
+            j_dt_bias=dt_bias,
+            state_indices=state_indices,
+            query_start_loc=q_loc,
+            distribution=distribution,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            mesh=mesh,
+            read_state_indices=read_state_indices,
+        )
+
+        (ref_conv, ref_rec), ref_out = gdn_attention_v3_test.gdn_attention_ref(
+            qkv=qkv,
+            b=b,
+            a=a,
+            conv_state=conv_state_3d,
+            recurrent_state=recurrent_state,
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=q_loc,
+            state_indices=state_indices,
+            distribution=distribution,
+            seq_lens=seq_lens,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            read_state_indices=read_state_indices,
+        )
+
+        self.assertEqual(out.dtype, jnp.bfloat16)
+        self.assertEqual(new_conv.shape, conv_state_4d.shape)
+        self.assertEqual(new_conv.dtype, jnp.float32)
+        self.assertEqual(new_rec.dtype, jnp.float32)
+        np.testing.assert_allclose(out.astype(jnp.float32),
+                                   ref_out.astype(jnp.float32),
+                                   rtol=2e-2,
+                                   atol=2e-2)
+        np.testing.assert_allclose(new_conv[state_indices, :, 0, :],
+                                   ref_conv[state_indices].astype(jnp.float32),
+                                   rtol=2e-2,
+                                   atol=2e-2)
+        np.testing.assert_allclose(new_rec[state_indices],
+                                   ref_rec[state_indices],
+                                   rtol=2e-2,
+                                   atol=2e-2)
+        # Cached read slots remain untouched when writing into distinct slots.
+        np.testing.assert_array_equal(new_conv[read_state_indices],
+                                      conv_state_4d[read_state_indices])
+        np.testing.assert_array_equal(new_rec[read_state_indices],
+                                      recurrent_state[read_state_indices])
+
 
 if __name__ == "__main__":
     absltest.main()
