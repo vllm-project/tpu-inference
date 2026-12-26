@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import io
 import logging
 from types import SimpleNamespace
@@ -2419,3 +2420,165 @@ def test_shard_sampled_tokens(speculative, async_scheduling, expected):
         speculative_config=object() if speculative else None,
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling))
     assert TPUModelRunner.shard_sampled_tokens.fget(runner) is expected
+
+
+def test_update_placeholder_spec_decode_excludes_discarded_reqs():
+    """Chunked-prefill requests in discard_sampled_tokens_req_indices must not
+    be re-inserted into placeholder_req_id_to_index when spec_decode_metadata
+    is present."""
+    decode_state = SimpleNamespace(req_id="req_decode", output_token_ids=[1])
+    prefill_state = SimpleNamespace(req_id="req_prefill", output_token_ids=[])
+    runner = SimpleNamespace(
+        dp_size=1,
+        max_num_reqs=4,
+        max_model_len=128,
+        input_batch=SimpleNamespace(
+            num_tokens_no_spec=np.array([10, 20, 0, 0], dtype=np.int32),
+            num_tokens=np.array([10, 20, 0, 0], dtype=np.int32),
+        ),
+    )
+    scheduler_output = SimpleNamespace(
+        scheduled_spec_decode_tokens={"req_decode": [11, 12, 13]})
+    spec_decode_metadata = SimpleNamespace(
+        req_ids_dp={0: ["req_decode", "req_prefill"]})
+
+    placeholders = TPUModelRunner._update_placeholder(
+        runner,
+        discard_sampled_tokens_req_indices=[1],
+        request_seq_lens=[(0, decode_state, 10), (1, prefill_state, 20)],
+        scheduler_output=scheduler_output,
+        logits_indices_selector=None,
+        spec_decode_metadata=spec_decode_metadata,
+    )
+    assert placeholders == {"req_decode": 0}
+    assert prefill_state.output_token_ids == []
+    assert len(decode_state.output_token_ids) == 5
+
+
+def test_prepare_async_token_substitution_skips_preempted_and_resumed_prefill(
+):
+    """Preempted-and-resumed requests (replaced CachedRequestState or still
+    re-prefilling previously generated tokens where
+    num_computed_tokens >= num_prompt_tokens but < len(prefill_token_ids))
+    must skip async token substitution instead of hitting AssertionError."""
+    old_replaced = SimpleNamespace(req_id="req_replaced",
+                                   prefill_token_ids=[1] * 10)
+    new_replaced = SimpleNamespace(req_id="req_replaced",
+                                   prefill_token_ids=[1] * 25)
+    resumed_prefill = SimpleNamespace(req_id="req_resumed_prefill",
+                                      prefill_token_ids=[1] * 30)
+    live_decode = SimpleNamespace(req_id="req_decode",
+                                  prefill_token_ids=[1] * 10)
+
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        requests={
+            "req_replaced": new_replaced,
+            "req_resumed_prefill": resumed_prefill,
+            "req_decode": live_decode,
+        },
+        input_batch=SimpleNamespace(
+            req_id_to_index={
+                "req_replaced": 0,
+                "req_resumed_prefill": 1,
+                "req_decode": 2,
+            },
+            # All three have num_computed_tokens >= num_prompt_tokens (10),
+            # but req_replaced has a new state and req_resumed_prefill is still
+            # below len(prefill_token_ids) == 30.
+            num_prompt_tokens=np.array([10, 10, 10], dtype=np.int32),
+            num_computed_tokens_cpu=np.array([15, 20, 14], dtype=np.int32),
+        ),
+        _pre_async_results=SimpleNamespace(
+            req_ids=["req_replaced", "req_resumed_prefill", "req_decode"],
+            request_seq_lens=[
+                (0, old_replaced, 15),
+                (1, resumed_prefill, 20),
+                (2, live_decode, 14),
+            ],
+            placeholder_req_id_to_index={
+                "req_replaced": 0,
+                "req_resumed_prefill": 1,
+                "req_decode": 2,
+            },
+        ),
+    )
+
+    cur_idx, pre_idx = TPUModelRunner._prepare_async_token_substitution_indices(
+        runner,
+        req_ids_dp={0: ["req_replaced", "req_resumed_prefill", "req_decode"]},
+        scheduled_tokens_per_dp_rank={0: [10, 10, 4]},
+        padded_num_scheduled_tokens_per_dp_rank=32,
+        dp_size=1,
+    )
+    # Only req_decode (tokens at offsets 20..23, pre_idx slot 2 * 4 + 0..3)
+    # should be substituted.
+    assert cur_idx[0] == [20, 21, 22, 23]
+    assert pre_idx[0] == [8, 9, 10, 11]
+
+
+def test_subtract_num_rejected_tokens_skips_preempted_resumed_request():
+    """_subtract_num_rejected_tokens must not subtract step T-1 rejection
+    counts from a request whose CachedRequestState was replaced after
+    preemption."""
+    old_replaced = SimpleNamespace(req_id="req_replaced",
+                                   prefill_token_ids=[1] * 10)
+    new_replaced = SimpleNamespace(req_id="req_replaced",
+                                   prefill_token_ids=[1] * 25)
+    live_decode = SimpleNamespace(req_id="req_decode",
+                                  prefill_token_ids=[1] * 10)
+
+    runner = SimpleNamespace(
+        dp_size=1,
+        max_num_reqs=4,
+        mesh=MagicMock(),
+        maybe_forbid_compile=contextlib.nullcontext(),
+        requests={
+            "req_replaced": new_replaced,
+            "req_decode": live_decode,
+        },
+        input_batch=SimpleNamespace(
+            req_id_to_index={
+                "req_replaced": 0,
+                "req_decode": 1,
+            },
+            num_prompt_tokens=np.array([10, 10], dtype=np.int32),
+            num_computed_tokens_cpu=np.array([25, 14], dtype=np.int32),
+        ),
+        _pre_async_results=SimpleNamespace(
+            req_ids=["req_replaced", "req_decode"],
+            request_seq_lens=[(0, old_replaced, 15), (1, live_decode, 14)],
+            placeholder_req_id_to_index={
+                "req_replaced": 0,
+                "req_decode": 1,
+            },
+            spec_decode_num_rejected_tokens=np.array([2, 1, 0, 0],
+                                                     dtype=np.int32),
+        ),
+    )
+
+    seq_lens = np.array([25, 18, 0, 0], dtype=np.int32)
+    positions = np.arange(8, dtype=np.int32)
+    captured = {}
+
+    def fake_subtract(sl, pos, rej, sl_idx, pos_idx):
+        captured["seq_lens_idx"] = np.asarray(sl_idx).tolist()
+        captured["pos_idx"] = np.asarray(pos_idx).tolist()
+        return sl, pos
+
+    with patch(
+            "tpu_inference.runner.tpu_runner.device_array",
+            side_effect=lambda mesh, tensors, **kwargs: tensors
+    ), patch(
+            "tpu_inference.runner.tpu_runner._subtract_num_rejected_tokens_fn",
+            side_effect=fake_subtract):
+        TPUModelRunner._subtract_num_rejected_tokens(
+            runner,
+            seq_lens=seq_lens,
+            positions=positions,
+            req_ids_dp={0: ["req_replaced", "req_decode"]},
+            scheduled_tokens_per_dp_rank={0: [3, 4]},
+        )
+
+    assert captured["seq_lens_idx"] == [-1, 1, -1, -1]
+    assert captured["pos_idx"] == [-1, -1, -1, 1, 1, 1, 1, -1]

@@ -36,13 +36,19 @@ init_fn = nnx.initializers.uniform()
 
 class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
 
-    def __init__(self, config: LlamaConfig, dtype: jnp.dtype, rng: nnx.Rngs,
-                 mesh: Mesh, kv_cache_dtype: str):
+    def __init__(self,
+                 config: LlamaConfig,
+                 dtype: jnp.dtype,
+                 rng: nnx.Rngs,
+                 mesh: Mesh,
+                 kv_cache_dtype: str,
+                 decode_query_size: int = 1):
         super().__init__(config,
                          dtype=dtype,
                          rng=rng,
                          mesh=mesh,
-                         kv_cache_dtype=kv_cache_dtype)
+                         kv_cache_dtype=kv_cache_dtype,
+                         decode_query_size=decode_query_size)
         self.config = config
         # Override qkv
         hidden_size = 2 * self.self_attn.hidden_size
@@ -147,6 +153,10 @@ class Eagle3LlamaModel(nnx.Module):
             rngs=rng,
         )
 
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        decode_query_size = (spec_config.num_speculative_tokens +
+                             1) if spec_config else 1
+
         self.layers = nnx.List([
             Eagle3LlamaDecoderLayer(
                 config=hf_config,
@@ -154,7 +164,8 @@ class Eagle3LlamaModel(nnx.Module):
                 rng=rng,
                 mesh=mesh,
                 # TODO: we should refactor this to pass a dtype (or config) directly
-                kv_cache_dtype=vllm_config.cache_config.cache_dtype)
+                kv_cache_dtype=vllm_config.cache_config.cache_dtype,
+                decode_query_size=decode_query_size)
         ])
 
         if hasattr(hf_config, "target_hidden_size"):

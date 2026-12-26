@@ -92,8 +92,14 @@ class LlamaMLP(nnx.Module):
 
 class LlamaAttention(nnx.Module):
 
-    def __init__(self, config: LlamaConfig, dtype: jnp.dtype, rng: nnx.Rngs,
-                 mesh: Mesh, kv_cache_dtype: str):
+    def __init__(self,
+                 config: LlamaConfig,
+                 dtype: jnp.dtype,
+                 rng: nnx.Rngs,
+                 mesh: Mesh,
+                 kv_cache_dtype: str,
+                 decode_query_size: int = 1):
+        self.decode_query_size = decode_query_size
         set_default_rope_theta(config, default_theta=500000)
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
@@ -192,6 +198,7 @@ class LlamaAttention(nnx.Module):
             q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
+            decode_query_size=self.decode_query_size,
         )
         # (T, D)
         o = self.o_proj(outputs)
@@ -200,8 +207,13 @@ class LlamaAttention(nnx.Module):
 
 class LlamaDecoderLayer(nnx.Module):
 
-    def __init__(self, config: LlamaConfig, dtype: jnp.dtype, rng: nnx.Rngs,
-                 mesh: Mesh, kv_cache_dtype: str):
+    def __init__(self,
+                 config: LlamaConfig,
+                 dtype: jnp.dtype,
+                 rng: nnx.Rngs,
+                 mesh: Mesh,
+                 kv_cache_dtype: str,
+                 decode_query_size: int = 1):
         rms_norm_eps = config.rms_norm_eps
         hidden_size = config.hidden_size
 
@@ -216,7 +228,8 @@ class LlamaDecoderLayer(nnx.Module):
                                         dtype=dtype,
                                         rng=rng,
                                         mesh=mesh,
-                                        kv_cache_dtype=kv_cache_dtype)
+                                        kv_cache_dtype=kv_cache_dtype,
+                                        decode_query_size=decode_query_size)
         self.post_attention_layernorm = nnx.RMSNorm(
             hidden_size,
             epsilon=rms_norm_eps,
@@ -278,6 +291,10 @@ class LlamaModel(nnx.Module):
         else:
             self.embed = PPMissingLayer()
 
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        decode_query_size = (spec_config.num_speculative_tokens +
+                             1) if spec_config else 1
+
         self.start_layer, self.end_layer, self.layers = make_layers(
             hf_config.num_hidden_layers,
             lambda _: LlamaDecoderLayer(
@@ -286,7 +303,8 @@ class LlamaModel(nnx.Module):
                 rng=rng,
                 mesh=mesh,
                 # TODO: we should refactor this to pass a dtype (or config) directly
-                kv_cache_dtype=vllm_config.cache_config.cache_dtype))
+                kv_cache_dtype=vllm_config.cache_config.cache_dtype,
+                decode_query_size=decode_query_size))
         if self.is_last_rank:
             self.norm = nnx.RMSNorm(
                 hidden_size,
