@@ -19,9 +19,10 @@ from tpu_inference.runner.utils import (
     AggregatedStatsLogger, ForbidCompile, InferencePhase, LatencyTracker,
     PhasedBasedProfiler, build_token_paddings,
     determine_phase_from_batch_composition_stats,
-    extract_request_ids_for_tracing, get_batch_composition_stats,
-    get_eos_token_id, get_padded_num_reqs_with_upper_limit,
-    get_padded_token_len, get_req_paddings, get_token_paddings)
+    extract_request_ids_for_tracing, get_attn_req_paddings,
+    get_batch_composition_stats, get_eos_token_id,
+    get_padded_num_reqs_with_upper_limit, get_padded_token_len,
+    get_req_paddings, get_token_paddings)
 
 
 def test_min_token_size_alignment():
@@ -127,6 +128,36 @@ def test_build_token_paddings_keeps_compilation_sizes():
                                     256, 512, 1024, 2048, 4096, 8192, 12288,
                                     16384, 16640, 32768
                                 ]
+
+
+@pytest.mark.parametrize(
+    "helper, args, additional_sizes, expected",
+    [
+        (get_req_paddings, (8, 36), None, [36]),
+        (get_attn_req_paddings, (8, 36), None, [36]),
+        (get_token_paddings, (16, 512, 64), None, [512]),
+        (get_token_paddings, (16, 300, 0), None, [300]),
+        # A budget that is not a bucket (16000, rounded up to 16128) and
+        # extra compilation sizes below and above it: the largest wins.
+        (build_token_paddings, (256, 16000, 0), [4096], [16128]),
+        (build_token_paddings, (256, 16000, 0), [4096, 32768], [32768]),
+    ])
+def test_gang_symmetric_dispatch_uses_one_max_bucket(monkeypatch, helper, args,
+                                                     additional_sizes,
+                                                     expected):
+    """Under GANG_SYMMETRIC_DISPATCH each padding helper returns a single
+    bucket that covers the max, so every process of a gang pads to the same
+    shape whatever its batch. With the flag unset each case has several."""
+    kwargs = {}
+    if additional_sizes is not None:
+        kwargs["additional_sizes"] = additional_sizes
+    # Custom attention request buckets, which the flag must override too.
+    monkeypatch.setenv("ATTN_BUCKETIZED_NUM_REQS", "1")
+    monkeypatch.setenv("ATTN_CUSTOM_NUM_REQS_BUCKETS", "8,16")
+    monkeypatch.delenv("GANG_SYMMETRIC_DISPATCH", raising=False)
+    assert len(helper(*args, **kwargs)) > 1
+    monkeypatch.setenv("GANG_SYMMETRIC_DISPATCH", "1")
+    assert helper(*args, **kwargs) == expected
 
 
 def _tracing_batch(num_reqs):
