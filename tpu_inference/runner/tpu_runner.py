@@ -98,6 +98,7 @@ from tpu_inference.runner.structured_decoding_manager import \
     StructuredDecodingManager
 from tpu_inference.spec_decode.jax.dflash import DFlashProposer
 from tpu_inference.spec_decode.jax.eagle3 import Eagle3Proposer
+from tpu_inference.spec_decode.jax.suffix import TpuSuffixProposer
 from tpu_inference.spec_decode.jax.utils import (
     concat_last_sampled_tokens_and_draft_tokens, extend_logits_simple,
     extract_last_sampled_tokens, filter_speculative_logprobs,
@@ -1138,6 +1139,8 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                         (self.max_num_reqs, self.drafter.k), dtype=np.int32)
                     self.drafter.valid_ngram_num_drafts = np.zeros(
                         (self.max_num_reqs, ), dtype=np.int32)
+            elif self.speculative_config.method == "suffix":
+                self.drafter = TpuSuffixProposer(self.vllm_config, self)
             elif self.speculative_config.method == "dflash":
                 self.drafter = DFlashProposer(self.vllm_config, self)
             elif uses_eagle(self.speculative_config):
