@@ -24,6 +24,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/configs/pipeline_config.sh"
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/kube_suites.sh"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/wheel_steps.sh"
 
 determine_job_priority() {
   local priority=""
@@ -417,6 +419,9 @@ if [[ $BUILDKITE_PIPELINE_SLUG == "tpu-vllm-integration" ]]; then
       upload_with_priority .buildkite/pipeline_jax.yml "$JOB_PRIORITY"
       set_jax_envs unset
     fi
+    # The wheels at vLLM HEAD. Uploaded after the promotion, so its wait
+    # covers them too.
+    upload_wheel_steps
 
 else
   # Note: PR and Nightly pipelines will load VLLM_COMMIT_HASH from vllm_lkg.version file, if not exists, get the latest commit hash from vllm repo
@@ -461,6 +466,7 @@ else
       # Upload main pipeline if file list is empty or contains non-benchmark files
       if [ -z "${NON_SKIPPABLE_FILES:-}" ] || [ "${NON_BENCHMARK_COUNT:--1}" -ne 0 ]; then
         upload_pipeline
+        upload_wheel_steps
       fi
       upload_benchmark_pipeline
     else
@@ -473,9 +479,11 @@ else
     echo "This is not a Pull Request build. Uploading main pipeline."
     choose_ci_fleet
     upload_pipeline
-    # A scheduled kube lane is its jax suite alone; the benchmark has its own.
+    # A scheduled kube lane is its jax suite alone; the benchmark has its own,
+    # and the wheel steps run on the other builds of the commit.
     if [[ -z "${CI_LANES:-}" ]]; then
       upload_benchmark_pipeline
+      upload_wheel_steps
     fi
   fi
 fi

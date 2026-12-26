@@ -20,8 +20,12 @@ branch.
    **tpu-inference-ci** on `releases/vX.Y.Z` with `NIGHTLY=1`, once for each
    `MODEL_IMPL_TYPE` (`auto`, `flax_nnx`, `vllm`). This is not the scheduled
    nightly, which runs on `main`. Without `NIGHTLY=1` a build runs only the
-   smoke tests (BVT) and skips the model and feature tests. All three builds
-   must pass; the approver checks them, the pipeline doesn't.
+   smoke tests (BVT) and skips the model and feature tests. Each build also
+   builds the two wheels with a test version, checks them and, on the kube
+   fleet, serves from them on a TPU
+   ([`pipeline_build_wheels.yml`](../pipeline_build_wheels.yml)).
+   All three builds must pass; the approver checks them, the pipeline
+   doesn't.
 2. Start a **New Build** of **vllm-tpu-release** on `releases/vX.Y.Z`, at
    that commit. For a pre-release set `RELEASE_VERSION=vX.Y.Zrc1`.
 3. The build then, without anyone's help:

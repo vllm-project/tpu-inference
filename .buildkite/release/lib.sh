@@ -36,6 +36,14 @@ is_valid_release_version() {
   [[ "$1" =~ ${PEP440_PUBLIC_REGEX} ]]
 }
 
+# The version of a test wheel build (set_test_wheel_version.sh): 0.0.0 with the
+# commit as its local part, which PyPI rejects.
+TEST_WHEEL_VERSION_REGEX="^0\.0\.0\+g[0-9a-f]+$"
+
+is_test_wheel_version() {
+  [[ "$1" =~ ${TEST_WHEEL_VERSION_REGEX} ]]
+}
+
 # a, b, rc and dev versions are pre-releases.
 is_prerelease() {
   [[ "$1" =~ (a|b|rc|dev)[0-9]+ ]]

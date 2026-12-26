@@ -56,12 +56,7 @@ steps:
     if: build.branch =~ /^releases\/v[0-9]+\.[0-9]+\.[0-9]+$/
     agents: *queue
     commands:
-      - |
-        set -euo pipefail
-        VERSION="$$(buildkite-agent meta-data get release-version)"
-        bash .buildkite/scripts/build_vllm_tpu_wheel.sh "$$VERSION"
-        buildkite-agent artifact upload "dist/vllm_tpu-*.whl"
-        buildkite-agent artifact upload "dist/vllm_tpu-*.tar.gz"
+      - bash .buildkite/release/build_and_upload_vllm_tpu_wheel.sh
 
   - label: ":mag: Check the wheels install from PyPI"
     key: check_wheels
