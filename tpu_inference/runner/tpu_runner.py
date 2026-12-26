@@ -1926,6 +1926,10 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         # Later, the multi-modality model will take the embedding as the input.
         # For text-only model, this does nothing. It will input the input_ids and
         # leave the embedding job inside the forward pass
+        # Preserve raw token IDs for ExecuteModelState: speculative decoding
+        # extracts draft token IDs from execute_model_state.input_ids even when
+        # multimodal models pass inputs_embeds instead of input_ids to model_fn.
+        raw_input_ids = input_ids
         input_ids, inputs_embeds = self._get_input_ids_embeds(
             input_ids, mm_embeds, is_mm_embed)
 
@@ -2000,7 +2004,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             attn_metadata=attn_metadata,
             shared_attn_metadata=shared_attn_metadata,
             sampling_metadata=sampling_metadata,
-            input_ids=input_ids,
+            input_ids=raw_input_ids,
             hidden_states=hidden_states,
             logits=logits,
             aux_hidden_states=aux_hidden_states,
