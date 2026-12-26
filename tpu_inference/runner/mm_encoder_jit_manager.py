@@ -73,6 +73,7 @@ except ImportError:
     CaptureAxisKeys = tuple[Hashable, ...]
 
 from tpu_inference.logger import init_logger
+from tpu_inference.runner import utils as runner_utils
 from tpu_inference.utils import to_torch_dtype
 
 if TYPE_CHECKING:
@@ -615,15 +616,57 @@ class MMEncoderJITManager(EncoderCudaGraphManager):
             )
 
 
+def _warn_mm_encoder_jit_disabled(vllm_config: VllmConfig,
+                                  vllm_model: Any) -> None:
+    """Warn that the multimodal encoder may compile at request time.
+
+    Without the token-budget path, the encoder's XLA programs are keyed on
+    the multimodal input shapes, so an input layout not seen before (e.g. a
+    new ``image_grid_thw`` combination) may trigger a compilation while the
+    request is being served. Skipped when budgets could not apply: the
+    encoder never runs, precompilation is off (``enforce_eager``), or the
+    model's budget config has no modality with a positive prompt limit.
+    """
+    mm_config = getattr(vllm_config.model_config, "multimodal_config", None)
+    if (mm_config is None or mm_config.language_model_only
+            or runner_utils.mm_disabled_by_limits(mm_config)):
+        # The encoder never runs, so there is nothing to compile.
+        return
+    if vllm_config.model_config.enforce_eager:
+        # Precompilation is skipped; request-time compilation is expected.
+        return
+    try:
+        encoder_config = vllm_model.get_encoder_cudagraph_config()
+    except Exception as e:  # noqa: BLE001
+        # Budgets are unsupported in this configuration (e.g. ValueError), or
+        # the config can't be built with the flag off. This is only a hint, so
+        # it must never block model loading.
+        logger.debug("[mm_encoder_jit] Skipping the budget hint: %r", e)
+        return
+    if not any(
+            mm_config.get_limit_per_prompt(modality) > 0
+            for modality in encoder_config.modalities):
+        return
+    logger.warning_once(
+        "[mm_encoder_jit] %s supports token-budget padding for its "
+        "multimodal encoder, but compilation_config.cudagraph_mm_encoder is "
+        "disabled. Unseen multimodal input layouts may trigger compilation "
+        "at request time, which can stall requests on TPU. Enable budget "
+        "padding with --compilation-config '{\"cudagraph_mm_encoder\": "
+        "true}'.",
+        type(vllm_model).__name__)
+
+
 def maybe_create_mm_encoder_jit_manager(
     vllm_config: "VllmConfig",
     vllm_model: Any,
     vllm_runner: "torch.nn.Module | None",
     params_and_buffers: Any,
 ) -> "MMEncoderJITManager | None":
-    if not vllm_config.compilation_config.cudagraph_mm_encoder:
-        return None
     if not supports_encoder_cudagraph(vllm_model):
+        return None
+    if not vllm_config.compilation_config.cudagraph_mm_encoder:
+        _warn_mm_encoder_jit_disabled(vllm_config, vllm_model)
         return None
     return MMEncoderJITManager(
         vllm_config=vllm_config,
