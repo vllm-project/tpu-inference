@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import io
 import logging
 from types import SimpleNamespace
@@ -2419,3 +2420,63 @@ def test_shard_sampled_tokens(speculative, async_scheduling, expected):
         speculative_config=object() if speculative else None,
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling))
     assert TPUModelRunner.shard_sampled_tokens.fget(runner) is expected
+
+
+@patch('tpu_inference.runner.tpu_runner.set_forward_context')
+def test_execute_model_multimodal_preserves_raw_input_ids_in_state(
+        mock_set_forward_context):
+    """_execute_model() must keep raw input_ids in ExecuteModelState for VLMs.
+
+    For multimodal models, _get_input_ids_embeds() returns (None, inputs_embeds)
+    so model_fn consumes inputs_embeds, but speculative decoding subsequently
+    extracts draft token IDs from execute_model_state.input_ids.
+    """
+    raw_input_ids = jnp.array([10, 20, 30, 40], dtype=jnp.int32)
+    dummy_embeds = jnp.ones((4, 8), dtype=jnp.bfloat16)
+
+    runner = MagicMock()
+    runner.enable_continue_decode = False
+    runner.is_multimodal_model = True
+    runner.is_pooling_model = False
+    runner.is_last_rank = True
+    runner.speculative_config = MagicMock()
+    runner.input_batch.num_prompt_logprobs = 0
+    runner.mm_manager.gather_mm_embeddings.return_value = ([
+        dummy_embeds
+    ], jnp.ones((4, ), dtype=jnp.bool_))
+    runner._prepare_inputs.return_value = (
+        raw_input_ids,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        1,
+        {
+            0: ["req-0"]
+        },
+        4,
+        None,
+        MagicMock(),
+    )
+    runner._get_input_ids_embeds.return_value = (None, dummy_embeds)
+    runner.lora_utils.extract_lora_metadata.return_value = None
+    runner.model_fn.return_value = (MagicMock(), MagicMock(), None, None)
+    runner._select_from_array_fn = MagicMock(return_value=MagicMock())
+    runner.compute_logits_fn = MagicMock(return_value=MagicMock())
+    runner.maybe_forbid_compile = contextlib.nullcontext()
+    runner.maybe_get_kv_connector_output.return_value = (
+        contextlib.nullcontext(None))
+
+    scheduler_output = MagicMock()
+    scheduler_output.finished_req_ids = []
+    scheduler_output.kv_cache_block_copies = None
+
+    TPUModelRunner._execute_model(runner, scheduler_output)
+
+    # model_fn still receives input_ids=None and inputs_embeds=dummy_embeds.
+    assert runner.model_fn.call_args.args[2] is None
+    assert runner.model_fn.call_args.args[4] is dummy_embeds
+    # ExecuteModelState preserves raw_input_ids for speculative decoding.
+    assert runner.execute_model_state.input_ids is raw_input_ids
