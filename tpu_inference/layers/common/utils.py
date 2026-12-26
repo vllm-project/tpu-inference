@@ -140,10 +140,11 @@ def general_device_put(tensor: jax.Array,
 
     def _put(t):
         multihost_backend = envs.TPU_MULTIHOST_BACKEND
-        # If we are not in multi-host setup, or the tensor is not fully addressable,
-        # we can use jax.device_put directly.
-        if multihost_backend != "ray" or (isinstance(t, jax.Array)
-                                          and not t.is_fully_addressable):
+        # If we are not in a multi-host setup ("ray" or "spmd"), or the tensor
+        # is not fully addressable, we can use jax.device_put directly.
+        is_multihost = multihost_backend in ("ray", "spmd")
+        if (not is_multihost) or (isinstance(t, jax.Array)
+                                  and not t.is_fully_addressable):
             if layout is not None:
                 return jax.device_put(t, Format(layout, sharding))
             else:
@@ -170,7 +171,7 @@ def general_device_put(tensor: jax.Array,
                                               Format(layout, sharding))
         return global_array
 
-    if envs.TPU_MULTIHOST_BACKEND != "ray" and layout is None:
+    if envs.TPU_MULTIHOST_BACKEND not in ("ray", "spmd") and layout is None:
         # Every leaf takes the jax.device_put path of _put, so the whole
         # pytree goes in one call instead of a Python loop of per-leaf calls.
         # This only saves Python dispatch: JAX still issues one host-to-device
@@ -180,9 +181,14 @@ def general_device_put(tensor: jax.Array,
 
 
 def cpu_mesh() -> Mesh:
+    """A one-device mesh on this process's first local CPU device.
+
+    Weights are staged here, so the device must belong to this process; under
+    multi-process jax.distributed, jax.devices("cpu")[0] belongs to process 0.
+    """
     global _cpu_mesh
     if _cpu_mesh is None:
-        _cpu_mesh = Mesh(jax.devices("cpu")[:1], ("cpu", ))
+        _cpu_mesh = Mesh(jax.local_devices(backend="cpu")[:1], ("cpu", ))
     return _cpu_mesh
 
 
