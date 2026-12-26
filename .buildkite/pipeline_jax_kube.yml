@@ -163,6 +163,15 @@ steps:
         depends_on:
           - "${TPU_VERSION:-tpu6e}_test_7"
         soft_fail: true
+        # The kube-queue checkout often fails to clone the repo (exit 128, "fatal:
+        # early EOF" after the agent's own six attempts), which turns the
+        # notification step and the PR red with every test green. A new pod
+        # usually clones fine, so retry only that; a missing shard or a failed
+        # combine exits 1 and still surfaces.
+        retry:
+          automatic:
+            - exit_status: 128
+              limit: 2
         agents:
           queue: "kube"
         env:
