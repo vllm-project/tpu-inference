@@ -90,6 +90,7 @@ def _make_supported_vllm_config(hidden_size: int = 4, num_labels: int = 2):
             prefill_cp_size=1,
         ),
         lora_config=None,
+        quant_config=None,
         speculative_config=None,
     )
 
