@@ -1528,10 +1528,20 @@ def get_default_block_sizes(
     match tpu_version:
         case 5 | 6:
             if case == RpaCase.DECODE:
+                # v6e with a 16-bit KV cache: 2048-token KV blocks beat the
+                # 16 MiB-per-fetch size on all 7 measured shapes (8 to 64 q
+                # heads, 2 to 8 KV heads, head dim 128 / 256, max_model_len
+                # 32K; see PR #4107). At ~1K-token contexts a decode call took
+                # 50-78% less time where the default block was 8192-16384
+                # tokens and 16-29% less where it was 4096; at 8K-30K it was
+                # at most 2.6% slower. Not measured on v5e or with a quantized
+                # KV cache, whose default blocks are 2-4x longer in tokens.
+                bkv_cap = (2048 if tpu_version == 6 and kv_packing == 2 else
+                           min_bkv_sz_to_peak)
                 bq_sz = 1
-                bkv_sz = min(min_bkv_sz_to_peak, max_kv)
+                bkv_sz = min(min_bkv_sz_to_peak, bkv_cap, max_kv)
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                bkv_csz = min(min_bkv_sz_to_peak, bkv_cap, max_kv)
             else:
                 bq_sz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(1024, max_kv)
