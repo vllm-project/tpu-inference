@@ -507,6 +507,18 @@ def get_flax_model(
                                       mm_embeds,
                                       is_multimodal=is_multimodal)
 
+    def _resolve_embed_jit(state_leaves,
+                           input_ids,
+                           mm_embeds=None,
+                           is_multimodal=None):
+        padded_mm = flatten_pad_mm_embeds(mm_embeds,
+                                          target_pad_len=input_ids.shape[0])
+        return (jitted_embed_input_ids, (state_leaves, input_ids, padded_mm), {
+            "is_multimodal": is_multimodal
+        })
+
+    run_embed_input_ids._resolve_jit = _resolve_embed_jit
+
     # For models that want to work with EAGLE-3 speculative decoding
     @jax.jit(out_shardings=(logits_sharding))
     def combine_hidden_states(state_leaves, hidden_states):
@@ -527,18 +539,27 @@ def get_flax_model(
             return _get_draft_step_fn(kv_caches)
         return _get_step_fn(kv_caches, with_options)
 
-    def wrapped_model_fn(*args, **kwargs):
+    def _clean_step_kwargs(kwargs: dict) -> dict:
+        clean = dict(kwargs)
         if not model_supports_spec_step:
-            kwargs.pop("spec_step_idx", None)
-        kwargs.pop("shared_attention_metadata", None)
-        return _resolve_step_fn(args[1], True)(*args, **kwargs)
+            clean.pop("spec_step_idx", None)
+        clean.pop("shared_attention_metadata", None)
+        return clean
+
+    def wrapped_model_fn(*args, **kwargs):
+        clean_kw = _clean_step_kwargs(kwargs)
+        return _resolve_step_fn(args[1], True)(*args, **clean_kw)
+
+    wrapped_model_fn._resolve_jit = lambda *args, **kwargs: (_resolve_step_fn(
+        args[1], True), args, _clean_step_kwargs(kwargs))
 
     # Exposed as `step_fn_no_options` below for `continue_decode`.
     def wrapped_model_fn_no_options(*args, **kwargs):
-        if not model_supports_spec_step:
-            kwargs.pop("spec_step_idx", None)
-        kwargs.pop("shared_attention_metadata", None)
-        return _resolve_step_fn(args[1], False)(*args, **kwargs)
+        clean_kw = _clean_step_kwargs(kwargs)
+        return _resolve_step_fn(args[1], False)(*args, **clean_kw)
+
+    wrapped_model_fn_no_options._resolve_jit = lambda *args, **kwargs: (
+        _resolve_step_fn(args[1], False), args, _clean_step_kwargs(kwargs))
 
     compute_logits_fn = run_compute_logits
     embed_input_ids_fn = run_embed_input_ids

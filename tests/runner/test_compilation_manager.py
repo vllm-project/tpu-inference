@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
@@ -536,3 +537,74 @@ class TestPrecompileSpecDecodeDPSharding:
             ShardingAxisName.ATTN_DATA, None)
         assert spec_token_ids.sharding.spec == PartitionSpec(
             ShardingAxisName.ATTN_DATA)
+
+    def test_run_compilation_unwraps_resolve_jit_for_parallel_aot(self):
+        manager = self._make_manager()
+        manager._compile_futures = []
+        manager._warmup_tasks = []
+        manager._compile_executor = ThreadPoolExecutor(max_workers=2)
+
+        @jax.jit
+        def inner_step(x, y):
+            return x + y
+
+        def wrapped_step(*args, **kwargs):
+            kwargs.pop("shared_attention_metadata", None)
+            return inner_step(*args, **kwargs)
+
+        wrapped_step._resolve_jit = lambda *args, **kwargs: (
+            inner_step,
+            args,
+            {
+                k: v
+                for k, v in kwargs.items() if k != "shared_attention_metadata"
+            },
+        )
+
+        try:
+            xs = [jnp.ones((n, 4), dtype=jnp.float32) for n in (4, 8, 16)]
+            for x in xs:
+                CompilationManager._run_compilation(
+                    manager,
+                    "worker0 backbone",
+                    wrapped_step,
+                    x,
+                    x,
+                    call_kwargs={"shared_attention_metadata": {
+                        "dummy": 1
+                    }},
+                    num_tokens=x.shape[0],
+                )
+            # Every bucket must enter parallel AOT instead of "not a jit".
+            assert len(manager._compile_futures) == 3
+            CompilationManager._flush_compilations(manager)
+            cache_after = inner_step._cache_size()
+            assert cache_after == 3
+            # Runtime calls via wrapper under the same mesh hit cache with zero recompilations.
+            with jax.set_mesh(manager.runner.mesh):
+                for x in xs:
+                    wrapped_step(x, x, shared_attention_metadata={
+                        "dummy": 2
+                    }).block_until_ready()
+            assert inner_step._cache_size() == cache_after
+        finally:
+            manager._compile_executor.shutdown(wait=True)
+
+    def test_precompile_backbone_with_inputs_embeds_iterates_all_num_reqs(
+            self):
+        manager = self._make_manager()
+        manager.runner.num_tokens_paddings = [16]
+        manager.runner.attn_num_reqs_paddings = [8, 16, 32]
+        manager.runner.uses_mrope = False
+        manager.runner.is_first_rank = True
+        manager.runner.is_last_rank = True
+        manager.runner.vllm_config.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace())
+        seen_num_reqs = []
+
+        def record_helper(_name, **kwargs):
+            seen_num_reqs.append(kwargs["num_reqs"])
+
+        manager._precompile_backbone_helper = record_helper
+        CompilationManager._precompile_backbone_with_inputs_embeds(manager)
+        assert seen_num_reqs == [8, 16, 32]
