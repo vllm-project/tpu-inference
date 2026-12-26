@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
@@ -13,12 +14,14 @@ from tpu_inference.layers.common.attention_metadata import \
     SharedAttentionMetadata
 from tpu_inference.layers.common.sharding import (MESH_AXIS_NAMES,
                                                   ShardingAxisName)
+from tpu_inference.layers.jax.sample.rejection_sampler import RejectionSampler
 from tpu_inference.layers.jax.sample.sampling import \
     logprobs_use_processed_logits
 from tpu_inference.layers.jax.sample.sampling_metadata import \
     TPUSupportedSamplingMetadata
 from tpu_inference.runner.compilation_manager import (CompilationManager,
                                                       _describe_signature)
+from tpu_inference.utils import device_array
 
 
 class TestDescribeSignature:
@@ -536,3 +539,71 @@ class TestPrecompileSpecDecodeDPSharding:
             ShardingAxisName.ATTN_DATA, None)
         assert spec_token_ids.sharding.spec == PartitionSpec(
             ShardingAxisName.ATTN_DATA)
+
+    def test_precompile_rejection_sampler_enables_parallel_aot_and_zero_recompiles(
+            self):
+        manager = self._make_manager()
+        manager.runner.vocab_size = 32
+        manager.runner.num_logits_paddings = [4]
+        manager.runner.num_reqs_paddings = [2]
+        manager.runner.rng_params_for_sampling = jax.random.key(0)
+        rs = RejectionSampler(manager.runner.mesh)
+        manager.runner.rejection_sampler = rs
+        manager._compile_futures = []
+        manager._warmup_tasks = []
+        manager._compile_executor = ThreadPoolExecutor(max_workers=2)
+        try:
+            CompilationManager._precompile_rejection_sampler(manager)
+            expected_variants = 1 + len(
+                TPUSupportedSamplingMetadata(
+                    do_sampling=True).static_variants())
+            # Every variant must enter parallel AOT (not skipped as "not a jit").
+            assert len(manager._compile_futures) == expected_variants
+            assert len(manager._warmup_tasks) == expected_variants
+
+            # Flush AOT + warmup, then verify runtime __call__ hits pjit cache
+            # with zero recompilations.
+            CompilationManager._flush_compilations(manager)
+            cache_after_precompile = RejectionSampler.forward._cache_size()
+            assert cache_after_precompile >= expected_variants
+
+            with jax.set_mesh(manager.runner.mesh):
+                # Re-run exact precompiled inputs via RejectionSampler.__call__.
+                dp_sharding = jax.sharding.NamedSharding(
+                    manager.runner.mesh,
+                    PartitionSpec(ShardingAxisName.ATTN_DATA))
+                logits_sharding = jax.sharding.NamedSharding(
+                    manager.runner.mesh,
+                    PartitionSpec(ShardingAxisName.ATTN_DATA, None))
+                logits = manager._create_dummy_tensor((4, 32), jnp.float32,
+                                                      logits_sharding)
+                draft = manager._create_dummy_tensor((4, ), jnp.int32,
+                                                     dp_sharding)
+                num_draft = manager._create_dummy_tensor((2, ), jnp.int32,
+                                                         dp_sharding)
+                bonus = manager._create_dummy_tensor((2, ), jnp.int32)
+                dummy = device_array(manager.runner.mesh,
+                                     jnp.zeros((2, ), dtype=jnp.int32))
+                temp = manager._create_dummy_tensor((2, ), np.float32,
+                                                    dp_sharding)
+                top_k = manager._create_dummy_tensor((2, ), np.int32,
+                                                     dp_sharding)
+                top_p = manager._create_dummy_tensor((2, ), np.float32,
+                                                     dp_sharding)
+                for meta in (
+                        TPUSupportedSamplingMetadata(
+                            _cache_collision_dummy=dummy, do_sampling=False),
+                        *TPUSupportedSamplingMetadata(
+                            temperature=temp,
+                            top_k=top_k,
+                            top_p=top_p,
+                            _cache_collision_dummy=dummy,
+                            do_sampling=True,
+                        ).static_variants(),
+                ):
+                    rs(draft, num_draft, None, logits, bonus, meta, manager.
+                       runner.rng_params_for_sampling).block_until_ready()
+            assert (RejectionSampler.forward._cache_size() ==
+                    cache_after_precompile)
+        finally:
+            manager._compile_executor.shutdown(wait=True)
