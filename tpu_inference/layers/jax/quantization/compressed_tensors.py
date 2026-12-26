@@ -42,6 +42,9 @@ from tpu_inference.layers.jax.quantization.fp8 import (
     Fp8TensorwiseMergedLinearMethod)
 from tpu_inference.layers.jax.quantization.unquantized import (
     UnquantizedFusedMoEMethod, UnquantizedLinearMethod)
+from tpu_inference.layers.jax.quantization.w4a8 import (W4A8FusedMoEMethod,
+                                                        W4A8LinearMethod,
+                                                        W4A8MergedLinearMethod)
 from tpu_inference.layers.jax.quantization.wna16 import (
     WNA16LinearMethod, WNA16MergedLinearMethod)
 
@@ -63,10 +66,9 @@ def _weight_block_size(weight_quant) -> Optional[list[int]]:
     return list(block) if block is not None else None
 
 
-def _is_w4a16(weight_quant, input_quant) -> bool:
-    """Static symmetric int4 weights (group or channel) with no activation
-    quantization: the layout ``WNA16LinearMethod`` unpacks."""
-    if input_quant is not None or weight_quant is None:
+def _is_symmetric_int4_weights(weight_quant) -> bool:
+    """Static symmetric int4 weights (group or channel strategy)."""
+    if weight_quant is None:
         return False
     strategy = str(
         getattr(weight_quant.strategy, "value", weight_quant.strategy))
@@ -74,6 +76,37 @@ def _is_w4a16(weight_quant, input_quant) -> bool:
     return (weight_quant.num_bits == 4 and qtype == "int"
             and weight_quant.symmetric and not weight_quant.dynamic
             and strategy in ("group", "channel"))
+
+
+def _is_w4a16(weight_quant, input_quant) -> bool:
+    """Static symmetric int4 weights (group or channel) with no activation
+    quantization: the layout ``WNA16LinearMethod`` unpacks."""
+    return input_quant is None and _is_symmetric_int4_weights(weight_quant)
+
+
+def _is_w4a8(weight_quant, input_quant) -> bool:
+    """Static symmetric int4 weights (group or channel) with dynamic symmetric
+    8-bit activations (FP8 or INT8): the layout ``W4A8*`` methods serve."""
+    if input_quant is None or not _is_symmetric_int4_weights(weight_quant):
+        return False
+    in_type = str(getattr(input_quant.type, "value", input_quant.type))
+    return (input_quant.num_bits == 8 and in_type in ("float", "int")
+            and input_quant.symmetric and input_quant.dynamic)
+
+
+def _validate_pack_quantized_int4(scheme: dict, ct_config, weight_quant,
+                                  prefix: str, scheme_name: str) -> None:
+    fmt = scheme.get("format") or getattr(ct_config, "quant_format", None)
+    if fmt not in (None, "pack-quantized"):
+        raise NotImplementedError(
+            f"compressed-tensors {scheme_name} format '{fmt}' for layer "
+            f"'{prefix}' is not supported in the JAX path; only "
+            "'pack-quantized' is.")
+    actorder = getattr(weight_quant, "actorder", None)
+    if str(getattr(actorder, "value", actorder)) == "group":
+        raise NotImplementedError(
+            f"compressed-tensors {scheme_name} with actorder=group (g_idx) "
+            f"for layer '{prefix}' is not supported in the JAX path.")
 
 
 def _check_equal_or_regex_match(layer_name: str,
@@ -127,13 +160,18 @@ class CompressedTensorsConfig(QuantizationConfig):
             input_quant = scheme.get("input_activations")
             if self._ct._is_fp8_w8a8(weight_quant, input_quant):
                 return Fp8FusedMoEMethod(_weight_block_size(weight_quant))
+            if _is_w4a8(weight_quant, input_quant):
+                _validate_pack_quantized_int4(scheme, self._ct, weight_quant,
+                                              prefix, "w4a8")
+                return W4A8FusedMoEMethod(weight_quant.group_size)
             if weight_quant is not None:
                 # Falling back to the unquantized method would read packed
                 # weights (e.g. int4 w4a16 experts) as dense ones and serve
                 # garbage; fail at load instead.
                 raise NotImplementedError(
                     f"compressed-tensors scheme for MoE layer '{prefix}' is "
-                    "not yet supported in the JAX path; only fp8 w8a8 is.")
+                    "not yet supported in the JAX path; only fp8 w8a8 and "
+                    "int4 w4a8 are.")
             return UnquantizedFusedMoEMethod(layer)
         if not isinstance(layer, JaxEinsum):
             return None
@@ -175,25 +213,24 @@ class CompressedTensorsConfig(QuantizationConfig):
             return Fp8TensorwiseLinearMethod(layer, linear_config)
 
         if _is_w4a16(weight_quant, input_quant):
-            fmt = scheme.get("format") or getattr(self._ct, "quant_format",
-                                                  None)
-            if fmt not in (None, "pack-quantized"):
-                raise NotImplementedError(
-                    f"compressed-tensors w4a16 format '{fmt}' for layer "
-                    f"'{prefix}' is not supported in the JAX path; only "
-                    "'pack-quantized' is.")
-            actorder = getattr(weight_quant, "actorder", None)
-            if str(getattr(actorder, "value", actorder)) == "group":
-                raise NotImplementedError(
-                    f"compressed-tensors w4a16 with actorder=group (g_idx) "
-                    f"for layer '{prefix}' is not supported in the JAX path.")
+            _validate_pack_quantized_int4(scheme, self._ct, weight_quant,
+                                          prefix, "w4a16")
             if isinstance(layer, JaxMergedColumnParallelLinear):
                 return WNA16MergedLinearMethod(layer, linear_config,
                                                weight_quant.group_size)
             return WNA16LinearMethod(layer, linear_config,
                                      weight_quant.group_size)
 
-        # TODO: w4a8 and 8-bit / asymmetric wNa16 need their own JAX methods.
+        if _is_w4a8(weight_quant, input_quant):
+            _validate_pack_quantized_int4(scheme, self._ct, weight_quant,
+                                          prefix, "w4a8")
+            if isinstance(layer, JaxMergedColumnParallelLinear):
+                return W4A8MergedLinearMethod(layer, linear_config,
+                                              weight_quant.group_size)
+            return W4A8LinearMethod(layer, linear_config,
+                                    weight_quant.group_size)
+
+        # TODO: 8-bit / asymmetric wNa16 need their own JAX methods.
         raise NotImplementedError(
             f"compressed-tensors scheme for layer '{prefix}' is not yet "
             "supported in the JAX path.")

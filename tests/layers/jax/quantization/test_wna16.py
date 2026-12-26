@@ -32,7 +32,8 @@ from jax.sharding import Mesh
 
 from tpu_inference.layers.common.sharding import MESH_AXIS_NAMES
 from tpu_inference.layers.jax.linear import (JaxLinear,
-                                             JaxMergedColumnParallelLinear)
+                                             JaxMergedColumnParallelLinear,
+                                             JaxQKVParallelLinear)
 from tpu_inference.layers.jax.moe.moe import JaxMoE
 from tpu_inference.layers.jax.quantization import wna16
 from tpu_inference.layers.jax.quantization.compressed_tensors import \
@@ -182,8 +183,11 @@ class TestWNA16Dispatch:
 
 class TestWNA16Load:
 
-    @pytest.mark.parametrize("strategy,group_size", [("group", GROUP_SIZE),
-                                                     ("channel", None)])
+    @pytest.mark.parametrize("strategy,group_size", [
+        ("group", GROUP_SIZE),
+        ("group", 128),
+        ("channel", None),
+    ])
     def test_linear_forward_matches_dequant(self, rngs, mesh, strategy,
                                             group_size):
         n_in, out = 256, 128
@@ -202,15 +206,37 @@ class TestWNA16Load:
             assert layer.quant_method.process_weights_after_loading(layer)
             assert layer.weight.dtype == jnp.int4
             assert layer.weight.shape == (n_in, out)
-            # Grouped weights take the gmm_v2 kernel (3D scale), channelwise
-            # ones the XLA path (2D scale).
+            # Both narrow-group and wide/channelwise weights take the gmm_v2
+            # kernel with a 3D [num_groups, 1, out] scale.
             n_groups = n_in // (group_size or n_in)
-            assert layer.weight_scale.shape == ((n_groups, 1,
-                                                 out) if group_size else
-                                                (n_groups, out))
+            assert layer.weight_scale.shape == (n_groups, 1, out)
             x = jnp.asarray(rng.standard_normal((8, n_in)), dtype=jnp.bfloat16)
             y = layer(x)
         expected = np.asarray(x, np.float32) @ dequant.T
+        assert y.shape == (8, out)
+        assert _rel_err(y, expected) < 1e-2
+
+    def test_linear_with_bias_matches_dequant(self, rngs, mesh):
+        n_in, out = 256, 128
+        config = CompressedTensorsConfig(
+            _w4a16_config(group_size=128, strategy="group"))
+        rng = np.random.default_rng(7)
+        tensors, dequant = _random_w4a16(rng, out, n_in, 128)
+        bias = rng.standard_normal((out, )).astype(np.float32)
+        with jax.set_mesh(mesh):
+            layer = JaxLinear(n_in,
+                              out,
+                              rngs,
+                              use_bias=True,
+                              quant_config=config,
+                              prefix="self_attn.q_proj")
+            _load(layer, tensors)
+            layer.bias.set_raw_value(jnp.asarray(bias, dtype=jnp.bfloat16))
+            assert layer.quant_method.process_weights_after_loading(layer)
+            x = jnp.asarray(rng.standard_normal((8, n_in)), dtype=jnp.bfloat16)
+            y = layer(x)
+        expected = np.asarray(x, np.float32) @ dequant.T + np.asarray(
+            jnp.asarray(bias, dtype=jnp.bfloat16), np.float32)
         assert y.shape == (8, out)
         assert _rel_err(y, expected) < 1e-2
 
@@ -268,41 +294,127 @@ class TestWNA16Load:
         assert y.shape == (4, sum(sizes))
         assert _rel_err(y, expected) < 1e-2
 
+    @pytest.mark.parametrize("layer_kind", ["merged", "qkv"])
+    def test_merged_with_bias_matches_dequant(self, rngs, mesh, layer_kind):
+        """Per-projection biases arrive out of order through the merged bias
+        loader and are added after the fused output is un-interleaved."""
+        n_in = 128
+        config = CompressedTensorsConfig(_w4a16_config())
+        rng = np.random.default_rng(4)
+        with jax.set_mesh(mesh):
+            if layer_kind == "qkv":
+                layer = JaxQKVParallelLinear(hidden_size=n_in,
+                                             num_heads=2,
+                                             num_kv_heads=1,
+                                             head_dim=32,
+                                             use_bias=True,
+                                             dtype=jnp.bfloat16,
+                                             rngs=rngs,
+                                             quant_config=config,
+                                             prefix="self_attn.qkv_proj")
+                sizes = [64, 32, 32]
+            else:
+                sizes = [64, 96]
+                layer = JaxMergedColumnParallelLinear(n_in,
+                                                      sizes,
+                                                      rngs,
+                                                      use_bias=True,
+                                                      quant_config=config,
+                                                      prefix="mlp.gate_proj")
+            assert isinstance(layer.quant_method, WNA16MergedLinearMethod)
+            shards = [_random_w4a16(rng, size, n_in) for size in sizes]
+            biases = [
+                torch.from_numpy(
+                    rng.standard_normal((size, )).astype(np.float32))
+                for size in sizes
+            ]
+            order = list(reversed(range(len(sizes))))
+            for shard_id in order:
+                _load(layer, shards[shard_id][0], shard_id=shard_id)
+            for shard_id in order:
+                layer.bias.weight_loader(layer.bias, biases[shard_id],
+                                         shard_id)
+            assert layer.quant_method.process_weights_after_loading(layer)
+            bias = np.concatenate([b.numpy() for b in biases])
+            np.testing.assert_allclose(np.asarray(layer.bias[...], np.float32),
+                                       bias,
+                                       rtol=1e-2,
+                                       atol=1e-2)
+            # Compare the forward pass against the bias as stored (its dtype
+            # may round the float32 checkpoint values).
+            bias = np.asarray(layer.bias[...], np.float32)
+            x = jnp.asarray(rng.standard_normal((4, n_in)), dtype=jnp.bfloat16)
+            y = layer(x)
+            if layer_kind == "qkv":
+                y = jnp.concatenate([t.reshape(t.shape[0], -1) for t in y],
+                                    axis=-1)
+        dequant = np.concatenate([d for _, d in shards], axis=0)
+        expected = np.asarray(x, np.float32) @ dequant.T + bias
+        assert y.shape == (4, sum(sizes))
+        assert _rel_err(y, expected) < 1e-2
+
 
 class TestWNA16KernelSelection:
-    """The kernel is used exactly when gmm_v2 would dequantize in VMEM."""
+    """gmm_v2 serves both narrow and wide/channelwise group sizes."""
 
     @pytest.mark.parametrize("mxu,group_size,expected", [
         (256, 32, True),
         (256, 128, True),
-        (256, 256, False),
+        (256, 256, True),
         (128, 32, True),
-        (128, 128, False),
+        (128, 128, True),
+        (128, 512, True),
     ])
-    def test_cutoff_follows_the_mxu(self, mxu, group_size, expected):
+    def test_kernel_handles_narrow_and_wide_groups(self, mxu, group_size,
+                                                   expected):
         with patch.object(wna16, "_mxu_column_size", return_value=mxu):
             assert wna16._uses_kernel(group_size) is expected
 
     @staticmethod
-    def _method(group_size, in_sharding):
+    def _method(group_size, in_sharding, in_shards=1):
         layer = SimpleNamespace(prefix="mlp.down_proj", einsum_str="mn,np->mp")
         cfg = SimpleNamespace(batch_features=(),
                               in_features=(256, ),
                               out_features=(128, ),
                               output_sizes=[128],
-                              in_features_sharding=(in_sharding, ))
-        with patch.object(wna16, "_mxu_column_size", return_value=256):
+                              in_features_sharding=(in_sharding, ),
+                              mesh=None)
+        with patch.object(wna16, "_mxu_column_size", return_value=128), \
+             patch.object(wna16, "get_mesh_shape_product", return_value=in_shards):
             return WNA16LinearMethod(layer, cfg, group_size)
 
-    def test_channelwise_on_sharded_input_is_rejected(self):
-        with pytest.raises(NotImplementedError, match="input dim is sharded"):
-            self._method(None, "model")
+    def test_channelwise_on_sharded_input_uses_kernel(self):
+        # Channelwise replicates [1, 1, out] across input shards in gmm_v2.
+        method = self._method(None, "model", in_shards=4)
+        assert method.use_kernel
+        assert method.num_groups == 1
 
     def test_grouped_on_sharded_input_uses_the_kernel(self):
-        assert self._method(GROUP_SIZE, "model").use_kernel
+        assert self._method(GROUP_SIZE, "model", in_shards=4).use_kernel
 
-    def test_channelwise_on_unsharded_input_uses_xla(self):
-        assert not self._method(None, None).use_kernel
+    def test_grouped_indivisible_sharded_input_is_rejected(self):
+        # 256 / 128 = 2 groups cannot be split across 4 TP shards.
+        with pytest.raises(NotImplementedError, match="not divisible"):
+            self._method(128, "model", in_shards=4)
+
+    def test_channelwise_on_unsharded_input_uses_kernel(self):
+        assert self._method(None, None).use_kernel
+
+    def test_bias_with_defer_all_reduce_is_rejected(self):
+        layer = MagicMock(spec=JaxLinear)
+        layer.prefix = "mlp.down_proj"
+        layer.einsum_str = "mn,np->mp"
+        layer.bias = object()
+        cfg = SimpleNamespace(batch_features=(),
+                              in_features=(256, ),
+                              out_features=(128, ),
+                              output_sizes=[128],
+                              in_features_sharding=(None, ),
+                              defer_all_reduce=True,
+                              mesh=None)
+        method = WNA16LinearMethod(layer, cfg, GROUP_SIZE)
+        with pytest.raises(NotImplementedError, match="defer_all_reduce"):
+            method.create_weights_jax(layer, rngs=None)
 
 
 def test_quantized_moe_is_rejected_not_served_dense():
