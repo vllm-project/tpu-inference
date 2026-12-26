@@ -414,12 +414,12 @@ class TpuPlatform(Platform):
             spec_method = getattr(speculative_config, "method", None)
             pp_size = vllm_config.parallel_config.pipeline_parallel_size
             if speculative_config is not None and (
-                    spec_method not in ("ngram", "mtp")
+                    spec_method not in ("ngram", "mtp", "suffix")
                     or not envs.USE_BATCHED_RPA_KERNEL or pp_size > 1):
                 logger.warning(
                     "[tpu_platform] Disabling prefix caching: hybrid "
                     "(mamba/linear-attention) models only support cached "
-                    "prefixes with n-gram or MTP speculative decoding, "
+                    "prefixes with n-gram, suffix, or MTP speculative decoding, "
                     "USE_BATCHED_RPA_KERNEL=1, and pipeline_parallel_size=1 "
                     "on TPU (got method=%r, USE_BATCHED_RPA_KERNEL=%s, "
                     "pipeline_parallel_size=%d).", spec_method,
