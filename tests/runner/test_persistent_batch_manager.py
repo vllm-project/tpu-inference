@@ -32,7 +32,7 @@ def _create_cached_request(req_id: str) -> CachedRequestState:
         mm_features=[],
         sampling_params=SamplingParams(temperature=0.0),
         pooling_params=None,
-        block_ids=[[1]],
+        packed_block_ids=[[1]],
         num_computed_tokens=0,
         prefill_token_ids=[1, 2, 3],
         lora_request=None,
@@ -51,7 +51,7 @@ def _make_new_request_data(req_id: str, prefill_token_ids, block_ids):
     new_req.mm_features = []
     new_req.sampling_params = SamplingParams(temperature=0.0)
     new_req.pooling_params = None
-    new_req.block_ids = block_ids
+    new_req.packed_block_ids = block_ids
     new_req.num_computed_tokens = 0
     new_req.lora_request = None
     return new_req
@@ -343,7 +343,7 @@ class TestPersistentBatchManager(unittest.TestCase):
         self.assertEqual(input_batch.num_reqs, 1)
         resumed = requests[req.req_id]
         self.assertIsNot(resumed, req)
-        self.assertEqual(resumed.block_ids, [[2]])
+        self.assertEqual(resumed.block_ids, ([2], ))
         self.assertEqual(resumed.mamba_read_offset,
                          MAMBA_READ_OFFSET_FROM_BLOCK_TABLE)
         self.assertEqual(resumed.mamba_state_slot,
