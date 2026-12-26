@@ -1454,10 +1454,9 @@ class TestTPUJaxRunner:
             np.asarray(out), [2, MAMBA_READ_OFFSET_FROM_BLOCK_TABLE, 2, 2])
 
     def test_wire_mamba_state_requires_batched_decode_with_spec(self):
-        """GDN prefix caching (align mode) + spec decode reserves per-rank
-        verify-window scratch slots when valid, fails loudly when
-        USE_BATCHED_RPA_KERNEL is unset, ignores pure-attention models, and
-        reserves 0 scratch slots when mamba prefix caching is off."""
+        """GDN spec decode fails loudly when USE_BATCHED_RPA_KERNEL is unset,
+        with or without mamba prefix caching; align mode reserves per-rank
+        verify-window scratch slots, and pure-attention models are ignored."""
         self.runner.dp_size = 2
         self.runner.max_num_reqs = 16
         self.runner.speculative_config = SimpleNamespace(
@@ -1488,9 +1487,21 @@ class TestTPUJaxRunner:
         self.runner.input_batch.init_mamba_pools.assert_called_once_with(
             128, scratch_slots_per_rank=32)
 
+        # Prefix caching off: no scratch slots, but verify windows still need
+        # the decode segment (else GDN keeps rejected drafts in its state).
         self.runner.input_batch.init_mamba_pools.reset_mock()
-        self.runner.input_batch.max_decode_tokens = 1
         set_mamba_prefix_caching(self.runner.cache_config, False)
+        self.runner._wire_input_batch_mamba_state(kv_cache_config)
+        self.runner.input_batch.init_mamba_pools.assert_called_once_with(
+            128, scratch_slots_per_rank=0)
+        self.runner.input_batch.max_decode_tokens = 1
+        with pytest.raises(ValueError, match="USE_BATCHED_RPA_KERNEL"):
+            self.runner._wire_input_batch_mamba_state(kv_cache_config)
+
+        # Without spec decode a 1-token decode segment is fine.
+        self.runner.speculative_config = None
+        self.runner.vllm_config.speculative_config = None
+        self.runner.input_batch.init_mamba_pools.reset_mock()
         self.runner._wire_input_batch_mamba_state(kv_cache_config)
         self.runner.input_batch.init_mamba_pools.assert_called_once_with(
             128, scratch_slots_per_rank=0)
