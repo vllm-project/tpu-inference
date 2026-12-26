@@ -28,12 +28,14 @@ def quantize_tensor_to_mxfp4_packed(
 ) -> Tuple[jax.Array, jax.Array]:
     """Quantize a tensor to mxfp4 and pack it into uint8."""
 
-    # Perform regular block quantization.
+    # Perform block quantization with a power-of-two scale so the fp4 values
+    # are quantized with the exact e8m0 scale that gets stored.
     tensor_q, scale = quantize_tensor(
         jnp.float4_e2m1fn,
         tensor,
         axis,
         MXFP4_BLOCK_SIZE,
+        pow2_scale=True,
     )
 
     # last two e2m1 elements will be packed into a single uint8 element.
@@ -47,7 +49,10 @@ def quantize_tensor_to_mxfp4_packed(
     _, scale_exp = jnp.frexp(scale)
     # Subtract exponents by one since e8m0 has no decimal.
     scale_exp -= 1
-    scale_exp = (scale_exp - e8m0_finfo.minexp).astype(jnp.uint8)
+    # Clamp to valid finite e8m0fnu encodings [0, 254] (255 is NaN) so tiny
+    # subnormal scales cannot wrap around to huge exponents on uint8 cast.
+    scale_exp = jnp.clip(scale_exp - e8m0_finfo.minexp, 0,
+                         254).astype(jnp.uint8)
 
     return tensor_q_packed, scale_exp
 
@@ -230,6 +235,7 @@ def quantize_tensor(
     tensor: jax.Array,
     axis: int | tuple | None = -1,
     block_size: int | None = None,
+    pow2_scale: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Quantize tensor.
 
@@ -238,6 +244,8 @@ def quantize_tensor(
         tensor: Unquantized tensor
         axis: Axis to perform quantization. None denotes per-tensor.
         block_size: Specify block quantization size.
+        pow2_scale: If True, round each scale up to the nearest power of two
+            in float32 before quantizing values (matches e8m0 scale storage).
 
     Returns:
         Tensor quantized to dtype.
@@ -285,11 +293,26 @@ def quantize_tensor(
     dtype_min = float(dtype_info.min)
 
     abs_max = jnp.max(jnp.abs(tensor), axis=axis, keepdims=True)
-    scale = abs_max / dtype_max
+    if pow2_scale:
+        # Compute in float32 so low-precision inputs (e.g. bf16) do not round
+        # abs_max / dtype_max below a power of two. Rounding up keeps
+        # abs_max / scale <= dtype_max so nothing clips, and clamping the
+        # nonzero exponent to finite e8m0fnu bounds [-127, 127] keeps scale
+        # matching the stored e8m0 encoding and prevents 1/scale fp32 overflow.
+        e8m0_finfo = jnp.finfo(jnp.float8_e8m0fnu)
+        scale_exp = jnp.clip(
+            jnp.ceil(jnp.log2(abs_max.astype(jnp.float32) / dtype_max)),
+            float(e8m0_finfo.minexp),
+            float(e8m0_finfo.maxexp - 1),
+        )
+        scale = jnp.where(abs_max == 0, 0.0, jnp.exp2(scale_exp))
+    else:
+        scale = abs_max / dtype_max
 
-    # If scale=0, scale_inv=1/scale=1/0=NaN. Since NaN will cause numeric error
-    # during inference, we convert them to inf.
-    scale_inv = jnp.nan_to_num(1 / scale, jnp.inf)
+    # Avoid 0 * inf = NaN on all-zero blocks or subnormal scales whose
+    # reciprocal overflows float32 to inf.
+    inv = 1.0 / scale
+    scale_inv = jnp.where(jnp.isfinite(inv), inv, 0.0)
 
     tensor_q = jnp.clip(tensor * scale_inv, dtype_min, dtype_max)
     tensor_q = tensor_q.reshape(orig_shape)
