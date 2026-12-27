@@ -480,6 +480,7 @@ async def run_grpo_stream(
                     "stream_options.include_usage")
 
             prompt_tokens = usage["prompt_tokens"]
+            prompt_details = usage.get("prompt_tokens_details") or {}
             assistant_tokens = usage["completion_tokens"]
 
             if ttft is None:
@@ -510,6 +511,7 @@ async def run_grpo_stream(
                 "total_time_ms": round(total_time_ms, 2),
                 "output_tokens": assistant_tokens,
                 "input_history_tokens": prompt_tokens,
+                "cached_tokens": prompt_details.get("cached_tokens"),
                 "success": True,
                 "response_text": assistant_response,
             }
@@ -737,32 +739,27 @@ def print_report(
     print(f"Output Tokens / sec:       {output_tokens_per_sec:.2f}")
     print(f"Total Tokens / sec:        {total_tokens_per_sec:.2f}")
 
-    # Divide Turn 1 TTFT into "Prefill/Miss" vs "Cached/Hit" streams
+    turn1_ttft = []
     turn1_miss_ttft = []
     turn1_hit_ttft = []
     subsequent_ttft = []
     all_tpot = []
 
-    groups_turn1: dict[int, list[dict[str, Any]]] = {}
     for stat in all_stats:
         if not stat["success"]:
             continue
         all_tpot.append(stat["tpot_ms"])
         if stat["turn"] == 1:
-            g_idx = stat["group_idx"]
-            if g_idx not in groups_turn1:
-                groups_turn1[g_idx] = []
-            groups_turn1[g_idx].append(stat)
+            turn1_ttft.append(stat["ttft_ms"])
+            cached_tokens = stat.get("cached_tokens")
+            if cached_tokens is None:
+                continue
+            if cached_tokens > 0:
+                turn1_hit_ttft.append(stat["ttft_ms"])
+            else:
+                turn1_miss_ttft.append(stat["ttft_ms"])
         else:
             subsequent_ttft.append(stat["ttft_ms"])
-
-    for g_idx, stats in groups_turn1.items():
-        if not stats:
-            continue
-        sorted_stats = sorted(stats, key=lambda x: x["ttft_ms"], reverse=True)
-        turn1_miss_ttft.append(sorted_stats[0]["ttft_ms"])
-        for rem in sorted_stats[1:]:
-            turn1_hit_ttft.append(rem["ttft_ms"])
 
     print("-" * 80)
     print("LATENCY METRICS")
@@ -779,26 +776,31 @@ def print_report(
         print(f"{label:<30} Avg: {avg:8.2f}ms | p50: {p50:8.2f}ms | "
               f"p90: {p90:8.2f}ms | p99: {p99:8.2f}ms")
 
-    print_latency_row("Turn 1 - Cache Miss (Prefill)", turn1_miss_ttft)
-    print_latency_row("Turn 1 - Cache Hit (Cached)", turn1_hit_ttft)
+    total_turn1 = len(turn1_ttft)
+    complete_usage = total_turn1 == len(turn1_miss_ttft) + len(turn1_hit_ttft)
+    if complete_usage:
+        print_latency_row("Turn 1 - Cache Miss (Prefill)", turn1_miss_ttft)
+        print_latency_row("Turn 1 - Cache Hit (Cached)", turn1_hit_ttft)
+    else:
+        print_latency_row("Turn 1 - TTFT", turn1_ttft)
     print_latency_row("Turns 2+ - TTFT (Multi-turn)", subsequent_ttft)
     print_latency_row("TPOT (Time per Output Token)", all_tpot)
 
-    # Prefix Cache Hit Ratio Analysis
-    total_turn1 = len(turn1_miss_ttft) + len(turn1_hit_ttft)
-    if total_turn1 > 0:
-        hit_ratio = (len(turn1_hit_ttft) / total_turn1) * 100.0
+    if not complete_usage:
+        print("\nTurn 1 Prefix Cache Hits:  not reported by server")
+    elif total_turn1:
+        hits = len(turn1_hit_ttft)
+        hit_ratio = hits / total_turn1 * 100.0
         print(
-            f"\nTurn 1 Prefix Cache Hits:  {len(turn1_hit_ttft)}/{total_turn1} ({hit_ratio:.2f}%)"
+            f"\nTurn 1 Prefix Cache Hits:  {hits}/{total_turn1} ({hit_ratio:.2f}%)"
         )
-        if turn1_miss_ttft:
+        if turn1_miss_ttft and turn1_hit_ttft:
             miss_avg = sum(turn1_miss_ttft) / len(turn1_miss_ttft)
-            hit_avg = sum(turn1_hit_ttft) / len(
-                turn1_hit_ttft) if turn1_hit_ttft else 0
-            speedup = miss_avg / hit_avg if hit_avg > 0 else 1.0
-            print(
-                f"Prefix Cache Speedup:      {speedup:.2f}x faster TTFT on hits!"
-            )
+            hit_avg = sum(turn1_hit_ttft) / hits
+            if hit_avg > 0:
+                print(
+                    f"Prefix Cache Speedup:      {miss_avg / hit_avg:.2f}x (miss TTFT / hit TTFT)"
+                )
     print("=" * 80 + "\n")
 
 
