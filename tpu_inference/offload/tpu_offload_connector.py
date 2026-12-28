@@ -59,7 +59,10 @@ Scheduler Lifecycle and State Coordination:
 3. Completion Gatekeeping (`request_finished()`): Triggered when a request
     is logically done. Currently, delay-free is always returned False, since
     D2H data transfer (in save) operates on the staging buffer instead of 
-    model runner's KV cache.
+    model runner's KV cache. The final save of a finished request is
+    gathered one step after vLLM frees its blocks, so it stops before the
+    first block that this step writes for another request (see
+    `build_connector_meta()`).
 
 Worker Execution:
 1. start_load_kv: A blocking operation. It fetches tensors from the CPU backend,
@@ -985,11 +988,13 @@ class TPUOffloadConnectorScheduler():
         self,
         tracker: RequestTracker,
         is_finished: bool,
+        reused_blocks: Optional[set[int]] = None,
     ) -> Optional[SaveSpec]:
         """
         Creates a SaveSpec.
         It determines whether new tokens need to be saved based on the
-        request's progress.
+        request's progress. `reused_blocks` are blocks of a finished request
+        that may no longer hold its KV; the save stops before the first one.
         """
         req_id = tracker.req_id
         _request = self._unfinished_requests[req_id]
@@ -1077,6 +1082,13 @@ class TPUOffloadConnectorScheduler():
             # will no such an issue.
             num_skip_leading_blocks = tracker.save_watermark // self.block_size
             num_skip_leading_tokens = num_skip_leading_blocks * self.block_size
+            if reused_blocks:
+                for idx in range(num_skip_leading_blocks,
+                                 adjusted_num_total_blocks):
+                    if tracker.block_ids[idx] in reused_blocks:
+                        adjusted_num_total_blocks = idx
+                        adjusted_num_total_tokens = idx * self.block_size
+                        break
             num_blocks_to_save = adjusted_num_total_blocks - num_skip_leading_blocks
 
             # planning staging blocks for save
@@ -1179,6 +1191,21 @@ class TPUOffloadConnectorScheduler():
         logger.debug(
             f"Phase 1: Processing {len(scheduler_output.finished_req_ids)} finished requests."
         )
+        # vLLM has already freed the blocks of finished requests, and this
+        # step may give them to the requests it schedules. Their forward or
+        # KV load writes those blocks before the worker gathers the final
+        # saves (in wait_for_save()), so a final save must not read them.
+        # Blocks of a new request's prefix-cache hit are only read.
+        written_blocks: set[int] = set()
+        for new_req in scheduler_output.scheduled_new_reqs:
+            load_spec = self.load_specs.get(new_req.req_id)
+            num_hit_tokens = (load_spec.num_skip_leading_tokens
+                              if load_spec else new_req.num_computed_tokens)
+            num_hit_blocks = num_hit_tokens // self.block_size
+            written_blocks.update(new_req.block_ids[0][num_hit_blocks:])
+        for new_block_ids in scheduler_output.scheduled_cached_reqs.new_block_ids:
+            if new_block_ids:
+                written_blocks.update(new_block_ids[0])
         for finished_req_id in scheduler_output.finished_req_ids:
             logger.debug(f"  - Processing finished req: {finished_req_id}")
             tracker = self._request_trackers.get(finished_req_id, None)
@@ -1190,7 +1217,9 @@ class TPUOffloadConnectorScheduler():
                 continue
 
             # Ensure any remaining decode tokens are flushed before cleanup
-            save_spec = self._prepare_save_spec(tracker, is_finished=True)
+            save_spec = self._prepare_save_spec(tracker,
+                                                is_finished=True,
+                                                reused_blocks=written_blocks)
             if save_spec:
                 req_meta = self._create_request_meta(tracker, save_spec, None)
                 if req_meta:
@@ -1497,6 +1526,17 @@ class TPUOffloadConnectorScheduler():
         delay_free = False
         # Return True to indicate the request is being saved asynchronously
         # and its blocks should not be freed yet.
+
+        # A preempted request no longer owns the blocks in its tracker; they
+        # may hold another request's KV by now, so its final flush must not
+        # save them.
+        tracker = self._request_trackers.get(request.request_id)
+        if tracker is not None:
+            num_full_blocks = len(tracker.token_ids) // self.block_size
+            if (list(block_ids[:num_full_blocks])
+                    != tracker.block_ids[:num_full_blocks]):
+                tracker.save_watermark = max(tracker.save_watermark,
+                                             num_full_blocks * self.block_size)
 
         logger.debug(f" finished request: {request.request_id}")
 

@@ -13,19 +13,25 @@
 # limitations under the License.
 
 import os
+from collections import defaultdict
 from unittest.mock import MagicMock
 
 import pytest
+from vllm import SamplingParams
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from tests.offload.utils import EOS_TOKEN_ID, TPURequestRunner
+from tests.offload.utils import (EOS_TOKEN_ID, TPURequestRunner,
+                                 create_model_runner_output)
+from tpu_inference.offload.offload_manager import StagingBufferManager
 from tpu_inference.offload.tpu_offload_connector import (
-    RequestTracker, TPUOffloadConnector, TPUOffloadConnectorScheduler)
+    KVOffloadConnectorStats, RequestTracker, TPUOffloadConnector,
+    TPUOffloadConnectorScheduler)
 
 _DEFAULT_BLOCK_SIZE = 16
 
@@ -501,6 +507,70 @@ class TestTPUOffloadConnectorScheduler:
         assert metadata.requests_meta[0].save_spec.skip_save is True
         assert metadata.requests_meta[0].save_spec.is_final_save is True
 
+    @pytest.mark.parametrize(
+        "owns_blocks, reused, num_hit_blocks, expected_src",
+        [
+            (True, [], 0, [12, 13]),
+            (True, [13], 0, [12]),
+            (True, [12], 0, []),
+            # The other request only reads blocks 10-13 (prefix-cache hit).
+            (True, [10, 11, 12, 13, 20], 4, [12, 13]),
+            (False, [], 0, []),
+        ])
+    def test_final_save_skips_blocks_not_owned(self, scheduler_factory,
+                                               owns_blocks, reused,
+                                               num_hit_blocks, expected_src):
+        """
+        The final flush of a finished request runs after vLLM freed its
+        blocks. It must not save blocks that the same step gives to another
+        request (whose forward overwrites them before the gather), nor the
+        blocks of a request that was preempted.
+        """
+        scheduler = scheduler_factory(offload_num_staging_blocks=10,
+                                      offload_num_cpu_chunks=100)
+        block_size = scheduler.block_size
+        req_id = "req1"
+        prompt_tokens = list(range(block_size * 4 + 2))
+        request = create_request(req_id,
+                                 prompt_token_ids=prompt_tokens,
+                                 block_size=block_size,
+                                 num_computed_tokens=len(prompt_tokens))
+        block_ids = list(range(10, 15))
+        scheduler._request_trackers[req_id] = RequestTracker(
+            req_id=req_id,
+            prompt_len=len(prompt_tokens),
+            token_ids=prompt_tokens,
+            block_ids=list(block_ids),
+            save_watermark=2 * block_size)
+        scheduler._unfinished_requests[req_id] = request
+
+        delay_free, _ = scheduler.request_finished(
+            request, block_ids if owns_blocks else [])
+        assert delay_free is False
+
+        new_req = MagicMock()
+        new_req.req_id = "other"
+        new_req.block_ids = (reused, )
+        new_req.num_computed_tokens = num_hit_blocks * block_size
+        scheduler_output = SchedulerOutput(
+            scheduled_new_reqs=[new_req] if reused else [],
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            num_scheduled_tokens={},
+            total_num_scheduled_tokens=0,
+            finished_req_ids={req_id},
+            scheduled_encoder_inputs={},
+            scheduled_spec_decode_tokens={},
+            free_encoder_mm_hashes=[],
+        )
+        metadata = scheduler.build_connector_meta(scheduler_output)
+        save_specs = [
+            m.save_spec for m in metadata.requests_meta if m.req_id == req_id
+        ]
+        assert len(save_specs) == 1
+        assert save_specs[0].is_final_save is True
+        assert save_specs[0].src_blocks == expected_src
+        assert save_specs[0].skip_save is (not expected_src)
+
 
 @pytest.fixture
 def tpu_request_runner():
@@ -556,6 +626,106 @@ def test_tpu_offloading_connector_end_to_end(tpu_request_runner,
     runner.run(decoded_tokens=[EOS_TOKEN_ID],
                expected_stored_blocks=0,
                expected_loaded_blocks=1)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_final_save_does_not_read_reallocated_blocks(tpu_request_runner,
+                                                     async_scheduling: bool):
+    """
+    Request A finishes right after its prefill, with two of its full blocks
+    not saved yet because request D took most of the staging blocks in the
+    same step. The final flush of A runs in a later step, which also gives
+    A's freed blocks to request B. The worker gathers the final save after
+    B's forward has overwritten those blocks, so the save must skip them.
+    """
+    block_size = 4
+    runner = tpu_request_runner(block_size=block_size,
+                                num_blocks=13,
+                                async_scheduling=async_scheduling)
+    scheduler = runner.scheduler
+    runner.connector_scheduler.staging_buffer_manager = StagingBufferManager(
+        num_blocks=8)
+    pending_outputs = []
+
+    def add_request(req_id: str, num_tokens: int, first_token: int):
+        sampling_params = SamplingParams(max_tokens=1)
+        sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+        scheduler.add_request(
+            Request(request_id=req_id,
+                    prompt_token_ids=list(
+                        range(first_token, first_token + num_tokens)),
+                    sampling_params=sampling_params,
+                    pooling_params=None,
+                    block_hasher=runner._block_hasher))
+
+    def run_step() -> list[tuple[str, list[int]]]:
+        scheduler_output = scheduler.schedule()
+        allocated = {}
+        for new_req in scheduler_output.scheduled_new_reqs:
+            allocated[new_req.req_id] = set(new_req.block_ids[0])
+        cached_reqs = scheduler_output.scheduled_cached_reqs
+        for i, req_id in enumerate(cached_reqs.req_ids):
+            if cached_reqs.new_block_ids[i] is not None:
+                allocated[req_id] = set(cached_reqs.new_block_ids[i][0])
+
+        saves = []
+        stats = KVOffloadConnectorStats()
+        finished_sending = set()
+        for meta in scheduler_output.kv_connector_metadata.requests_meta:
+            save_spec = meta.save_spec
+            if save_spec is None:
+                continue
+            if not save_spec.skip_save:
+                saves.append((meta.req_id, save_spec.src_blocks))
+                stats.record_save(meta.req_id, save_spec.dst_chunks)
+                for req_id, blocks in allocated.items():
+                    assert req_id == meta.req_id or not blocks & set(
+                        save_spec.src_blocks), (
+                            f"save of {meta.req_id} reads blocks "
+                            f"{sorted(blocks & set(save_spec.src_blocks))} "
+                            f"that this step allocates to {req_id}")
+            if save_spec.is_final_save:
+                finished_sending.add(meta.req_id)
+
+        model_runner_output = create_model_runner_output(reqs=[
+            scheduler.requests[req_id]
+            for req_id in scheduler_output.num_scheduled_tokens
+        ])
+        model_runner_output.kv_connector_output = KVConnectorOutput(
+            finished_sending=finished_sending,
+            finished_recving=set(),
+            kv_connector_stats=stats)
+        # With async scheduling, a step's output is processed after the next
+        # step has been scheduled.
+        pending_outputs.append((scheduler_output, model_runner_output))
+        while len(pending_outputs) > int(async_scheduling):
+            scheduler.update_from_output(*pending_outputs.pop(0))
+        return saves
+
+    # D is scheduled first and takes 6 of the 8 staging blocks, so only 2 of
+    # A's 4 full blocks are saved in this step.
+    add_request("D", num_tokens=block_size * 6 + 2, first_token=200)
+    add_request("A", num_tokens=block_size * 4 + 2, first_token=100)
+    saves = run_step()
+    assert [(req_id, len(blocks)) for req_id, blocks in saves] == [("D", 6),
+                                                                   ("A", 2)]
+
+    # B needs every block of the pool, including A's.
+    add_request("B", num_tokens=block_size * 11 + 1, first_token=300)
+    saved_by = defaultdict(int)
+    for _ in range(20):
+        if scheduler.has_requests():
+            for req_id, blocks in run_step():
+                saved_by[req_id] += len(blocks)
+        elif pending_outputs:
+            scheduler.update_from_output(*pending_outputs.pop(0))
+        else:
+            break
+    assert not scheduler.has_requests() and not pending_outputs
+    # A's last two full blocks were given to B, so they are not saved.
+    assert saved_by["A"] == 0
+    assert saved_by["B"] == 11
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 12
 
 
 class TestTPUOffloadConnectorValidation:
