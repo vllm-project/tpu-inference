@@ -561,6 +561,66 @@ class TestTPUOffloadConnectorWorker(jtu.JaxTestCase):
             logger.info("Saved data verification completed.")
 
     @parameterized.named_parameters(
+        dict(testcase_name="_per_request",
+             batched_save=False,
+             use_precompiled_swap_ops=False),
+        dict(testcase_name="_batched",
+             batched_save=True,
+             use_precompiled_swap_ops=False),
+        dict(testcase_name="_per_request_bucketed",
+             batched_save=False,
+             use_precompiled_swap_ops=True),
+        dict(testcase_name="_batched_bucketed",
+             batched_save=True,
+             use_precompiled_swap_ops=True),
+    )
+    def test_tpu_connector_save_non_contiguous_blocks(
+            self, batched_save, use_precompiled_swap_ops):
+        """The scheduler leaves out blocks whose hashes are already in the
+        CPU cache (LRUCacheManager.allocate_for_save), so src_blocks can be a
+        non-contiguous subset of the request's blocks. The worker must save
+        such a plan, not reject it. With precompiled swap ops the 3 blocks
+        are gathered as buckets [10, 13] and [14]."""
+        local_block_ids = [10, 11, 12, 13, 14]
+        # blocks 11 and 12 are already stored in the CPU cache
+        src_blocks = [10, 13, 14]
+        dst_chunks = [3, 4, 5]
+        num_tokens = len(local_block_ids) * self.block_size
+        save_spec = SaveSpec(num_skip_leading_tokens=0,
+                             num_total_tokens=num_tokens,
+                             is_final_save=False,
+                             skip_save=False,
+                             src_blocks=src_blocks,
+                             dst_chunks=dst_chunks)
+        req_meta = TPUReqMeta(req_id="req",
+                              token_ids=list(range(num_tokens)),
+                              local_block_ids=local_block_ids,
+                              save_spec=save_spec)
+
+        connector = self._create_connector(use_precompiled_swap_ops)
+        worker = connector.connector_worker
+        worker.batched_save = batched_save
+        connector.bind_connector_metadata(
+            TPUOffloadConnectorMetadata(requests_meta=[req_meta]))
+        worker.start_save_kv()
+        while worker._pending_save_futures:
+            worker._process_completed_saves()
+            time.sleep(0.01)
+
+        self.assertListEqual(
+            [[chunk_id, 0] for chunk_id in dst_chunks],
+            worker.offload_stats.data["finished_save_chunks"].get("req"))
+        kv_caches = worker.runner.kv_caches
+        for tpu_block_id, cpu_chunk_id in zip(src_blocks, dst_chunks):
+            chunk = np.array(worker.cpu_backend.get(cpu_chunk_id))
+            if chunk.ndim == 6:
+                chunk = np.squeeze(chunk, axis=0)
+            for layer_idx in range(self.num_layers):
+                self.assertArraysEqual(
+                    np.array(kv_caches[layer_idx][tpu_block_id]),
+                    chunk[layer_idx])
+
+    @parameterized.named_parameters(
         # Pinned Host Cases
         dict(
             testcase_name="_single_block_pinned",
