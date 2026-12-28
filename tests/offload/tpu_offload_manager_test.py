@@ -354,3 +354,42 @@ class TestLRUCacheManager:
         manager = LRUCacheManager(num_cpu_chunks=2)
         with pytest.raises(ValueError):
             manager.mark_completion([999], 'save')
+
+    def test_reset(self):
+        manager = LRUCacheManager(num_cpu_chunks=4)
+        manager.allocate_for_save([101, 102])
+        manager.complete_save([101, 102])
+
+        manager.reset()
+
+        assert len(manager.cpu_cache) == 0
+        assert manager.lookup([101, 102]) == 0
+        assert manager.chunk_pool.num_free_chunks == 4
+
+    def test_reset_with_transfers_in_flight(self):
+        manager = LRUCacheManager(num_cpu_chunks=4)
+        saving, _ = manager.allocate_for_save([101])
+        manager.allocate_for_save([102])
+        manager.complete_save([102])
+        loading = manager.prepare_load([102])
+
+        manager.reset()
+
+        # Nothing can be loaded any more, but the chunks still being written
+        # or read stay allocated until their transfers complete.
+        assert manager.lookup([101]) == 0
+        assert manager.lookup([102]) == 0
+        assert manager.chunk_pool.num_free_chunks == 2
+
+        # A new save of the same content gets a chunk of its own.
+        new_chunks, _ = manager.allocate_for_save([101])
+        assert new_chunks[0].chunk_id != saving[0].chunk_id
+
+        manager.mark_completion([saving[0].chunk_id], 'save')
+        manager.mark_completion([loading[0].chunk_id], 'load')
+        assert manager.chunk_pool.num_free_chunks == 3
+        # The completed save is not published under its old hash; the new
+        # save of 101 is still in flight.
+        assert manager.lookup([101]) == 0
+        manager.mark_completion([new_chunks[0].chunk_id], 'save')
+        assert manager.lookup([101]) == 1

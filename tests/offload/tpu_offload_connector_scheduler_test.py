@@ -21,7 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from tests.offload.utils import EOS_TOKEN_ID, TPURequestRunner
 from tpu_inference.offload.tpu_offload_connector import (
@@ -556,6 +556,81 @@ def test_tpu_offloading_connector_end_to_end(tpu_request_runner,
     runner.run(decoded_tokens=[EOS_TOKEN_ID],
                expected_stored_blocks=0,
                expected_loaded_blocks=1)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_reset_prefix_cache_with_connector_drops_cpu_cache(
+        tpu_request_runner, async_scheduling: bool):
+    """`reset_prefix_cache(reset_connector=True)` (e.g. after a weight
+    update) must also drop the KV stored in CPU memory, so that a later
+    request recomputes its prefix instead of loading the stale KV."""
+    block_size = 4
+    runner = tpu_request_runner(
+        block_size=block_size,
+        num_blocks=128,
+        async_scheduling=async_scheduling,
+    )
+    prompt = [1] * (block_size * 3)
+
+    runner.new_request(token_ids=prompt)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID],
+               expected_stored_blocks=3,
+               expected_loaded_blocks=0)
+
+    assert runner.scheduler.reset_prefix_cache(reset_connector=True)
+
+    # Nothing is loaded from CPU memory: the prompt is recomputed and its
+    # blocks are stored again.
+    runner.new_request(token_ids=prompt)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID],
+               expected_stored_blocks=3,
+               expected_loaded_blocks=0)
+
+    # Without reset_connector, the CPU cache is kept.
+    assert runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=prompt)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID],
+               expected_stored_blocks=0,
+               expected_loaded_blocks=3)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_reset_prefix_cache_with_connector_does_not_save_old_kv(
+        tpu_request_runner, async_scheduling: bool):
+    """KV computed before `reset_prefix_cache(reset_connector=True)` must not
+    be saved after it, e.g. by the final save of a request that finished
+    just before the reset with some of its blocks not saved yet."""
+    block_size = 4
+    runner = tpu_request_runner(
+        block_size=block_size,
+        num_blocks=128,
+        async_scheduling=async_scheduling,
+    )
+    connector_scheduler = runner.connector_scheduler
+    staging_buffer_manager = connector_scheduler.staging_buffer_manager
+
+    # Run the prefill with no free staging blocks, so nothing is saved yet.
+    num_free_staging_blocks = staging_buffer_manager._num_free_blocks
+    staging_buffer_manager._num_free_blocks = 0
+    runner.new_request(token_ids=[1] * (block_size * 3))
+    request = runner.scheduler.requests["0"]
+    runner.run(decoded_tokens=[], expected_stored_blocks=0)
+    staging_buffer_manager._num_free_blocks = num_free_staging_blocks
+
+    # The request finishes (e.g. aborted by pause_generation) and the caches
+    # are reset before the next step flushes its remaining blocks.
+    runner.scheduler.finish_requests(request.request_id,
+                                     RequestStatus.FINISHED_ABORTED)
+    assert runner.scheduler.reset_prefix_cache(reset_running_requests=True,
+                                               reset_connector=True)
+
+    # In the next step, only the blocks of the new request are stored.
+    runner.new_request(token_ids=[2] * (block_size * 3))
+    runner.run(decoded_tokens=[EOS_TOKEN_ID],
+               expected_stored_blocks=3,
+               expected_loaded_blocks=0)
+    assert connector_scheduler.offload_manager.lookup(
+        request.block_hashes) == 0
 
 
 class TestTPUOffloadConnectorValidation:

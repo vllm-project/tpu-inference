@@ -524,6 +524,10 @@ class TPUOffloadConnector(KVConnectorBase_V1):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.request_finished(request, block_ids)
 
+    def reset_cache(self) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.reset_cache()
+
     ############################################################
     # Worker Side Methods
     ############################################################
@@ -1477,6 +1481,23 @@ class TPUOffloadConnectorScheduler():
                     # release chunk pins in the LRU Cache Manager (ready for eviction if needed)
                     self.offload_manager.mark_completion(
                         fully_completed_load_chunks, "load")
+
+    def reset_cache(self) -> bool:
+        """Drop all KV stored in CPU memory.
+
+        Called by `reset_prefix_cache(reset_connector=True)`, e.g. when a
+        weight update makes the stored KV stale. Saves still in flight are
+        dropped when they complete instead of becoming loadable.
+        """
+        self.offload_manager.reset()
+        # KV computed before the reset must not be saved after it either,
+        # e.g. by the final flush of a request that finished before it.
+        for tracker in self._request_trackers.values():
+            num_full_tokens = (len(tracker.token_ids) // self.block_size *
+                               self.block_size)
+            tracker.save_watermark = max(tracker.save_watermark,
+                                         num_full_tokens)
+        return True
 
     def request_finished(
         self,

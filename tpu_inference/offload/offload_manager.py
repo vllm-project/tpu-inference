@@ -143,6 +143,12 @@ class LRUCacheManager:
         self.cpu_cache: OrderedDict[ChunkHash, CPUChunk] = OrderedDict()
 
         # The cache is an OrderedDict for LRU behavior.
+
+        # Chunks dropped by `reset()` while a save or load still writes or
+        # reads them. They stay allocated, so no new save reuses them during
+        # the transfer, and return to the pool when it completes.
+        self._dropped_in_flight: dict[CpuChunkId, CPUChunk] = {}
+
     def lookup(self, chunk_hashes: list[ChunkHash]) -> int:
         """_summary_
         return the number of cache hit starting from the first chunk
@@ -235,8 +241,38 @@ class LRUCacheManager:
             assert chunk.is_in_use
             chunk.untouch()
 
+    def reset(self) -> None:
+        """Drop every stored chunk, e.g. when the KV it holds is stale after
+        a weight update. Chunks with a transfer in flight are released when
+        it completes (see `mark_completion`)."""
+        for chunk in self.cpu_cache.values():
+            if chunk.is_ready_to_evict:
+                self.chunk_pool.release_chunk(chunk)
+            else:
+                self._dropped_in_flight[chunk.chunk_id] = chunk
+        self.cpu_cache.clear()
+
+    def _complete_dropped(self, chunk_ids: list[CpuChunkId],
+                          operation: Literal['save', 'load']) -> None:
+        for chunk_id in chunk_ids:
+            chunk = self._dropped_in_flight[chunk_id]
+            if operation == 'save':
+                chunk.touch()
+            elif operation == 'load':
+                chunk.untouch()
+            else:
+                raise ValueError(f"Unknown operation: {operation}")
+            if chunk.is_ready_to_evict:
+                del self._dropped_in_flight[chunk_id]
+                self.chunk_pool.release_chunk(chunk)
+
     def mark_completion(self, chunk_ids, operation: Literal['save',
                                                             'load']) -> None:
+        dropped = [c for c in chunk_ids if c in self._dropped_in_flight]
+        if dropped:
+            self._complete_dropped(dropped, operation)
+            dropped_ids = set(dropped)
+            chunk_ids = [c for c in chunk_ids if c not in dropped_ids]
         try:
             chunk_hashes = [
                 self.chunk_pool.allocated_id_to_hash_map[chunk_id]
