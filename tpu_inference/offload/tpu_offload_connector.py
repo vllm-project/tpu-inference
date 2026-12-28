@@ -2187,7 +2187,10 @@ class TPUOffloadConnectorWorker:
             try:
                 self._transfer_and_register_cpu_chunks(*args, **kwargs)
             except Exception as e:
-                logger.error(f"Error in batched transfer: {e}", exc_info=True)
+                # Do not swallow the error: _process_completed_saves would
+                # then report the chunks as saved although the CPU backend
+                # never got them (same as the per-request path).
+                raise ValueError(f"Error in batched transfer: {e}") from e
 
         logger.debug(
             f"Submitting batched transfer task for {len(manifest)} requests, {total_num_blocks_to_save} blocks total."

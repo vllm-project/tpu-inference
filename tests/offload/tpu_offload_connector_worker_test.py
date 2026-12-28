@@ -965,6 +965,43 @@ class TestTPUOffloadConnectorWorker(jtu.JaxTestCase):
             worker.runner.kv_caches[0][block_to_save])
         self.assertArraysEqual(current_device_val, np.array(corruption_val))
 
+    @parameterized.named_parameters(
+        dict(testcase_name="_per_request", batched_save=False),
+        dict(testcase_name="_batched", batched_save=True),
+    )
+    def test_save_transfer_failure_is_not_reported_as_saved(
+            self, batched_save):
+        """If the D2H copy of a save fails, its chunks must not be reported
+        as saved: the scheduler would mark them loadable although the CPU
+        backend never got the data. Both save modes raise instead."""
+        save_spec = SaveSpec(num_skip_leading_tokens=0,
+                             num_total_tokens=2 * self.block_size,
+                             is_final_save=False,
+                             skip_save=False,
+                             src_blocks=[10, 11],
+                             dst_chunks=[3, 4])
+        req_meta = TPUReqMeta(req_id="req",
+                              token_ids=list(range(2 * self.block_size)),
+                              local_block_ids=[10, 11],
+                              save_spec=save_spec)
+        connector = self._create_connector()
+        worker = connector.connector_worker
+        worker.batched_save = batched_save
+        connector.bind_connector_metadata(
+            TPUOffloadConnectorMetadata(requests_meta=[req_meta]))
+        with mock.patch.object(worker,
+                               "_transfer_and_register_cpu_chunks",
+                               side_effect=RuntimeError("D2H failed")):
+            worker.start_save_kv()
+            self.assertLen(worker._pending_save_futures, 1)
+            while not all(f.done() for f, _ in worker._pending_save_futures):
+                time.sleep(0.01)
+
+        with self.assertRaisesRegex(ValueError, "D2H failed"):
+            worker._process_completed_saves()
+        self.assertNotIn("req",
+                         worker.offload_stats.data["finished_save_chunks"])
+
     def test_host_memory_kind_override(self):
         """Test that TPU_OFFLOAD_USE_UNPINNED_HOST overrides memory kind."""
         with mock.patch.dict(os.environ,
