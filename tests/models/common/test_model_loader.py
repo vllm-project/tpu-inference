@@ -778,3 +778,196 @@ class TestGetModel:
             mesh, PartitionSpec())
         assert expert_ids is not None
         assert expert_ids.sharding.spec == PartitionSpec()
+
+
+class TestQuantConfigRestoration:
+    """Verifies model loaders restore `vllm_config.quant_config` after load."""
+
+    @staticmethod
+    def _make_offline_vllm_config(initial_quant_config):
+        from types import SimpleNamespace
+        hf_config = PretrainedConfig(
+            architectures=["Qwen3ForCausalLM"],
+            model_type="qwen3",
+            hidden_size=1024,
+            intermediate_size=3072,
+            num_hidden_layers=28,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            head_dim=128,
+            vocab_size=151936,
+            max_position_embeddings=32768,
+        )
+        model_config = SimpleNamespace(
+            hf_config=hf_config,
+            hf_text_config=hf_config,
+            dtype=torch.bfloat16,
+            quantization=None,
+            runner_type="generate",
+            max_model_len=4096,
+            uses_mrope=False,
+            is_multimodal_model=False,
+            get_head_size=lambda: 128,
+            get_hidden_size=lambda: 1024,
+            get_num_kv_heads=lambda parallel_config: 8,
+            get_total_num_kv_heads=lambda: 8,
+            get_vocab_size=lambda: 151936,
+            get_num_layers=lambda parallel_config: 28,
+            get_num_experts=lambda: 0,
+            get_num_experts_per_tok=lambda: 0,
+            get_sliding_window=lambda: None,
+            is_deepseek_mla=False,
+        )
+        cache_config = SimpleNamespace(cache_dtype="auto")
+        parallel_config = ParallelConfig(pipeline_parallel_size=1,
+                                         tensor_parallel_size=1)
+        return SimpleNamespace(
+            model_config=model_config,
+            cache_config=cache_config,
+            parallel_config=parallel_config,
+            load_config=LoadConfig(),
+            device_config=SimpleNamespace(device="tpu", slice=None),
+            compilation_config=SimpleNamespace(static_forward_context={},
+                                               static_all_moe_layers=[]),
+            lora_config=None,
+            speculative_config=None,
+            additional_config={},
+            quant_config=initial_quant_config,
+        )
+
+    @pytest.mark.parametrize(
+        "initial_quant_config",
+        [None, MagicMock(name="upstream_quant_config")])
+    def test_get_flax_model_restores_quant_config_and_supports_model_metrics(
+            self, mesh, rng, initial_quant_config):
+        from flax import nnx
+        from vllm.v1.metrics.perf import ExecutionContext, ModelMetrics
+
+        from tpu_inference.layers.jax.quantization.unquantized import \
+            UnquantizedConfig
+
+        class _DummyModule(nnx.Module):
+
+            def __init__(self):
+                self.w = nnx.Param(jnp.ones((2, ), dtype=jnp.bfloat16))
+
+        vllm_cfg = self._make_offline_vllm_config(initial_quant_config)
+        seen_during_load = {}
+
+        def fake_get_nnx_model(model_class, cfg, *args, **kwargs):
+            seen_during_load["quant_config"] = cfg.quant_config
+            seen_during_load["dtype"] = cfg.model_config.dtype
+            return _DummyModule()
+
+        with jax.set_mesh(mesh), patch(
+                "tpu_inference.models.common.model_loader._get_model_architecture",
+                return_value=_DummyModule
+        ), patch(
+                "tpu_inference.models.common.model_loader._supports_vllm_config",
+                return_value=True
+        ), patch(
+                "tpu_inference.models.common.model_loader._get_nnx_model",
+                side_effect=fake_get_nnx_model
+        ), patch(
+                "tpu_inference.models.common.model_loader.maybe_create_mm_encoder_jit_manager",
+                return_value=None):
+            model_loader.get_flax_model(vllm_cfg, rng, mesh)
+
+        assert isinstance(seen_during_load["quant_config"], UnquantizedConfig)
+        assert seen_during_load["dtype"] == jnp.bfloat16
+        assert vllm_cfg.quant_config is initial_quant_config
+        assert vllm_cfg.model_config.dtype == torch.bfloat16
+
+        if initial_quant_config is None:
+            metrics = ModelMetrics(vllm_cfg)
+            assert metrics.is_enabled()
+            component_types = {m.component_type() for m in metrics.metrics}
+            assert {"attn", "ffn", "unembed"}.issubset(component_types)
+            ctx = ExecutionContext()
+            ctx.add(num_tokens=4, context_len=16, is_prefill=True)
+            assert metrics.get_num_flops(ctx) > 0
+            assert metrics.get_read_bytes(ctx) > 0
+            assert metrics.get_write_bytes(ctx) > 0
+
+    def test_get_flax_model_restores_quant_config_on_error(self, mesh, rng):
+        sentinel = MagicMock(name="upstream_quant_config")
+        vllm_cfg = self._make_offline_vllm_config(sentinel)
+
+        with jax.set_mesh(mesh), patch(
+                "tpu_inference.models.common.model_loader._get_model_architecture",
+                return_value=MockModelA
+        ), patch(
+                "tpu_inference.models.common.model_loader._supports_vllm_config",
+                return_value=True), patch(
+                    "tpu_inference.models.common.model_loader._get_nnx_model",
+                    side_effect=RuntimeError("boom")):
+            with pytest.raises(RuntimeError, match="boom"):
+                model_loader.get_flax_model(vllm_cfg, rng, mesh)
+
+        assert vllm_cfg.quant_config is sentinel
+        assert vllm_cfg.model_config.dtype == torch.bfloat16
+
+    @pytest.mark.parametrize(
+        "initial_quant_config",
+        [None, MagicMock(name="upstream_quant_config")])
+    def test_vllm_model_wrapper_scopes_quant_config_to_load_weights(
+            self, mesh, rng, initial_quant_config):
+        from vllm.config import get_current_vllm_config
+
+        from tpu_inference.models.vllm import vllm_model_wrapper
+        from tpu_inference.models.vllm.vllm_model_wrapper import \
+            VllmModelWrapper
+
+        vllm_cfg = self._make_offline_vllm_config(initial_quant_config)
+        tpu_quant_cfg = MagicMock(name="tpu_vllm_quant_config")
+
+        with patch.object(vllm_model_wrapper,
+                          "get_tpu_quantization_config",
+                          return_value=tpu_quant_cfg):
+            wrapper = VllmModelWrapper(vllm_cfg, rng, mesh)
+
+        # __init__ must not mutate vllm_config.quant_config.
+        assert vllm_cfg.quant_config is initial_quant_config
+
+        seen_in_load: list[tuple[object, object]] = []
+
+        class _FakeTorchModel(torch.nn.Module):
+            pass
+
+        def fake_vllm_get_model(vllm_config, model_config):
+            seen_in_load.append((
+                vllm_config.quant_config,
+                get_current_vllm_config().quant_config,
+            ))
+            return _FakeTorchModel()
+
+        with patch.object(
+                vllm_model_wrapper,
+                "vllm_get_model",
+                side_effect=fake_vllm_get_model), patch.object(
+                    vllm_model_wrapper, "shard_model_to_tpu",
+                    return_value={}), patch.object(
+                        vllm_model_wrapper,
+                        "apply_model_specific_patches"), patch.object(
+                            vllm_model_wrapper,
+                            "maybe_create_mm_encoder_jit_manager",
+                            return_value=None):
+            wrapper.load_weights()
+            assert vllm_cfg.quant_config is initial_quant_config
+            # Re-calling load_weights (e.g. RL weight reload) still scopes
+            # and restores quant_config cleanly.
+            wrapper.load_weights()
+            assert vllm_cfg.quant_config is initial_quant_config
+
+        assert len(seen_in_load) == 2
+        for load_copy_qc, current_qc in seen_in_load:
+            assert load_copy_qc is not None
+            assert current_qc is tpu_quant_cfg
+
+        # Error during load_weights still restores quant_config.
+        with patch.object(vllm_model_wrapper,
+                          "vllm_get_model",
+                          side_effect=RuntimeError("load boom")):
+            with pytest.raises(RuntimeError, match="load boom"):
+                wrapper.load_weights()
+        assert vllm_cfg.quant_config is initial_quant_config

@@ -346,33 +346,37 @@ def get_flax_model(
                 "implementation.")
 
     original_dtype = vllm_config.model_config.dtype
-    model_dtype = to_jax_dtype(original_dtype)
-    vllm_config.model_config.dtype = model_dtype
-    vllm_config.quant_config = get_tpu_quantization_config(vllm_config)
+    original_quant_config = vllm_config.quant_config
+    try:
+        model_dtype = to_jax_dtype(original_dtype)
+        vllm_config.model_config.dtype = model_dtype
+        vllm_config.quant_config = get_tpu_quantization_config(vllm_config)
 
-    # Only perform qwix quantization if it is jax model.
-    if vllm_config.model_config:
-        update_vllm_config_for_qwix_quantization(vllm_config)
+        # Only perform qwix quantization if it is jax model.
+        if vllm_config.model_config:
+            update_vllm_config_for_qwix_quantization(vllm_config)
 
-    # Instantiate pooler if needed for Hybrid Path
-    is_pooling = vllm_config.model_config.runner_type == "pooling"
-    pooler = None
-    if is_pooling:
-        from vllm.model_executor.layers.pooler import DispatchPooler
-        pooler_config = getattr(vllm_config.model_config, "pooler_config",
-                                None)
-        if pooler_config is not None:
-            build_pooler = getattr(model_class, "build_pooler", None)
-            pooler = (build_pooler(vllm_config) if build_pooler is not None
-                      else DispatchPooler.for_embedding(pooler_config))
+        # Instantiate pooler if needed for Hybrid Path
+        is_pooling = vllm_config.model_config.runner_type == "pooling"
+        pooler = None
+        if is_pooling:
+            from vllm.model_executor.layers.pooler import DispatchPooler
+            pooler_config = getattr(vllm_config.model_config, "pooler_config",
+                                    None)
+            if pooler_config is not None:
+                build_pooler = getattr(model_class, "build_pooler", None)
+                pooler = (build_pooler(vllm_config) if build_pooler is not None
+                          else DispatchPooler.for_embedding(pooler_config))
 
-    jit_model = _get_nnx_model(model_class,
-                               vllm_config,
-                               rng,
-                               mesh,
-                               pooler=pooler,
-                               is_draft_model=is_draft_model)
-    vllm_config.model_config.dtype = original_dtype
+        jit_model = _get_nnx_model(model_class,
+                                   vllm_config,
+                                   rng,
+                                   mesh,
+                                   pooler=pooler,
+                                   is_draft_model=is_draft_model)
+    finally:
+        vllm_config.model_config.dtype = original_dtype
+        vllm_config.quant_config = original_quant_config
     hidden_states_sharding = NamedSharding(mesh,
                                            PartitionSpec(
                                                ShardingAxisName.ATTN_DATA,
