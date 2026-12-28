@@ -326,7 +326,7 @@ def _not_support(*args, **kwargs):
     raise NotImplementedError("The action on this path is not supported yet.")
 
 
-# TODO(pooyam): We need to refactor this. This is returning a bunch of functions that do not work with all models and this is not very easy to see from the code.
+# TODO: We need to refactor this. This is returning a bunch of functions that do not work with all models and this is not very easy to see from the code.
 def get_flax_model(
     vllm_config: VllmConfig,
     rng: jax.Array,
@@ -377,6 +377,7 @@ def get_flax_model(
                                            PartitionSpec(
                                                ShardingAxisName.ATTN_DATA,
                                                None))  # (T, D)
+    replicated_sharding = NamedSharding(mesh, PartitionSpec())
 
     # For performance consideration, refer to:
     # https://flax.readthedocs.io/en/latest/guides/performance.html
@@ -407,7 +408,7 @@ def get_flax_model(
                 kv_cache_shardings,
                 hidden_states_sharding,
                 hidden_states_sharding,  # aux hidden states
-                None,  # expert ids
+                replicated_sharding,  # expert ids
             ),
             donate_argnums=1,  # 0 is state_leaves, 1 is kv_cache
             static_argnums=(
@@ -558,7 +559,7 @@ def get_flax_model(
                                         modality=modality,
                                         **kwargs)
     else:
-        # TODO(kwang3939): implement SupportsEncoderCudaGraph for Qwen2.5-VL and enforce
+        # TODO: implement SupportsEncoderCudaGraph for Qwen2.5-VL and enforce
         # all JAX multimodal models to go through MMEncoderJITManager.
         embed_multimodal_fn = run_embed_multimodal
 

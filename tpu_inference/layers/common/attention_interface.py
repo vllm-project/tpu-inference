@@ -238,7 +238,7 @@ def sharded_paged_attention(
         ))
 
 
-# TODO(xiangxu): merge this with sharded_paged_attention
+# TODO: merge this with sharded_paged_attention
 @jax.jit(static_argnames=["paged_attention_kernel"])
 def paged_attention_with_guarded_smem(
     paged_attention_kernel: Callable,
@@ -248,7 +248,7 @@ def paged_attention_with_guarded_smem(
     lengths: jax.Array,
     page_indices: jax.Array,
 ):
-    # Addresses b/336316706. Summary:
+    # Summary:
     # Paged attention kernel stores `lengths` (batch_size * 4 bytes) and `page_indices` (batch_size * num_blocks_per_seq * 4 bytes) in SMEM.
     # Capacity of SMEM is quite limited which is also TPU version dependent. Models with higher context length or higher batch size, can cause OOM in SMEM.
     # There are two solutions:
@@ -449,7 +449,7 @@ def sharded_ragged_paged_attention(
     """Shards along KV heads."""
     # Handle GQA/MQA where num_kv_heads < tp_size
     # We replicate KV heads to match tp_size so that we can shard them evenly.
-    # TODO (ranlihao): This is not performant and introduces extra overhead during inference. We need to handle this during weight loading
+    # TODO: This is not performant and introduces extra overhead during inference. We need to handle this during weight loading
     tp_size = get_mesh_shape_product(mesh, ShardingAxisName.ATTN_HEAD)
     if tp_size > 1:
         num_kv_heads = k.shape[1]
@@ -565,7 +565,7 @@ def attention(
     # L: num_blocks
     # S: block_size
 
-    # TODO(jevinjiang, cuiq): transpose q weight offline.
+    # TODO: transpose q weight offline.
     # q: (T, N, H)
     # k,v: (T, K, H)
 

@@ -158,7 +158,7 @@ def create_kv_caches(
         A list of KV caches, one per each decoder layer in the model.
 
     """
-    # TODO(xiang): fix this together with get_kv_cache_spec
+    # TODO: fix this together with get_kv_cache_spec
     # cache_dtype = kv_cache_spec.dtype
 
     cache_shape = get_kv_cache_shape_with_mesh(mesh, num_blocks, block_size,

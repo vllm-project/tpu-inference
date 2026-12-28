@@ -267,7 +267,7 @@ class _DisaggOrchestrator:
                         target_idx].model_executor.driver_worker.model_runner.transfer_kv_cache(
                             kv_cache)
 
-                # TODO(fhzhang): Now how do we get the kv cache to the decode engine?
+                # TODO: Now how do we get the kv cache to the decode engine?
                 prefill_output = {
                     "cache": kv_cache,
                     "req_id": req_id,
@@ -794,7 +794,7 @@ class DisaggEngineCoreProc(vLLMEngineCoreProc):
             req, request_wave = request
             self.add_request(req)
         elif request_type == EngineCoreRequestType.ABORT:
-            # TODO(fhzhang): we need to keep track of which engine is processing
+            # TODO: we need to keep track of which engine is processing
             # the request and finish it there.
             # owner_engine.scheduler.finish_requests(request, RequestStatus.FINISHED_ABORTED)
             pass

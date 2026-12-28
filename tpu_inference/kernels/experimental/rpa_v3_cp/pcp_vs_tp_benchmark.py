@@ -86,7 +86,6 @@ class ModelParams:
 
 
 MODEL_CONFIGS = {
-    # google3/third_party/py/tpu_kernel_testbench/qwen35_config_defaults.json
     'Qwen3.5':
     ModelParams(
         num_q_heads=32,

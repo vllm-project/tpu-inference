@@ -1676,7 +1676,9 @@ class TestKVCacheManager:
         }
         set_mamba_prefix_caching(self.runner.vllm_config.cache_config, True)
         self.runner.vllm_config.speculative_config = SimpleNamespace(
-            method="ngram", num_speculative_tokens=3)
+            method="ngram",
+            num_speculative_tokens=3,
+            prefill_skip_draft_verification=False)
 
         with patch(
                 'tpu_inference.runner.kv_cache_manager.get_layers_from_vllm_config',
@@ -2326,7 +2328,9 @@ class TestKVCacheManager:
         while non-align spec decode preserves it (matching the torchax path)."""
         self._register_jax_model(monkeypatch, self._jax_hybrid_model_cls())
         self.runner.vllm_config.speculative_config = SimpleNamespace(
-            method="ngram", num_speculative_tokens=3)
+            method="ngram",
+            num_speculative_tokens=3,
+            prefill_skip_draft_verification=False)
 
         set_mamba_prefix_caching(self.runner.cache_config, True)
         self.runner.cache_config.mamba_block_size = (
@@ -2808,7 +2812,9 @@ class TestKVCacheManager:
         self.runner.scheduler_config = MagicMock(max_num_seqs=max_num_reqs)
         self.runner.max_num_reqs = max_num_reqs
         self.runner.vllm_config.speculative_config = SimpleNamespace(
-            method="ngram", num_speculative_tokens=num_spec)
+            method="ngram",
+            num_speculative_tokens=num_spec,
+            prefill_skip_draft_verification=False)
 
         with patch(
                 "tpu_inference.runner.kv_cache_manager.utils.hbm_usage_bytes",

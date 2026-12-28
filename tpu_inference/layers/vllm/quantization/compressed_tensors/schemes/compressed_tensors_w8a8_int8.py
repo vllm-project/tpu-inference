@@ -174,7 +174,7 @@ class VllmCompressedTensorsW8A8Int8(CompressedTensorsW8A8Int8):
             if bias is not None:
                 layer.bias = to_parameter_list(weights.bias)
 
-        # TODO(kyuyeunk): Support static range input quantization.
+        # TODO: Support static range input quantization.
         assert getattr(layer, "input_scale", None) is None
         assert getattr(layer, "input_zero_point", None) is None
         assert getattr(layer, "azp_adj", None) is None
