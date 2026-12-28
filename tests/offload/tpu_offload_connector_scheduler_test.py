@@ -30,7 +30,7 @@ from tests.offload.utils import (EOS_TOKEN_ID, TPURequestRunner,
                                  create_model_runner_output)
 from tpu_inference.offload.offload_manager import StagingBufferManager
 from tpu_inference.offload.tpu_offload_connector import (
-    KVOffloadConnectorStats, RequestTracker, TPUOffloadConnector,
+    KVOffloadConnectorStats, LoadSpec, RequestTracker, TPUOffloadConnector,
     TPUOffloadConnectorScheduler)
 
 _DEFAULT_BLOCK_SIZE = 16
@@ -508,18 +508,24 @@ class TestTPUOffloadConnectorScheduler:
         assert metadata.requests_meta[0].save_spec.is_final_save is True
 
     @pytest.mark.parametrize(
-        "owns_blocks, reused, num_hit_blocks, expected_src",
+        ("owns_blocks, reused, num_hit_blocks, num_local_hit_blocks, "
+         "running_new_blocks, expected_src"),
         [
-            (True, [], 0, [12, 13]),
-            (True, [13], 0, [12]),
-            (True, [12], 0, []),
+            (True, [], 0, None, [], [12, 13]),
+            (True, [13], 0, None, [], [12]),
+            (True, [12], 0, None, [], []),
             # The other request only reads blocks 10-13 (prefix-cache hit).
-            (True, [10, 11, 12, 13, 20], 4, [12, 13]),
-            (False, [], 0, []),
+            (True, [10, 11, 12, 13, 20], 4, None, [], [12, 13]),
+            # Block 12 is a prefix-cache hit; block 13 is loaded from the CPU
+            # cache, which writes it.
+            (True, [12, 13, 20], 2, 1, [], [12]),
+            # A running request gets block 13 as a new block.
+            (True, [], 0, None, [13], [12]),
+            (False, [], 0, None, [], []),
         ])
-    def test_final_save_skips_blocks_not_owned(self, scheduler_factory,
-                                               owns_blocks, reused,
-                                               num_hit_blocks, expected_src):
+    def test_final_save_skips_blocks_not_owned(
+            self, scheduler_factory, owns_blocks, reused, num_hit_blocks,
+            num_local_hit_blocks, running_new_blocks, expected_src):
         """
         The final flush of a finished request runs after vLLM freed its
         blocks. It must not save blocks that the same step gives to another
@@ -552,11 +558,32 @@ class TestTPUOffloadConnectorScheduler:
         new_req.req_id = "other"
         new_req.block_ids = (reused, )
         new_req.num_computed_tokens = num_hit_blocks * block_size
+        num_scheduled_tokens = {}
+        if num_local_hit_blocks is not None:
+            # build_connector_meta() consumes the load of a registered request.
+            new_req = create_request(
+                "other",
+                list(range(100, 101 + num_hit_blocks * block_size)),
+                block_size,
+                num_computed_tokens=num_hit_blocks * block_size)
+            new_req.block_ids = (reused, )
+            scheduler._unfinished_requests["other"] = new_req
+            num_scheduled_tokens["other"] = 1
+            scheduler.load_specs["other"] = LoadSpec(
+                num_matched_tokens=num_hit_blocks * block_size,
+                src_chunks=list(range(num_hit_blocks - num_local_hit_blocks)),
+                dst_blocks=reused[num_local_hit_blocks:num_hit_blocks],
+                can_load=True,
+                num_skip_leading_tokens=num_local_hit_blocks * block_size)
+        cached_reqs = CachedRequestData.make_empty()
+        if running_new_blocks:
+            cached_reqs.req_ids = ["running"]
+            cached_reqs.new_block_ids = [(running_new_blocks, )]
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=[new_req] if reused else [],
-            scheduled_cached_reqs=CachedRequestData.make_empty(),
-            num_scheduled_tokens={},
-            total_num_scheduled_tokens=0,
+            scheduled_cached_reqs=cached_reqs,
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_num_scheduled_tokens=sum(num_scheduled_tokens.values()),
             finished_req_ids={req_id},
             scheduled_encoder_inputs={},
             scheduled_spec_decode_tokens={},
