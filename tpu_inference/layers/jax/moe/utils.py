@@ -267,9 +267,13 @@ def select_moe_backend(use_ep: bool) -> MoEBackend:
     Returns:
         The selected MoE backend.
     """
-    if envs.USE_MOE_EP_KERNEL:
+    if envs.USE_MOE_EP_KERNEL or envs.USE_MOE_EP_SCO_KERNEL:
         if use_ep:
-            logger.info_once("[MoE]: Using fused MoE EP kernel")
+            logger.info_once(
+                "[MoE]: Using %s",
+                "SparseCore-orchestrated fused MoE EP kernel"
+                if envs.USE_MOE_EP_SCO_KERNEL else "fused MoE EP kernel",
+            )
             return MoEBackend.FUSED_MOE
 
     if envs.USE_UNFUSED_MEGABLOCKS:

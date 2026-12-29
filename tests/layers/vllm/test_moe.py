@@ -142,3 +142,38 @@ def test_select_warns_when_routing_moe_is_overridden(mock_moe_config,
     assert result == expected_backend
     logger.warning_once.assert_called_once()
     assert "USE_ROUTING_MOE" in logger.warning_once.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "env_use_sco, env_use_v2, env_use_routing, config_use_ep, expected_backend",
+    [
+        (True, False, False, True, MoEBackend.FUSED_MOE),
+        (True, False, False, False, MoEBackend.GMM_TP),
+        (True, True, False, True, MoEBackend.FUSED_MOE),
+        (True, False, True, True, MoEBackend.FUSED_MOE),
+    ],
+)
+def test_select_moe_backend_sco_kernel(
+    mock_moe_config,
+    env_use_sco,
+    env_use_v2,
+    env_use_routing,
+    config_use_ep,
+    expected_backend,
+):
+    """USE_MOE_EP_SCO_KERNEL selects FUSED_MOE with EP and warns on overrides."""
+    mock_moe_config.use_ep = config_use_ep
+    with (
+            patch("tpu_inference.envs.USE_MOE_EP_KERNEL", False),
+            patch("tpu_inference.envs.USE_MOE_EP_SCO_KERNEL", env_use_sco),
+            patch("tpu_inference.envs.USE_FUSED_EP_MOE_V2", env_use_v2),
+            patch("tpu_inference.envs.USE_ROUTING_MOE", env_use_routing),
+            patch("tpu_inference.layers.vllm.interface.moe.logger") as logger,
+    ):
+        result = select_moe_backend_from_fused_moe_config(mock_moe_config)
+    assert result == expected_backend
+    if not config_use_ep or env_use_v2 or env_use_routing:
+        logger.warning_once.assert_called_once()
+        args = logger.warning_once.call_args.args
+        msg = args[0] % args[1:] if len(args) > 1 else args[0]
+        assert "USE_MOE_EP_SCO_KERNEL" in msg

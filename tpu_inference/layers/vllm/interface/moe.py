@@ -45,15 +45,16 @@ logger = init_logger(__name__)
 def select_moe_backend(use_ep: bool) -> MoEBackend:
     """The MoE backend the env flags select (no logging).
 
-    With expert parallelism, USE_MOE_EP_KERNEL takes priority over
-    USE_FUSED_EP_MOE_V2, which takes priority over USE_ROUTING_MOE; with none
-    set it is GMM_EP. Without expert parallelism every flag falls back to
-    GMM_TP. Shared by `select_moe_backend_from_fused_moe_config` and
-    `vllm_keeps_tokens_sharded`, so the two can't disagree.
+    With expert parallelism, USE_MOE_EP_KERNEL / USE_MOE_EP_SCO_KERNEL takes
+    priority over USE_FUSED_EP_MOE_V2, which takes priority over
+    USE_ROUTING_MOE; with none set it is GMM_EP. Without expert parallelism
+    every flag falls back to GMM_TP. Shared by
+    `select_moe_backend_from_fused_moe_config` and `vllm_keeps_tokens_sharded`,
+    so the two can't disagree.
     """
     if not use_ep:
         return MoEBackend.GMM_TP
-    if envs.USE_MOE_EP_KERNEL:
+    if envs.USE_MOE_EP_KERNEL or envs.USE_MOE_EP_SCO_KERNEL:
         return MoEBackend.FUSED_MOE
     if envs.USE_FUSED_EP_MOE_V2:
         return MoEBackend.FUSED_EP_MOE_V2
@@ -79,16 +80,24 @@ def select_moe_backend_from_fused_moe_config(
     backend = select_moe_backend(moe.use_ep)
 
     if backend == MoEBackend.FUSED_MOE:
+        ep_flag = ("USE_MOE_EP_SCO_KERNEL"
+                   if envs.USE_MOE_EP_SCO_KERNEL else "USE_MOE_EP_KERNEL")
         if envs.USE_FUSED_EP_MOE_V2:
             logger.warning_once(
-                "USE_MOE_EP_KERNEL and USE_FUSED_EP_MOE_V2 are both set; "
-                "USE_MOE_EP_KERNEL takes priority, so fused_ep_moe_v2 is "
-                "not used.")
+                "%s and USE_FUSED_EP_MOE_V2 are both set; "
+                "%s takes priority, so fused_ep_moe_v2 is "
+                "not used.",
+                ep_flag,
+                ep_flag,
+            )
         if envs.USE_ROUTING_MOE:
             logger.warning_once(
-                "USE_MOE_EP_KERNEL and USE_ROUTING_MOE are both set; "
-                "USE_MOE_EP_KERNEL takes priority, so routing_moe is not "
-                "used.")
+                "%s and USE_ROUTING_MOE are both set; "
+                "%s takes priority, so routing_moe is not "
+                "used.",
+                ep_flag,
+                ep_flag,
+            )
         logger.info_once("[MoE]: Using fused MoE EP kernel")
     elif backend == MoEBackend.FUSED_EP_MOE_V2:
         if envs.USE_ROUTING_MOE:
@@ -102,10 +111,14 @@ def select_moe_backend_from_fused_moe_config(
     elif backend == MoEBackend.GMM_EP:
         logger.info_once("[MoE]: Using GMM EP kernel")
     else:
-        if envs.USE_MOE_EP_KERNEL:
+        if envs.USE_MOE_EP_KERNEL or envs.USE_MOE_EP_SCO_KERNEL:
+            ep_flag = ("USE_MOE_EP_SCO_KERNEL"
+                       if envs.USE_MOE_EP_SCO_KERNEL else "USE_MOE_EP_KERNEL")
             logger.warning_once(
-                "USE_MOE_EP_KERNEL=1 but expert parallelism is not "
-                "enabled. Falling back to gmm implementation.")
+                "%s=1 but expert parallelism is not "
+                "enabled. Falling back to gmm implementation.",
+                ep_flag,
+            )
         if envs.USE_FUSED_EP_MOE_V2:
             logger.warning_once(
                 "USE_FUSED_EP_MOE_V2=1 but expert parallelism is not "

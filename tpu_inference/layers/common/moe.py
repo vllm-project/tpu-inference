@@ -22,6 +22,10 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 
 from tpu_inference import envs
 from tpu_inference.kernels.fused_moe.v1.kernel import fused_ep_moe
+from tpu_inference.kernels.fused_moe.v1_sco import \
+    fused_ep_moe as fused_ep_moe_sco
+from tpu_inference.kernels.fused_moe.v1_sco import (get_dtype_packing,
+                                                    sco_is_supported)
 from tpu_inference.layers.common import fused_ep_moe_v2, routing_moe
 from tpu_inference.layers.common.fused_moe_gmm import fused_moe_func
 from tpu_inference.logger import init_logger
@@ -91,6 +95,51 @@ class MoEBackend(Enum):
         return self
 
 
+_SCO_TILE_KEYS = ("bt", "bf", "bd1", "bd2", "btc", "bfc", "bd1c", "bd2c")
+
+
+def _should_use_sco_kernel(
+    mesh: Mesh,
+    x: jax.Array,
+    weights: FusedMoEWeights,
+    layer: Union[RoutedExperts, JaxRoutedExperts, JaxMoE],
+    subc_quant_w1_sz: int | None,
+    subc_quant_w2_sz: int | None,
+    extra_backend_kwargs: dict,
+) -> bool:
+    """Return True if USE_MOE_EP_SCO_KERNEL can run this layer and shape."""
+    if not envs.USE_MOE_EP_SCO_KERNEL:
+        return False
+    ep_axis_name = extra_backend_kwargs.get("ep_axis_name", "model")
+    if len(mesh.shape) != 2 or ep_axis_name not in mesh.axis_names:
+        return False
+    if any(mesh.shape[axis] != 1 for axis in mesh.axis_names
+           if axis != ep_axis_name):
+        return False
+    ep_size = mesh.shape[ep_axis_name]
+    if ep_size <= 0 or x.shape[0] % ep_size != 0:
+        return False
+    tiles = (tuple(extra_backend_kwargs[k] for k in _SCO_TILE_KEYS) if all(
+        extra_backend_kwargs.get(k) is not None
+        for k in _SCO_TILE_KEYS) else None)
+    return sco_is_supported(
+        hidden_size=weights.w13_weight.shape[-2],
+        intermediate_size=weights.w2_weight.shape[1],
+        num_experts=weights.w2_weight.shape[0],
+        top_k=layer.top_k,
+        t_packing=get_dtype_packing(x.dtype),
+        w_packing=get_dtype_packing(weights.w13_weight.dtype),
+        ep_size=ep_size,
+        local_num_tokens=x.shape[0] // ep_size,
+        tiles=tiles,
+        subc_quant_w1_sz=subc_quant_w1_sz,
+        subc_quant_w2_sz=subc_quant_w2_sz,
+        has_scales=(weights.w13_weight_scale is not None
+                    or weights.w2_weight_scale is not None),
+        has_bias=(weights.w13_bias is not None or weights.w2_bias is not None),
+    )
+
+
 def moe_apply(
     layer: Union[RoutedExperts, JaxRoutedExperts, JaxMoE],
     x: jax.Array,
@@ -147,7 +196,22 @@ def moe_apply(
                 actual_hidden_size = x.shape[-1]
                 padding_size = weights.w13_weight.shape[-2] - actual_hidden_size
                 x = jnp.pad(x, ((0, 0), (0, padding_size)))
-                output = fused_ep_moe(
+                use_sco = _should_use_sco_kernel(
+                    mesh=mesh,
+                    x=x,
+                    weights=weights,
+                    layer=layer,
+                    subc_quant_w1_sz=subc_quant_w1_sz,
+                    subc_quant_w2_sz=subc_quant_w2_sz,
+                    extra_backend_kwargs=extra_backend_kwargs,
+                )
+                if envs.USE_MOE_EP_SCO_KERNEL and not use_sco:
+                    logger.warning_once(
+                        "[MoE]: USE_MOE_EP_SCO_KERNEL enabled but shape/"
+                        "hardware is unsupported; falling back to v1 "
+                        "fused_ep_moe.")
+                moe_fn = fused_ep_moe_sco if use_sco else fused_ep_moe
+                output = moe_fn(
                     mesh=mesh,
                     tokens=x,
                     w1=weights.w13_weight,
