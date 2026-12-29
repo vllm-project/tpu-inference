@@ -855,7 +855,7 @@ class KVCacheManager:
         return dict.fromkeys(mamba, layer_config)
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
-        # TODO(xiang): this hack tricks engine core to init successfully
+        # TODO: this hack tricks engine core to init successfully
 
         # NOTE(weiyu0824): Pass raw block_size (size before any parallelization).
         # vLLM applies dcp_size and pcp_size scaling internally; pre-multiplying block size causes a dcp_size * pcp_size miscalculation.
@@ -868,7 +868,7 @@ class KVCacheManager:
         # If use pure jax (MODEL_IMPL_TYPE=flax_nnx), we don't register
         # attention into compilation config.
         # Use FullAttentionManager + AttentionSpec for each layer
-        # TODO(pooyam): Is it possible to merge the logic for vllm and non-vllm models?
+        # TODO: Is it possible to merge the logic for vllm and non-vllm models?
         model_config = self.runner.model_config
         text_config = getattr(model_config, "hf_text_config",
                               getattr(model_config, "hf_config", None))
@@ -946,9 +946,9 @@ class KVCacheManager:
                         f"layer.{i}"] = self._create_attention_layer_config(
                             block_size, 1, mla_head_size)
                 else:
-                    # TODO(kwang3939): unify the hybrid kv cache of jax path and tochax path.
+                    # TODO: unify the hybrid kv cache of jax path and tochax path.
                     num_kv_heads, head_size = jax_layer_kv_shape(i)
-                    # TODO(kwang3939): Re-enable sliding_window once mixed dims with sliding_window is supported.
+                    # TODO: Re-enable sliding_window once mixed dims with sliding_window is supported.
                     sliding_window = None
                     layer_configs[
                         f"layer.{i}"] = self._create_attention_layer_config(
@@ -1245,7 +1245,7 @@ class KVCacheManager:
                 if any(
                         isinstance(layer_name_to_spec[layer_name], MambaSpec)
                         for layer_name in kv_cache_tensor.layers):
-                    # TODO (jacobplatin): we should not be replicating the kv cache for each layer and instead
+                    # TODO: we should not be replicating the kv cache for each layer and instead
                     # should follow the native GPU/Torch approach where every group of layers (layers)
                     # shares the same underlying raw tensor.
                     logger.warning_once(

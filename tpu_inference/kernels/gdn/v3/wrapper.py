@@ -296,7 +296,7 @@ def fused_conv1d_gdn(
     num_spec_tokens: int = 0,
     zero_initialize_out: bool = True,
     compute_precision: jnp.dtype = jnp.float32.dtype,
-    # TODO(kyuyeunk): Calculate tile size based on input dimensions.
+    # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
 ) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
@@ -358,7 +358,7 @@ def fused_conv1d_gdn(
             recurrent state cache tensors.
         out: Fused output tensor.
     """
-    # TODO(kyuyeunk): Support bf16
+    # TODO: Support bf16
     act_out_dtype = qkv.dtype
     conv_out_dtype = conv_state.dtype
     recurrent_out_dtype = recurrent_state.dtype
@@ -429,7 +429,7 @@ def fused_conv1d_gdn(
     a = a.reshape(padded_batch_size, 1, -1)
 
     # Step 3: States and weights pre-processing.
-    # TODO(kyuyeunk): To eliminate runtime cost, move this logic into model
+    # TODO: To eliminate runtime cost, move this logic into model
     # loading stage.
     conv_state_shape = conv_state.shape
     conv_state = conv_state.reshape(-1, kernel_size - 1, 1, dim)

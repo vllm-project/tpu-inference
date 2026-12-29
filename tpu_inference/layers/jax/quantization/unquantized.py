@@ -311,7 +311,7 @@ class UnquantizedFusedMoEMethod(QuantizeMethodBase, FusedMoEMethodBase):
                                 None)
             w2_scale = getattr(layer, "kernel_down_proj_EFD_weight_scale",
                                None)
-            # TODO (jacobplatin/bzgoogle): we should support bias
+            # TODO: we should support bias
             weights = FusedMoEWeights(
                 w13_weight=w13_weight,
                 w13_weight_scale=getattr(w13_scale, "value", None),
@@ -324,7 +324,7 @@ class UnquantizedFusedMoEMethod(QuantizeMethodBase, FusedMoEMethodBase):
                 MoEBackend.DENSE_MAT, MoEBackend.MEGABLX_GMM
         ]:
             # router_logits is composed of weights_TX and indices_TX, so 2D in this case
-            # TODO (jacobplatin/bzgoogle): we should support bias
+            # TODO: we should support bias
             weights = UnfusedMoEWeights(
                 w1_weight=layer.kernel_gating_EDF.value,
                 w1_weight_scale=None,

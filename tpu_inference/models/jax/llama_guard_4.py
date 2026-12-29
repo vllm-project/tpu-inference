@@ -460,7 +460,7 @@ class LlamaGuard4ForCausalLM(nnx.Module):
                 rope_scaling=self.rope_scaling,
                 rngs=self.rng,
                 rope_input_ordering="interleaved",
-                # TODO (jacobplatin): we should refactor this to pass a dtype (or config) directly
+                # TODO: we should refactor this to pass a dtype (or config) directly
                 kv_cache_dtype=vllm_config.cache_config.cache_dtype,
                 temperature_tuning=True,
                 temperature_tuning_scale=0.1,
