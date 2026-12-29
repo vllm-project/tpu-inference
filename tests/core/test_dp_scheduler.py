@@ -1827,6 +1827,29 @@ class TestDPScheduler:
         assert aux_meta.requests == {"req1": 9, "req2": 19}
         assert aux_meta.finished_requests == ("old0", "old1")
 
+    @pytest.mark.parametrize("sync_ranks", [(), (1, ), (0, 1)])
+    def test_combine_scheduler_outputs_has_sync_kv_loads(
+            self, mock_vllm_config, mock_kv_cache_config,
+            mock_structured_output_manager, sync_ranks):
+        """A rank's synchronous KV loads (e.g. a KV offload hit) must make
+        the worker start the loads before the forward that reads them."""
+        scheduler = self._create_scheduler(mock_vllm_config,
+                                           mock_kv_cache_config,
+                                           mock_structured_output_manager)
+        rank_outputs = []
+        for rank in range(2):
+            output = SchedulerOutput.make_empty()
+            req_id = f"req{rank}"
+            output.num_scheduled_tokens = {req_id: 4}
+            output.total_num_scheduled_tokens = 4
+            output.has_sync_kv_loads = rank in sync_ranks
+            scheduler.assigned_dp_rank[req_id] = rank
+            rank_outputs.append(output)
+
+        combined = scheduler._combine_scheduler_outputs(rank_outputs)
+
+        assert combined.has_sync_kv_loads is bool(sync_ranks)
+
     def test_split_model_output_by_rank(self, mock_vllm_config,
                                         mock_kv_cache_config,
                                         mock_structured_output_manager):
