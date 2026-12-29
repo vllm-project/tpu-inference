@@ -283,7 +283,7 @@ TUNED_BLOCK_SIZES = {
 }
 
 
-# TODO (jacobplatin): make this more generic
+# TODO: make this more generic
 def round_up_to_multiple_of_128_within_limit(x: int, limit: int) -> int:
     """
     Rounds the given integer `x` up to the nearest multiple of 128, without
@@ -332,7 +332,7 @@ def get_default_gmm_block_sizes(m: int, k: int, n: int,
         tuple[int, int, int]: A tuple (tm, tk, tn)
     """
 
-    # TODO(Chengji): increase the upper limit tiling size of m when we can set
+    # TODO: increase the upper limit tiling size of m when we can set
     # the vmem size to be used for gmm kernel.
     # NOTE: In average each expert has m // g tokens, but as it might be
     # unbalanced, here we doubled the token size when choosing tiling size of m.

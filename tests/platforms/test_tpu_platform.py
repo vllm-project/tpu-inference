@@ -137,6 +137,14 @@ class TestTpuPlatform:
         assert name in TpuPlatform.additional_env_vars
         assert name in envs.environment_variables
 
+    @pytest.mark.parametrize(
+        "name", ["MOE_RAGGED_A2A", "MOE_RAGGED_A2A_CAPACITY_FACTOR"])
+    def test_additional_env_vars_covers_moe_ragged_a2a(self, name):
+        """Workers trace ragged all-to-all MoE routing, so they need its env
+        vars."""
+        assert name in TpuPlatform.additional_env_vars
+        assert name in envs.environment_variables
+
     @pytest.mark.parametrize("name", [
         "USE_FUSED_EP_MOE_V2", "FUSED_EP_MOE_V2_CAPACITY",
         "FUSED_EP_MOE_V2_SHARDED_PLAN"
@@ -598,8 +606,11 @@ class TestTpuPlatform:
         [
             ("ngram", True, 1, True),
             ("ngram", False, 1, False),
+            ("mtp", True, 1, True),
+            ("mtp", False, 1, False),
             ("eagle3", True, 1, False),
             ("ngram", True, 2, False),
+            ("mtp", True, 2, False),
         ],
     )
     @patch("tpu_inference.platforms.tpu_platform.envs.TPU_MULTIHOST_BACKEND",
@@ -611,11 +622,12 @@ class TestTpuPlatform:
     @patch(
         "tpu_inference.core.hybrid_coordinator.install_hybrid_coordinator_hooks"
     )
-    def test_align_mode_kept_for_ngram_spec_decode_disabled_for_others(
+    def test_align_mode_kept_for_ngram_and_mtp_spec_decode_disabled_for_others(
             self, mock_install_hooks, mock_dp_update, mock_sharding,
             vllm_config, method, batched_rpa, pp_size, expect_align):
-        """Mamba prefix caching (align mode) is supported with n-gram spec
-        decode on PP=1 when USE_BATCHED_RPA_KERNEL=1, and disabled otherwise."""
+        """Mamba prefix caching (align mode) is supported with n-gram and MTP
+        spec decode on PP=1 when USE_BATCHED_RPA_KERNEL=1, and disabled
+        otherwise."""
         vllm_config.model_config.is_hybrid = True
         vllm_config.model_config.max_model_len = 2048
         vllm_config.parallel_config.pipeline_parallel_size = pp_size
@@ -1069,3 +1081,20 @@ class TestEnvOverrideSamplingParamsCircularImport:
         # Should not raise AttributeError when SamplingParams is not yet
         # defined on vllm.sampling_params.
         importlib.reload(env_override)
+
+    def test_env_override_does_not_eagerly_import_vllm(self, monkeypatch):
+        """Regression test for #3962: env_override must not eagerly import
+        vllm or vllm.sampling_params, preventing circular import loops and
+        opaque type re-registration errors during platform resolution."""
+        import importlib
+        import sys
+
+        from tpu_inference import env_override
+
+        monkeypatch.delitem(sys.modules, "vllm.sampling_params", raising=False)
+        monkeypatch.delitem(sys.modules,
+                            "vllm.utils.torch_utils",
+                            raising=False)
+        importlib.reload(env_override)
+        assert "vllm.sampling_params" not in sys.modules
+        assert "vllm.utils.torch_utils" not in sys.modules

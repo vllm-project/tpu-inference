@@ -278,6 +278,9 @@ class TPUDualBlockPool(BlockPool):
         self.kv_event_queue = attention_pool.kv_event_queue
         # Read by vLLM's KV cache coordinator (replay_boundaries).
         self.num_hash_lookahead_tokens = attention_pool.num_hash_lookahead_tokens
+        if hasattr(attention_pool, "_unmaterialized_block_ids"):
+            self._unmaterialized_block_ids = (
+                attention_pool._unmaterialized_block_ids)
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         attn_blocks: list[KVCacheBlock] = []
@@ -316,6 +319,19 @@ class TPUDualBlockPool(BlockPool):
         r1 = self.attention_pool.reset_prefix_cache()
         r2 = self.mamba_pool.reset_prefix_cache()
         return r1 and r2
+
+    def new_step_starts(self) -> None:
+        if hasattr(self.attention_pool, "new_step_starts"):
+            self.attention_pool.new_step_starts()
+        if hasattr(self.mamba_pool, "new_step_starts"):
+            self.mamba_pool.new_step_starts()
+
+    def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
+        pool = (self.mamba_pool if id(block) in self.mamba_block_identities
+                else self.attention_pool)
+        if not hasattr(pool, "is_block_unmaterialized"):
+            return False
+        return pool.is_block_unmaterialized(block)
 
     def take_events(self):
         return self.attention_pool.take_events() + self.mamba_pool.take_events(
@@ -376,7 +392,6 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         max_in_flight_tokens = bound.arguments["max_in_flight_tokens"]
         enable_caching = bound.arguments["enable_caching"]
         dcp_world_size = bound.arguments["dcp_world_size"]
-        pcp_world_size = bound.arguments["pcp_world_size"]
 
         # Base __init__ initialized self.block_pool with kv_cache_config.num_blocks (Attention pool)
         self.attention_block_pool = self.block_pool
@@ -461,7 +476,6 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
-                pcp_world_size=pcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
                 needs_kv_cache_zeroing=self.kv_cache_config.
                 needs_kv_cache_zeroing,
@@ -573,8 +587,12 @@ class TPUHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
     ) -> int:
         """Returns attention blocks needed. Used by scheduler for in-flight prefill reservation."""
+        # num_prompt_tokens is passed by the upstream scheduler since
+        # vllm-project/vllm#70994; only mamba groups use it, and they are
+        # skipped here.
         num_blocks_to_allocate = 0
         if self.retention_interval != 0:
             prefill_end = 0
@@ -666,6 +684,11 @@ class TPUKVCacheManager(KVCacheManager):
 
         num_local_computed_tokens = (request.num_computed_tokens +
                                      num_new_computed_tokens)
+        if (num_new_computed_tokens > 0
+                and hasattr(self.coordinator, "has_unmaterialized_hit")
+                and self.coordinator.has_unmaterialized_hit(
+                    new_computed_block_list, num_local_computed_tokens)):
+            return None
         total_computed_tokens = min(
             num_local_computed_tokens + num_external_computed_tokens,
             self.max_model_len,

@@ -34,6 +34,7 @@ class _LegacyCacheConfig:
 class _CacheConfig:
     """`CacheConfig` after vllm-project/vllm#63830."""
     enable_prefix_caching: bool = False
+    mamba_block_size: int | None = None
 
 
 def _model_config(is_hybrid):
@@ -48,16 +49,30 @@ def test_legacy_mode_decides(mode, expected):
                                         _model_config(True)) is expected
 
 
-@pytest.mark.parametrize("enable_prefix_caching, model_config, expected", [
-    (True, None, True),
-    (True, _model_config(True), True),
-    (True, _model_config(False), False),
-    (False, _model_config(True), False),
-])
+@pytest.mark.parametrize(
+    "enable_prefix_caching, model_config, mamba_block_size, expected", [
+        (True, None, None, True),
+        (True, _model_config(True), None, True),
+        (True, _model_config(False), None, False),
+        (True, _model_config(False), 128, True),
+        (True, _model_config(False), True, False),
+        (False, _model_config(True), None, False),
+        (False, _model_config(False), 4096, False),
+    ])
 def test_prefix_caching_decides_without_legacy_mode(enable_prefix_caching,
-                                                    model_config, expected):
-    cache_config = _CacheConfig(enable_prefix_caching=enable_prefix_caching)
+                                                    model_config,
+                                                    mamba_block_size,
+                                                    expected):
+    cache_config = _CacheConfig(enable_prefix_caching=enable_prefix_caching,
+                                mamba_block_size=mamba_block_size)
     assert mamba_prefix_caching_enabled(cache_config, model_config) is expected
+
+
+def test_prefix_caching_unset_mock_mamba_block_size_is_off():
+    cache_config = MagicMock()
+    cache_config.enable_prefix_caching = True
+    assert mamba_prefix_caching_enabled(cache_config,
+                                        _model_config(False)) is False
 
 
 def test_none_cache_config():

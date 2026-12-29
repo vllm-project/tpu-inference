@@ -432,17 +432,17 @@ def preprocess_metadata(
     static_argnames=("kernel_size", "tile_size"),
 )
 def ragged_causal_conv1d(
-    x: jax.Array,  # (batch_size, dim_size)
-    conv_state: jax.Array,  # (max_num_seqs, kernel_size - 1, dim_size)
-    conv_weight: jax.Array,  # (dim_size, 1, kernel_size)
-    conv_bias: jax.Array | None,  # (kernel_size,)
-    query_start_loc: jax.Array,  # (max_num_seqs + 1,)
-    state_indices: jax.Array,  # (max_num_seqs,)
-    distribution: jax.Array,  # (3,)
-    has_initial_state: jax.Array,  # (max_num_seqs,)
-    *,
-    kernel_size: int,
-    tile_size: int = 64,  # TODO(kyuyeunk): Add more robust tiling logic.
+        x: jax.Array,  # (batch_size, dim_size)
+        conv_state: jax.Array,  # (max_num_seqs, kernel_size - 1, dim_size)
+        conv_weight: jax.Array,  # (dim_size, 1, kernel_size)
+        conv_bias: jax.Array | None,  # (kernel_size,)
+        query_start_loc: jax.Array,  # (max_num_seqs + 1,)
+        state_indices: jax.Array,  # (max_num_seqs,)
+        distribution: jax.Array,  # (3,)
+        has_initial_state: jax.Array,  # (max_num_seqs,)
+        *,
+        kernel_size: int,
+        tile_size: int = 64,  # TODO: Add more robust tiling logic.
 ) -> tuple[jax.Array, jax.Array]:
     """Perform Conv1D where input is a ragged sequence.
 
@@ -479,15 +479,15 @@ def ragged_causal_conv1d(
     sublane_tiling = pltpu.get_tpu_info().get_sublane_tiling(x_dtype)
     padded_batch_size = pl.cdiv(batch_size, sublane_tiling) * sublane_tiling
     tile_size = min(tile_size, padded_batch_size)
-    # TODO(kyuyeunk): Eliminate the need for padding by using dynamic sized DMA.
+    # TODO: Eliminate the need for padding by using dynamic sized DMA.
     padded_batch_size = pl.cdiv(padded_batch_size, tile_size) * tile_size
     x = jnp.pad(x, ((0, padded_batch_size - batch_size), (0, 0)))
 
     # Step 3: States and weights pre-processing.
-    # TODO(kyuyeunk): Perform this during model loading to eliminate runtime cost.
+    # TODO: Perform this during model loading to eliminate runtime cost.
     conv_state_shape = conv_state.shape
     conv_state_dtype = conv_state.dtype
-    # TODO(mhhuang): Remove the need for upcast.
+    # TODO: Remove the need for upcast.
     conv_state = conv_state.astype(jnp.float32)
     conv_state = conv_state.reshape(-1, kernel_size - 1, 1, dim)
     conv_weight = conv_weight.swapaxes(0, 2).astype(jnp.float32)

@@ -55,7 +55,7 @@ def find_all_layer_type(module: torch.nn.Module, layer_type: torch.nn.Module):
     return ret
 
 
-# TODO(kyuyeunk): Consolidate all reference implementation used for unit tests
+# TODO: Consolidate all reference implementation used for unit tests
 # into a single file.
 def ref_moe(x: torch.Tensor,
             router_logits: torch.Tensor,

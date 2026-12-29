@@ -29,14 +29,13 @@ follow model layer order, so a hybrid model whose first layer is linear
 attention (Qwen3.5, ``full_attention_interval=4``) gets
 ``[linear, linear, linear, full]``.
 """
-import inspect
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from vllm.distributed.aux_output_connector.connector import (
-    AuxOutputConnectorMetadata, AuxOutputSchedulerConnector)
+    AuxOutputConnectorMetadata, InlineAuxOutputSchedulerConnector)
 from vllm.v1.core.single_type_kv_cache_manager import (FullAttentionManager,
                                                        MambaManager,
                                                        SlidingWindowManager)
@@ -386,21 +385,16 @@ def _worker(num_blocks=16, dp_size=1):
 
 
 def _connector(hash_block_size=_BLOCK_SIZE):
-    params = inspect.signature(AuxOutputSchedulerConnector).parameters
-    if "kv_cache_manager" in params:
-        manager = SimpleNamespace(block_size=_BLOCK_SIZE, block_pool=None)
-        kv_cache_manager = SimpleNamespace(
-            coordinator=SimpleNamespace(full_attention_group_id=0,
-                                        single_type_managers=[manager]),
-            block_pool=SimpleNamespace(hash_block_size=hash_block_size),
-            kv_cache_config=SimpleNamespace(num_blocks=16))
-        if "num_objects" in params:
-            num_objects = 16 * (_BLOCK_SIZE // hash_block_size)
-            return AuxOutputSchedulerConnector(kv_cache_manager, num_objects)
-        return AuxOutputSchedulerConnector(kv_cache_manager)
-    if params:
-        return AuxOutputSchedulerConnector(hash_block_size)
-    return AuxOutputSchedulerConnector()
+    # The inline-rows connector, which upstream builds whenever
+    # AuxOutputConfig.object_key_prefix is unset (vllm-project/vllm#57968).
+    manager = SimpleNamespace(block_size=_BLOCK_SIZE, block_pool=None)
+    kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(full_attention_group_id=0,
+                                    single_type_managers=[manager]),
+        block_pool=SimpleNamespace(hash_block_size=hash_block_size),
+        kv_cache_config=SimpleNamespace(num_blocks=16))
+    num_objects = 16 * (_BLOCK_SIZE // hash_block_size)
+    return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
 
 
 class _Request:
@@ -510,6 +504,114 @@ class TestTPUAuxOutputWorker:
         out = worker.process_step(["r0"], [_entry("r0", 4, 8, 2, [1, 2])])
         assert out["r0"].token_start == 4
         np.testing.assert_array_equal(out["r0"].rows, _rows(4, 6))
+
+    def test_async_spec_decode_multi_step_with_rejections(self):
+        connector = _connector()
+        worker = _worker()
+        req = _Request("r0", num_prompt_tokens=4)
+        blocks = [1, 2, 3, 4]
+
+        # Step 0 (prefill): 4 tokens, 1 sampled.
+        worker.begin_step(_schedule(connector, [req], {"r0": 4}))
+        out = worker.process_step(["r0"], [_entry("r0", 0, 4, 4, blocks)])
+        req.append_token()
+        np.testing.assert_array_equal(connector.take_output(req, out),
+                                      _rows(0, 4))
+
+        # Step 1 (spec decode): 4 scheduled (4..8), 1 accepted (3 rejected).
+        worker.begin_step(_schedule(connector, [req], {"r0": 4}))
+        # Under async scheduling, Step 2 is scheduled before Step 1 resolves,
+        # so its pre-step num_computed_tokens is still 8 (optimistic).
+        step2_meta = _schedule(connector, [req], {"r0": 4})
+
+        out = worker.process_step(["r0"], [_entry("r0", 4, 8, 1, blocks)])
+        req.num_computed_tokens -= 3
+        req.append_token()
+        np.testing.assert_array_equal(connector.take_output(req, out),
+                                      _rows(4, 5))
+
+        # Step 2 (spec decode): entry.token_start is 8 (un-reconciled), 3 accepted.
+        worker.begin_step(step2_meta)
+        step3_meta = _schedule(connector, [req], {"r0": 4})
+        out = worker.process_step(["r0"], [
+            RoutedExpertsStepEntry(req_id="r0",
+                                   rows=_rows(5, 9),
+                                   token_start=8,
+                                   num_accepted=3,
+                                   block_ids=blocks)
+        ])
+        req.num_computed_tokens -= 1
+        for _ in range(3):
+            req.append_token()
+        np.testing.assert_array_equal(connector.take_output(req, out),
+                                      _rows(5, 8))
+
+        # Step 3 (spec decode): entry.token_start is 9 (after Step 1 reconciled,
+        # before Step 2 reconciled), 1 accepted.
+        worker.begin_step(step3_meta)
+        out = worker.process_step(["r0"], [
+            RoutedExpertsStepEntry(req_id="r0",
+                                   rows=_rows(8, 12),
+                                   token_start=9,
+                                   num_accepted=1,
+                                   block_ids=blocks)
+        ])
+        req.num_computed_tokens -= 3
+        req.append_token()
+        np.testing.assert_array_equal(connector.take_output(req, out),
+                                      _rows(8, 9))
+
+    def test_async_spec_decode_resumed_request_resets_in_decode(self):
+        connector = _connector()
+        worker = _worker()
+        req = _Request("r0", num_prompt_tokens=4)
+        blocks = [1, 2, 3, 4]
+
+        # Step 0 (prefill 4) -> Step 1 (spec decode 2 accepted -> emit_cursor=6, in_decode=True).
+        worker.begin_step(_schedule(connector, [req], {"r0": 4}))
+        out = worker.process_step(["r0"], [_entry("r0", 0, 4, 4, blocks)])
+        req.append_token()
+        np.testing.assert_array_equal(connector.take_output(req, out),
+                                      _rows(0, 4))
+
+        worker.begin_step(_schedule(connector, [req], {"r0": 4}))
+        out = worker.process_step(["r0"], [_entry("r0", 4, 8, 2, blocks)])
+        req.num_computed_tokens -= 2
+        req.append_token()
+        req.append_token()
+        np.testing.assert_array_equal(connector.take_output(req, out),
+                                      _rows(4, 6))
+        assert worker._requests["r0"].in_decode is True
+
+        # Preempted and resumed with partial prefix hit (recomputing from token 4..7):
+        # Since vllm#63373 the resumed request arrives via scheduled_new_reqs
+        # (with no resumed_req_ids on scheduled_cached_reqs). Build the entry
+        # through _routed_experts_step_entries to verify the full handoff.
+        req.num_computed_tokens = 4
+        runner = SimpleNamespace(block_size=16, dp_size=1)
+        resumed_sched = SimpleNamespace(
+            scheduled_new_reqs=[_new_req_sched("r0", 4)],
+            scheduled_cached_reqs=_empty_cached(),
+            num_scheduled_tokens={"r0": 3},
+            scheduled_spec_decode_tokens={},
+        )
+        resumed_expert_indices = _rows(4, 7).transpose(1, 0, 2)
+        worker.begin_step(_schedule(connector, [req], {"r0": 3}))
+        entries = _routed_experts_step_entries(
+            runner=runner,
+            scheduler_output=resumed_sched,
+            expert_indices_cpu=resumed_expert_indices,
+            req_ids=["r0"],
+            sampled_token_ids=[[0]],
+            req_ids_dp={0: ["r0"]},
+            padded_num_scheduled_tokens_per_dp_rank=3,
+            block_ids_by_req={"r0": blocks},
+        )
+        assert entries[0].is_resumed is True
+        out = worker.process_step(["r0"], entries)
+        req.append_token()
+        np.testing.assert_array_equal(connector.take_output(req, out),
+                                      _rows(6, 7))
 
     def test_finish_waits_for_in_flight_output(self):
         # Async scheduling: step N+1's metadata finishes the request before

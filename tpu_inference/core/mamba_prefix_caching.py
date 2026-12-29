@@ -17,7 +17,8 @@ Up to vllm-project/vllm#63830, vLLM recorded Mamba prefix caching as
 `CacheConfig.mamba_cache_mode`: `"align"` when prefix caching was on for a
 hybrid (attention + Mamba/linear-attention) model, `"none"` otherwise. #63830
 removed the field; vLLM now checks `cache_config.enable_prefix_caching` (and
-`model_config.is_hybrid` where the model may not be hybrid).
+`model_config.is_hybrid` or a populated `cache_config.mamba_block_size` where
+the model may not be hybrid).
 """
 
 from typing import Any
@@ -39,7 +40,11 @@ def mamba_prefix_caching_enabled(cache_config: Any,
         cache_config: vLLM `CacheConfig`.
         model_config: vLLM `ModelConfig`. Pass it unless the caller only runs
             for hybrid models: without `mamba_cache_mode`, prefix caching on a
-            non-hybrid model does not mean Mamba prefix caching.
+            non-hybrid model does not mean Mamba prefix caching. Multi-
+            architecture wrapper classes whose `model_config.is_hybrid` is
+            `False` are still recognized once their `MODELS_CONFIG_MAP`
+            verifier runs `HybridAttentionMambaModelConfig` and populates
+            `cache_config.mamba_block_size`.
     """
     if cache_config is None:
         return False
@@ -47,8 +52,12 @@ def mamba_prefix_caching_enabled(cache_config: Any,
         return cache_config.mamba_cache_mode == "align"
     if getattr(cache_config, "enable_prefix_caching", False) is not True:
         return False
-    return model_config is None or getattr(model_config, "is_hybrid",
-                                           False) is True
+    if model_config is None or getattr(model_config, "is_hybrid",
+                                       False) is True:
+        return True
+    mamba_block_size = getattr(cache_config, "mamba_block_size", None)
+    return (isinstance(mamba_block_size, int)
+            and not isinstance(mamba_block_size, bool))
 
 
 def set_mamba_prefix_caching(cache_config: Any, enabled: bool) -> None:

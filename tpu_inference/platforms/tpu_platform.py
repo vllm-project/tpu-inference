@@ -89,7 +89,7 @@ from tpu_inference.layers.common.attention_backend import (
 from tpu_inference.layers.common.sharding import ShardingConfigManager
 from tpu_inference.logger import init_logger
 
-# TODO(weiyulin): These dummy ops bypass vLLM's eager CUDA-specific imports during
+# TODO: These dummy ops bypass vLLM's eager CUDA-specific imports during
 # Sequence Parallelism initialization. Our TPU SP implementation (see
 # vllmQuantLinearConfig) is independent of upstream compilation logic.
 # Revisit to see if these imports can be guarded or disabled for TPU.
@@ -213,6 +213,8 @@ class TpuPlatform(Platform):
         "RAGGED_GATHER_TRIM_ROWS",
         "MOE_TC_PERMUTE",
         "MOE_TC_PERMUTE_CAPACITY_FACTOR",
+        "MOE_RAGGED_A2A",
+        "MOE_RAGGED_A2A_CAPACITY_FACTOR",
         "USE_FUSED_EP_MOE_V2",
         "FUSED_EP_MOE_V2_CAPACITY",
         "FUSED_EP_MOE_V2_SHARDED_PLAN",
@@ -403,23 +405,24 @@ class TpuPlatform(Platform):
                 "pool is sized for resident state only. Use 'align' (the "
                 "default when prefix caching is enabled) or 'none'.")
 
-        # Hybrid models only support prefix caching + spec decode with n-gram,
-        # batched RPA (verify windows in decode segment), and PP=1 (non-last
-        # PP stages don't sample tokens to update `mamba_read_offset`).
+        # Hybrid models only support prefix caching + spec decode with n-gram
+        # or MTP, batched RPA (verify windows in decode segment), and PP=1
+        # (non-last PP stages don't sample tokens to update `mamba_read_offset`).
         if mamba_prefix_caching_enabled(cache_config,
                                         vllm_config.model_config):
             speculative_config = vllm_config.speculative_config
+            spec_method = getattr(speculative_config, "method", None)
             pp_size = vllm_config.parallel_config.pipeline_parallel_size
             if speculative_config is not None and (
-                    speculative_config.method != "ngram"
+                    spec_method not in ("ngram", "mtp")
                     or not envs.USE_BATCHED_RPA_KERNEL or pp_size > 1):
                 logger.warning(
                     "[tpu_platform] Disabling prefix caching: hybrid "
                     "(mamba/linear-attention) models only support cached "
-                    "prefixes with n-gram speculative decoding, "
+                    "prefixes with n-gram or MTP speculative decoding, "
                     "USE_BATCHED_RPA_KERNEL=1, and pipeline_parallel_size=1 "
                     "on TPU (got method=%r, USE_BATCHED_RPA_KERNEL=%s, "
-                    "pipeline_parallel_size=%d).", speculative_config.method,
+                    "pipeline_parallel_size=%d).", spec_method,
                     envs.USE_BATCHED_RPA_KERNEL, pp_size)
                 set_mamba_prefix_caching(cache_config, False)
                 # Override even an explicit --mamba-block-size: vLLM requires

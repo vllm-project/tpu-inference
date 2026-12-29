@@ -15,26 +15,23 @@ os.environ["VLLM_USE_AOT_COMPILE"] = "0"
 os.environ["XLA_FLAGS"] = "--xla_cpu_max_isa=AVX2 " + os.environ.get(
     "XLA_FLAGS", "")
 
-# TODO: Remove this when SMEM capacity optimization for batched rpa lands.
-os.environ[
-    "LIBTPU_INIT_ARGS"] = "--xla_tpu_use_dynamic_smem_negotiation=true " + os.environ.get(
-        "LIBTPU_INIT_ARGS", "")
 
-# Monkeypatch vLLM to avoid ImportError: cannot import name 'SamplingParams' from 'vllm'
-# in vllm/v1/... submodules due to circular imports or lazy loading failures.
-try:
-    import vllm
-    import vllm.sampling_params
-    if not hasattr(vllm, "SamplingParams"):
-        vllm.SamplingParams = vllm.sampling_params.SamplingParams
-    if not hasattr(vllm, "SamplingType"):
-        vllm.SamplingType = vllm.sampling_params.SamplingType
-    if not hasattr(vllm, "SamplingStatus"):
-        from vllm.sampling_params import RequestOutputKind
-        vllm.RequestOutputKind = RequestOutputKind
-except (ImportError, AttributeError):
-    # AttributeError is raised when vllm.sampling_params is only partially
-    # initialized (e.g. `from vllm import SamplingParams` triggers
-    # `vllm.config` -> `vllm.platforms.current_platform` -> `tpu_inference`
-    # before `SamplingParams` is defined in `vllm.sampling_params`).
-    pass
+def apply_libtpu_env_overrides() -> None:
+    """Apply LIBTPU_INIT_ARGS defaults idempotently before libtpu loads.
+
+    Called at import time and again in `TPUWorker.init_device` so remote Ray
+    workers pick up env-gated flags after driver env vars are propagated.
+    """
+    args = os.environ.get("LIBTPU_INIT_ARGS", "")
+    # TODO: Remove this when SMEM capacity optimization for batched rpa lands.
+    if "--xla_tpu_use_dynamic_smem_negotiation" not in args:
+        args = "--xla_tpu_use_dynamic_smem_negotiation=true " + args
+    # Disable 8 KiB RDMA packetization in ragged_all_to_all when MOE_RAGGED_A2A
+    # is active; per-expert sub-slices otherwise spin in small-packet loops.
+    if (os.getenv("MOE_RAGGED_A2A", "").lower() in ("1", "true")
+            and "--xla_tpu_ragged_all_to_all_max_rdma_size_kib" not in args):
+        args = "--xla_tpu_ragged_all_to_all_max_rdma_size_kib=-1 " + args
+    os.environ["LIBTPU_INIT_ARGS"] = args
+
+
+apply_libtpu_env_overrides()

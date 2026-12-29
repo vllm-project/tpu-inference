@@ -75,6 +75,17 @@ we will automatically capture profiles during three phases of your workload (ass
 
 To aid in your analysis, we will also log the batch composition for the profiled batches.
 
+### Using `additional_config["phased_profiler_options"]`
+
+You can also configure phased profiling via `vllm_config.additional_config["phased_profiler_options"]` instead of environment variables. Each option falls back to its corresponding environment variable when omitted or `None`:
+
+* `enable` (`bool`): Set to `False` to disable phased profiling even if `dir` or `PHASED_PROFILING_DIR` is set.
+* `dir` (`str`): Output directory for traces (falls back to `PHASED_PROFILING_DIR`).
+* `num_steps_to_profile_for` (`int`): Steps to profile per phase (falls back to `PHASED_PROFILER_NUM_STEPS_TO_PROFILE_FOR`).
+* `num_decode_steps_to_skip` (`int`): Decode steps to skip before profiling (falls back to `PHASED_PROFILER_NUM_DECODE_STEPS_TO_SKIP`).
+* `decode_kv_len_threshold` (`int`): KV length threshold for decode-only profiling (falls back to `PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD`).
+* `track_concurrency` (`bool`): Whether to track concurrency (falls back to `PHASED_PROFILER_TRACK_CONCURRENCY`).
+
 ## Using `USE_JAX_PROFILER_SERVER`
 
 If you set the following environment variable:
