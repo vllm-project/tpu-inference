@@ -26,7 +26,7 @@ def bgmv_torch(
         loras,  # [num_loras, 1, lora_rank, hidden_size]
         idxs,  # [num_tokens]
 ):  # [num_tokens, lora_rank]
-    # TODO(xiowei): use the below one_hot impl (added in https://github.com/pytorch/xla/pull/9523) after we upgrade torchax version.
+    # TODO: use the below one_hot impl (added in https://github.com/pytorch/xla/pull/9523) after we upgrade torchax version.
     # if len(loras.shape) == 4:
     #     loras = loras.squeeze(axis=1)
     # return torch.einsum(

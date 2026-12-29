@@ -523,12 +523,12 @@ def process_moe_weights(
                                                  axis=3)
 
         case MoEBackend.DENSE_MAT:
-            # TODO (jacobplatin)
+            # TODO:
             raise NotImplementedError(
                 "process_moe_weights is not yet implemented for dense matmul "
                 "backend.")
         case MoEBackend.MEGABLX_GMM:
-            # TODO (jacobplatin)
+            # TODO:
             raise NotImplementedError(
                 "process_moe_weights is not yet implemented for megablox gmm "
                 "backend")

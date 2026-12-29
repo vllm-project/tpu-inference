@@ -139,17 +139,18 @@ class TPUSupportedSamplingMetadata:
         top_p_tensor = fill_slice(input_batch.top_p_cpu,
                                   DEFAULT_SAMPLING_PARAMS["top_p"])
 
-        # Slice persistent device tensors to a fixed pre-compiled padded shape.
+        # Slice persistent device tensors to a fixed pre-compiled padded shape,
+        # and put the three with one device_array call (each array is still
+        # its own host-to-device transfer).
+        temperature, top_p, top_k = device_array(
+            mesh,
+            (temp_tensor[:padded_num_reqs], top_p_tensor[:padded_num_reqs],
+             top_k_tensor[:padded_num_reqs]),
+            sharding=sharding)
         return cls(
-            temperature=device_array(mesh,
-                                     temp_tensor[:padded_num_reqs],
-                                     sharding=sharding),
-            top_p=device_array(mesh,
-                               top_p_tensor[:padded_num_reqs],
-                               sharding=sharding),
-            top_k=device_array(mesh,
-                               top_k_tensor[:padded_num_reqs],
-                               sharding=sharding),
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
             _cache_collision_dummy=cache_collision_dummy,
             do_sampling=not input_batch.all_greedy,
             logprobs=needs_logprobs,

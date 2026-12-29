@@ -23,7 +23,7 @@ from vllm import LLM, SamplingParams
 from vllm.v1.metrics.reader import Counter
 
 
-# TODO (Qiliang Cui): remove this when XLA fixes the recursive jit call issue.
+# TODO: remove this when XLA fixes the recursive jit call issue.
 def _is_v7x():
     # jax.devices() will hang so use TPU_VERSION to indicate the version.
     return os.environ.get("TPU_VERSION", "tpu6e") == "tpu7x"
@@ -87,7 +87,7 @@ def model_name():
     return "Qwen/Qwen2.5-0.5B-Instruct"
 
 
-# TODO(pooyam): run vLLM engine with InProcClient (`VLLM_ENABLE_V1_MULTIPROCESSING = 0`) mode to avoid TPU contention among processes.
+# TODO: run vLLM engine with InProcClient (`VLLM_ENABLE_V1_MULTIPROCESSING = 0`) mode to avoid TPU contention among processes.
 def _get_baseline_results(
     monkeypatch: pytest.MonkeyPatch,
     sampling_config: SamplingParams,
@@ -135,7 +135,7 @@ def _get_baseline_results(
         return ref_outputs
 
 
-# TODO(pooyam): run vLLM engine with InProcClient (`VLLM_ENABLE_V1_MULTIPROCESSING = 0`) mode to avoid TPU contention among processes.
+# TODO: run vLLM engine with InProcClient (`VLLM_ENABLE_V1_MULTIPROCESSING = 0`) mode to avoid TPU contention among processes.
 def _test_correctness_helper(
     monkeypatch: pytest.MonkeyPatch,
     sampling_config: SamplingParams,

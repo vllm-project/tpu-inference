@@ -428,7 +428,7 @@ class TestDeepSeekV3WeightLoader:
             assert mock_var.array.scale.value is not None
 
 
-# TODO (jacobplatin): remove once refactoring is complete
+# TODO: remove once refactoring is complete
 class TestDeepSeekV3NativeFP8:
     """Tests specifically for the native FP8 path with quantization blocks."""
 
@@ -704,8 +704,8 @@ class TestDeepseekV3Attention(unittest.TestCase):
             self.assertEqual(output.shape, (seq_len, hidden_size))
             self.assertEqual(new_kv_cache.shape, kv_cache.shape)
 
-    @parameterized.expand(
-        [["auto"]])  # TODO (gpolovets): MLA kernel does not support fp8 yet
+    @parameterized.expand([["auto"]
+                           ])  # TODO: MLA kernel does not support fp8 yet
     def test_deepseek_v3_mla_forward_pass(self, kv_cache_str):
         """
         Tests DeepseekV3MLA.

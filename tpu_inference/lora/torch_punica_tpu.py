@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import inspect
 import math
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -16,6 +17,9 @@ if TYPE_CHECKING:
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from tpu_inference.lora.torch_lora_ops import bgmv_expand_slice, bgmv_shrink
+
+_CONVERT_MAPPING_TAKES_VOCAB_SIZE = (
+    "vocab_size" in inspect.signature(convert_mapping).parameters)
 
 
 class PunicaWrapperTPU(PunicaWrapperBase):
@@ -299,7 +303,7 @@ class PunicaWrapperTPU(PunicaWrapperBase):
         mapping: "LoRAMapping",
         lora_index_to_id: list[Optional[int]],
         max_loras: int,
-        vocab_size: int,
+        vocab_size: Optional[int] = None,
     ):
         # Pad the prompt mapping to avoid running into recompiles on the TPU
         # TODO: Should this happen inside mapping internally? If so how can we
@@ -307,19 +311,29 @@ class PunicaWrapperTPU(PunicaWrapperBase):
         mapping.prompt_mapping = self._pad_prompt_mapping(
             mapping.prompt_mapping)
 
+        # Compatibility shim across vllm-project/vllm#73078 (removed vocab_size).
+        if _CONVERT_MAPPING_TAKES_VOCAB_SIZE:
+            convert_args = (
+                mapping,
+                lora_index_to_id,
+                max_loras,
+                vocab_size,
+                "cpu",
+            )
+        else:
+            convert_args = (
+                mapping,
+                lora_index_to_id,
+                max_loras,
+                "cpu",
+            )
         (
             base_indices,
             sampler_indices,
             sampler_indices_padded,
             embeddings_indices,
             indices_len,
-        ) = convert_mapping(
-            mapping,
-            lora_index_to_id,
-            max_loras,
-            vocab_size,
-            "cpu",
-        )
+        ) = convert_mapping(*convert_args)
         with torchax.default_env():
             self._token_lora_indices = self._pad_to_shape(
                 base_indices, self._token_lora_indices.shape,

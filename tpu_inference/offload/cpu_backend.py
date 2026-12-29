@@ -71,7 +71,7 @@ class LocalCPUBackend:
         entries until there is enough space.
         """
         if chunk_id < 0 or chunk_id >= self.max_num_cpu_chunks:
-            # TODO(jcgu): report failure when offload scheduler / worker
+            # TODO: report failure when offload scheduler / worker
             # can handle failed operations.
             raise ValueError(f" get invalid chunk_id: {chunk_id}")
 
