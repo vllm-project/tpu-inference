@@ -1472,3 +1472,79 @@ class TestGqaHeadPadding:
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert hf_text_config.num_attention_heads == 14
         assert not hasattr(hf_text_config, "_unpadded_num_attention_heads")
+
+    def test_check_and_update_config_enforces_lora_and_role_after_verify_hook(
+            self, monkeypatch):
+        """End-to-end two-step startup sequence: verify_with_parallel_config
+        pads hf_text_config first (without lora_config or target/draft role),
+        then TpuPlatform.check_and_update_config enforces LoRA rejection and
+        exact target/draft MODEL_IMPL_TYPE validation on the padded config."""
+        from vllm.config.model import ModelConfig as _VllmModelConfig
+
+        def _noop_verify(self, parallel_config):
+            tp = parallel_config.tensor_parallel_size
+            if self.hf_text_config.num_attention_heads % tp != 0:
+                raise ValueError("num_attention_heads not divisible by tp")
+
+        orig_verify = _VllmModelConfig.verify_with_parallel_config
+        try:
+            _VllmModelConfig.verify_with_parallel_config = _noop_verify
+            monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
+            TpuPlatform.pre_register_and_update()
+
+            # 1. LoRA rejection after verify_with_parallel_config pads.
+            monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+            monkeypatch.delenv("DRAFT_MODEL_IMPL_TYPE", raising=False)
+            lora_vllm_cfg = self._make_vllm_config(
+                lora_config=SimpleNamespace(max_loras=1))
+            _VllmModelConfig.verify_with_parallel_config(
+                lora_vllm_cfg.model_config, lora_vllm_cfg.parallel_config)
+            assert (lora_vllm_cfg.model_config.hf_text_config.
+                    num_attention_heads == 16)
+            with pytest.raises(ValueError, match="LoRA"):
+                TpuPlatform.check_and_update_config(lora_vllm_cfg)
+
+            # 2. Deferred target role validation: DRAFT_MODEL_IMPL_TYPE=vllm
+            # defers validation during verify_with_parallel_config, then
+            # check_and_update_config rejects the flax_nnx target model.
+            monkeypatch.setenv("MODEL_IMPL_TYPE", "flax_nnx")
+            monkeypatch.setenv("DRAFT_MODEL_IMPL_TYPE", "vllm")
+            target_bad_cfg = self._make_vllm_config(
+                architectures=["Qwen2ForCausalLM"])
+            _VllmModelConfig.verify_with_parallel_config(
+                target_bad_cfg.model_config, target_bad_cfg.parallel_config)
+            assert (target_bad_cfg.model_config.hf_text_config.
+                    num_attention_heads == 16)
+            with pytest.raises(ValueError, match="MODEL_IMPL_TYPE=vllm"):
+                TpuPlatform.check_and_update_config(target_bad_cfg)
+
+            # 3. Deferred draft role validation: MODEL_IMPL_TYPE=vllm defers
+            # validation during verify_with_parallel_config, then
+            # check_and_update_config rejects the flax_nnx draft model.
+            monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
+            monkeypatch.setenv("DRAFT_MODEL_IMPL_TYPE", "flax_nnx")
+            draft_hf = SimpleNamespace(
+                num_attention_heads=14,
+                num_key_value_heads=2,
+                hidden_size=896,
+                architectures=["Qwen2ForCausalLM"],
+            )
+            draft_model_config = SimpleNamespace(
+                hf_text_config=draft_hf,
+                hf_config=draft_hf,
+                quantization=None,
+                use_mla=False,
+            )
+            draft_bad_cfg = self._make_vllm_config(
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                hidden_size=4096,
+                draft_model_config=draft_model_config,
+            )
+            _VllmModelConfig.verify_with_parallel_config(
+                draft_model_config, draft_bad_cfg.parallel_config)
+            assert draft_hf.num_attention_heads == 16
+            with pytest.raises(ValueError, match="DRAFT_MODEL_IMPL_TYPE=vllm"):
+                TpuPlatform.check_and_update_config(draft_bad_cfg)
+        finally:
+            _VllmModelConfig.verify_with_parallel_config = orig_verify
