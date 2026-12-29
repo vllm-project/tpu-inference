@@ -21,7 +21,8 @@ import jax
 import jax.numpy as jnp
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVConnectorBase_V1, KVConnectorRole, SupportsHMA)
+    KVConnectorBase_V1, KVConnectorRole, KVConnectorTransferResults,
+    SupportsHMA)
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
@@ -82,6 +83,14 @@ class TPUConnectorHMA(TPUConnector, SupportsHMA):
             "Unexpected call to TPUConnectorHMA.request_finished. "
             "TPUConnectorHMA implements SupportsHMA and only expects "
             "`request_finished_all_groups` to be invoked.")
+
+    def get_transfer_results(
+            self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
+        results = super().get_transfer_results(finished_req_ids)
+        if self.connector_worker is not None:
+            results.failed_recving = (
+                self.connector_worker.take_failed_recving())
+        return results
 
 
 class TPUConnectorHMAScheduler(TPUConnectorScheduler):
@@ -196,6 +205,31 @@ class TPUConnectorHMAScheduler(TPUConnectorScheduler):
 
 
 class TPUConnectorHMAWorker(TPUConnectorWorker):
+
+    def __init__(self, vllm_config: VllmConfig):
+        super().__init__(vllm_config)
+        # Decode: requests whose pull failed, not yet reported.
+        self._failed_recving: set[str] = set()
+
+    def get_finished(self) -> tuple[set[str], set[str]]:
+        done_sending, done_recving = super().get_finished()
+        # A failed pull is dropped from reqs_pulling and still reported in
+        # done_recving. Its block ids are per KV cache group, and vLLM rejects
+        # invalid_block_ids for layouts with several groups, so report the
+        # request in failed_recving instead (see get_transfer_results()).
+        self._failed_recving.update(req_id for req_id in done_recving
+                                    if req_id not in self.reqs_pulling)
+        self._invalid_block_ids.clear()
+        return done_sending, done_recving
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        # Failed pulls are reported per request, in failed_recving.
+        return set()
+
+    def take_failed_recving(self) -> set[str]:
+        """Return, and forget, the requests whose pull failed."""
+        failed, self._failed_recving = self._failed_recving, set()
+        return failed
 
     def register_runner(self, runner: TPUModelRunner):
         self.node_id = runner.topology_order_id
@@ -432,7 +466,15 @@ class TPUConnectorHMAWorker(TPUConnectorWorker):
             f"bytes={total_bytes}")
         self.stats.increment_send(total_bytes)
 
-    def _pull_kv(self, req_id: str, conn: Any, req_meta: LoadMeta):
+    def _pull_kv(self, req_id: str, conn: Any,
+                 req_meta: LoadMeta) -> list[jax.Array] | None:
+        """Pull the request's KV from Prefill.
+
+        Returns None if the pull timed out. The arrays of a pull that never
+        completes never become ready, so they must not be inserted into the
+        KV cache: every later step would wait on them and hang the engine.
+        get_finished() then reports the request in failed_recving.
+        """
         local_block_ids = req_meta.local_block_ids
         remote_block_ids = req_meta.remote_block_ids
         for name, block_ids in (("local_block_ids", local_block_ids),
@@ -478,6 +520,7 @@ class TPUConnectorHMAWorker(TPUConnectorWorker):
                 f"ready={sum(ready_flags)}/{len(ready_flags)} | "
                 f"pending_idx={pending_idx[:20]}"
                 f"{'...' if len(pending_idx) > 20 else ''}")
+            return None
         else:
             logger.info(
                 f"TPUConnectorHMA Worker {self.node_id} Decode --> pull done | "

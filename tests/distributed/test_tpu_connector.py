@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 import threading
 import unittest
 from functools import partial
@@ -895,6 +896,106 @@ class TestTPUConnectorWorker(unittest.TestCase):
         self.assertEqual(tpu_connector._flatten_block_ids([[1], [2, 3]]),
                          [1, 2, 3])
         self.assertEqual(tpu_connector._flatten_block_ids([]), [])
+
+
+class TestTPUConnectorHMAWorkerPull(unittest.TestCase):
+    """Failed pulls on the HMA decode side: a timed-out pull is not received,
+    and failures are reported per request in failed_recving, since vLLM
+    rejects block-level load errors for layouts with several KV cache
+    groups."""
+
+    def setUp(self):
+        self.vllm_config = MockVllmConfig()
+        self.vllm_config.kv_transfer_config.is_kv_producer = False
+        patchers = [
+            patch('tpu_inference.distributed.utils.get_host_ip',
+                  return_value='127.0.0.1'),
+            patch('tpu_inference.distributed.utils.get_kv_transfer_port',
+                  return_value=10000),
+            patch('tpu_inference.distributed.utils.get_side_channel_port',
+                  return_value=20000),
+            patch('tpu_inference.distributed.tpu_connector.zmq'),
+            patch(
+                'tpu_inference.distributed.tpu_connector.ThreadPoolExecutor'),
+            patch(
+                'tpu_inference.distributed.utils.get_enable_block_kv_transfer',
+                return_value=True),
+            patch('tpu_inference.distributed.utils.get_p2p_wait_pull_timeout',
+                  return_value=180),
+        ]
+        self.addCleanup(patch.stopall)
+        for p in patchers:
+            p.start()
+        self.time = patch(
+            'tpu_inference.distributed.tpu_connector_hma.time').start()
+
+        self.connector = tpu_connector_hma.TPUConnectorHMA(
+            self.vllm_config, KVConnectorRole.WORKER,
+            _make_test_kv_cache_config())
+        self.worker = self.connector.connector_worker
+        self.worker.stats = MagicMock()
+        self.worker._get_kv_spec_hybrid = MagicMock(return_value=["spec"])
+        self.load_meta = tpu_connector.LoadMeta(uuid=7,
+                                                local_block_ids=[[1, 2], [3]],
+                                                remote_block_ids=[[10, 11],
+                                                                  [12]],
+                                                remote_host="host",
+                                                remote_port=123)
+
+    def _pull(self, ready):
+        chunk = MagicMock(nbytes=1024 * 1024)
+        chunk.is_ready.return_value = ready
+        conn = MagicMock()
+        conn.pull.return_value = [chunk]
+        # start, end of prepare, then past the 180s timeout.
+        self.time.perf_counter.side_effect = itertools.chain(
+            [0.0, 0.0], itertools.repeat(181.0))
+        return chunk, self.worker._pull_kv("req1", conn, self.load_meta)
+
+    def test_pull_kv_returns_kv_when_ready(self):
+        chunk, kv = self._pull(ready=True)
+        self.assertEqual(kv, [chunk])
+
+    def test_pull_kv_returns_none_on_timeout(self):
+        _, kv = self._pull(ready=False)
+        self.assertIsNone(kv)
+
+    def _assert_failed_pull_reported(self, failed_future):
+        ok_future = MagicMock()
+        ok_future.done.return_value = True
+        ok_future.result.return_value = "kv_ok"
+        self.worker.reqs_pulling = {
+            "req_failed":
+            [failed_future, None, self.load_meta.local_block_ids],
+            "req_ok": [ok_future, None, [[4], [5]]],
+        }
+
+        results = self.connector.get_transfer_results(set())
+
+        # Both finish receiving; the failed one is reported per request and
+        # its pull state is dropped, so its KV is never inserted.
+        self.assertEqual(results.finished_recving, {"req_failed", "req_ok"})
+        self.assertEqual(results.failed_recving, {"req_failed"})
+        self.assertEqual(self.connector.get_block_ids_with_load_errors(),
+                         set())
+        self.assertNotIn("req_failed", self.worker.reqs_pulling)
+        self.assertEqual(self.worker.reqs_pulling["req_ok"][1], "kv_ok")
+        # Reported once.
+        self.assertEqual(
+            self.connector.get_transfer_results(set()).failed_recving, set())
+
+    def test_timed_out_pull_is_reported_in_failed_recving(self):
+        _, kv = self._pull(ready=False)
+        future = MagicMock()
+        future.done.return_value = True
+        future.result.return_value = kv
+        self._assert_failed_pull_reported(future)
+
+    def test_pull_that_raised_is_reported_in_failed_recving(self):
+        future = MagicMock()
+        future.done.return_value = True
+        future.result.side_effect = RuntimeError("connection refused")
+        self._assert_failed_pull_reported(future)
 
 
 class TestTPUConnectorUtils(unittest.TestCase):
