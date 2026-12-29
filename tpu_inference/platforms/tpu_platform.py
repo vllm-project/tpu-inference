@@ -520,6 +520,14 @@ class TpuPlatform(Platform):
             parallel_config.distributed_executor_backend = RayDistributedExecutorV2
             logger.info(
                 "Force using RayDistributedExecutorV2 for JAX on multihost.")
+        elif multihost_backend == "spmd":
+            # Bare jax.distributed: the surrounding program already initialized
+            # it and owns the devices, so keep the per-process UniProcExecutor
+            # instead of spawning Ray workers that would try to re-acquire them.
+            logger.info("Using UniProcExecutor for JAX SPMD multi-host "
+                        "(bare jax.distributed, no Ray).")
+            parallel_config.distributed_executor_backend = "uni"
+            _disable_uniproc_startup_thread_cap()
         else:
             logger.warning(
                 f"Unknown TPU multihost backend: {multihost_backend}. "
