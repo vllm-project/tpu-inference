@@ -76,7 +76,9 @@ from tpu_inference.models.jax.jax_intermediate_tensor import \
     JaxIntermediateTensors
 from tpu_inference.runner import utils as runner_utils
 from tpu_inference.runner.compilation_manager import CompilationManager
-from tpu_inference.runner.decode_loop import TpuSamplingState, continue_decode
+from tpu_inference.runner.decode_loop import (TpuSamplingState,
+                                              continue_decode,
+                                              finished_rows_can_skip_kv)
 from tpu_inference.runner.input_batch import CachedRequestState, InputBatch
 from tpu_inference.runner.kv_cache_manager import KVCacheManager
 from tpu_inference.runner.kv_connector_model_runner_mixin import \
@@ -842,7 +844,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         self.attention_backend = create_attention_backend(
             attention_backend_name(vllm_config))
         self.model_config = vllm_config.model_config
-        # TODO(jevinjiang): override block size based on RPA v3.
+        # TODO: override block size based on RPA v3.
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
         self.load_config = vllm_config.load_config
@@ -1870,7 +1872,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                                                     self.vllm_config)
 
             # Return empty ModelRunnerOutput if there's no work to do.
-            # TODO(fhzhang): We rely on empty cycles to remove requests in input batch. Fix it to reduce overhead.
+            # TODO: We rely on empty cycles to remove requests in input batch. Fix it to reduce overhead.
             logger.debug(f"Nothing scheduled: {scheduler_output}!")
             # NOTE(pooyam): There is no guarantee that scheduler is not sending empty output: https://github.com/vllm-project/vllm/blob/7cfea0df390c154c1026f77d3682e2733ca4aca8/vllm/v1/engine/core.py#L275
             # Why they are not preventing that is not clear to me.
@@ -1884,7 +1886,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
         if TPUModelRunner._can_use_continue_decode(self, scheduler_output):
             return self._execute_continue_decode(scheduler_output)
 
-        # TODO(pooyam): I guess we can remove returning sampling_metadata in `_prepare_inputs` after https://github.com/njhill/vllm/commit/b7433ca1a47732394b1bdea4099d98389515954b
+        # TODO: I guess we can remove returning sampling_metadata in `_prepare_inputs` after https://github.com/njhill/vllm/commit/b7433ca1a47732394b1bdea4099d98389515954b
         (
             input_ids,
             input_positions,
@@ -2036,6 +2038,19 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             min_remaining = min(min_remaining, int(np.min(steps_to_boundary)))
         return min_remaining
 
+    @property
+    def shard_sampled_tokens(self) -> bool:
+        """Whether `sample` may keep its tokens sharded over the data axes.
+
+        Not with speculative decoding, whose rejection sampler is warmed up
+        with replicated tokens, nor with async scheduling, which reshards the
+        tokens to replicated for the next step's inputs, so the collective
+        would only move there. Warmup and serving both pass this to `sample`,
+        so they compile the same program.
+        """
+        return (not self.speculative_config
+                and not self.scheduler_config.async_scheduling)
+
     def _can_use_continue_decode(
             self, scheduler_output: "VllmSchedulerOutput") -> bool:
         if self.enable_continue_decode is not True:
@@ -2141,6 +2156,8 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                  logprobs_mode=self.model_config.logprobs_mode,
                  continue_decode_eos_check_interval=self.
                  continue_decode_eos_check_interval,
+                 skip_finished_rows_kv=finished_rows_can_skip_kv(
+                     self.vllm_config, self.mesh),
              )
 
         if self.scheduler_config.async_scheduling:
@@ -2320,6 +2337,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     logits,
                     tpu_sampling_metadata,
                     allow_distributed_sampling=allow_distributed_sampling,
+                    shard_tokens=self.shard_sampled_tokens,
                 )
         else:
             if tpu_sampling_metadata.do_sampling:
@@ -2336,6 +2354,9 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                 bonus_logits.astype(jnp.float32),
                 tpu_sampling_metadata,
                 allow_distributed_sampling=allow_distributed_sampling,
+                # Passed explicitly, as warmup does: jit may key an omitted
+                # static kwarg differently from its default value.
+                shard_tokens=self.shard_sampled_tokens,
             )
             target_logits = self._select_from_array_fn(
                 logits, spec_decode_metadata.target_logits_indices, self.mesh,
@@ -2617,7 +2638,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             if pcp_size > 1:
                 # Under PCP each shard holds a slice of the sequence, so the
                 # rows named by `local_indices` may live on another shard.
-                # TODO(wenxindong): Remove the all-gather.
+                # TODO: Remove the all-gather.
                 local_array = jax.lax.all_gather(
                     local_array,
                     ShardingAxisName.PREFILL_CONTEXT,

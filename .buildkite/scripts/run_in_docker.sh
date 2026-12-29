@@ -38,7 +38,7 @@ if [ -n "${BENCHMARK_DOCKER_ARGS_STR:-}" ]; then
 fi
 printf "[INFO] %s = %s\n" "BENCHMARK_DOCKER_ARGS" "${BENCHMARK_DOCKER_ARGS[*]}"
 
-# TODO(Qiliang Cui): This is temp solution to mitigate the docker image
+# TODO: This is temp solution to mitigate the docker image
 #     not cleaned issue when migrating benchmark to buildkite.
 docker rm -f vllm-tpu || true
 
@@ -163,7 +163,7 @@ RUN_LOG="$(mktemp)"
 trap 'docker kill "$IMAGE_NAME" 2>/dev/null || true; rm -f "$RUN_LOG"' EXIT INT TERM
 
 # Some test scripts set tp=2 on TPU_VERSION=tpu7x to mitigate test failures.
-# TODO (Qiliang Cui) Investigate why tensor-parallel-size=1 breaks in tpu7x.
+# TODO: Investigate why tensor-parallel-size=1 breaks in tpu7x.
 
 # -----------------------------------------------------------------------------
 # JAX Cache Env Variables Explanation:

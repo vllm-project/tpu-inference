@@ -45,7 +45,9 @@ from tpu_inference.logger import init_logger
 from tpu_inference.models.jax.jax_intermediate_tensor import \
     JaxIntermediateTensors
 from tpu_inference.runner import utils as runner_utils
-from tpu_inference.runner.decode_loop import TpuSamplingState, continue_decode
+from tpu_inference.runner.decode_loop import (TpuSamplingState,
+                                              continue_decode,
+                                              finished_rows_can_skip_kv)
 from tpu_inference.runner.pcp_utils import (pcp_page_order, pcp_seq_arrays,
                                             pcp_token_layout)
 from tpu_inference.runner.utils import SpecDecodeMetadata
@@ -1203,7 +1205,9 @@ class CompilationManager:
                             meta,
                             call_kwargs={
                                 "allow_distributed_sampling":
-                                allow_distributed_sampling
+                                allow_distributed_sampling,
+                                "shard_tokens":
+                                self.runner.shard_sampled_tokens,
                             },
                             compile_only=False,
                             num_reqs=num_reqs,
@@ -2332,6 +2336,8 @@ class CompilationManager:
                      logprobs_mode=self.runner.model_config.logprobs_mode,
                      continue_decode_eos_check_interval=
                      continue_decode_eos_check_interval,
+                     skip_finished_rows_kv=finished_rows_can_skip_kv(
+                         self.runner.vllm_config, self.runner.mesh),
                  )
                 self.runner.kv_caches = final_kv_caches
                 return generated_tokens

@@ -22,8 +22,7 @@
 # waiting/running counts that a coordinator only refreshes every 100ms
 # (hardcoded). Under bursty/symmetric load this snowballs into uneven
 # per-rank request counts. external-lb + a real round-robin proxy removes
-# the coordinator from the critical path entirely. See b/525257493 for more
-# context.
+# the coordinator from the critical path entirely.
 #
 # Usage:
 #   [ENV_VAR=...] ./run_dp_external_lb.sh [serve] <model> [extra vllm serve flags...]
