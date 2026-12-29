@@ -19,13 +19,16 @@ from unittest.mock import ANY, MagicMock, call, patch
 
 import numpy as np
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
 from tpu_inference.distributed import tpu_connector, tpu_connector_hma
 from tpu_inference.distributed.tpu_connector_stats import (
     TpuKVConnectorPromMetrics, TpuKVConnectorStats)
+from tpu_inference.runner import kv_connector_model_runner_mixin
 
 
 def _make_test_kv_cache_config() -> KVCacheConfig:
@@ -353,6 +356,68 @@ class TestTPUConnectorScheduler(unittest.TestCase):
         self.assertFalse(delay_free)
         self.assertEqual(params, {})
         self.assertNotIn("req-short", self.scheduler.reqs_to_send)
+
+
+class TestTPUConnectorInsertBeforeForward(unittest.TestCase):
+    """The decode worker writes the KV it pulled into the request's blocks in
+    start_load_kv(), in the step that runs the request for the first time."""
+
+    def setUp(self):
+        self.vllm_config = MockVllmConfig()
+        self.vllm_config.kv_transfer_config.is_kv_producer = False
+        with patch(
+                "tpu_inference.distributed.tpu_connector.dist_utils.get_kv_ips",
+                return_value="1.1.1.1"
+        ), patch(
+                "tpu_inference.distributed.tpu_connector.dist_utils.get_kv_ports",
+                return_value=12345):
+            self.connector = tpu_connector.TPUConnector(
+                self.vllm_config, KVConnectorRole.SCHEDULER,
+                _make_test_kv_cache_config())
+
+    def _schedule(self, num_external_tokens):
+        request = MagicMock()
+        request.request_id = "req1"
+        request.kv_transfer_params = {
+            "uuid": 123,
+            "remote_block_ids": [10, 11],
+            "remote_host": "2.2.2.2",
+            "remote_port": 54321
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = [[1, 2, 3]]
+        self.connector.update_state_after_alloc(request, blocks,
+                                                num_external_tokens)
+        scheduler_output = SchedulerOutput.make_empty()
+        scheduler_output.kv_connector_metadata = (
+            self.connector.build_connector_meta(scheduler_output))
+        return scheduler_output
+
+    def test_insert_runs_before_forward(self):
+        # The pull has finished: this step inserts the KV and runs the
+        # request, whose forward reads the inserted blocks.
+        scheduler_output = self._schedule(num_external_tokens=0)
+
+        # The runner's connector context (TPUModelRunner._execute_model).
+        mixin = kv_connector_model_runner_mixin.KVConnectorModelRunnerMixin
+        events = []
+        worker_connector = MagicMock(spec=KVConnectorBase)
+        worker_connector.start_load_kv.side_effect = (
+            lambda *args, **kwargs: events.append("start_load_kv"))
+        with patch.object(kv_connector_model_runner_mixin,
+                          "get_kv_transfer_group",
+                          return_value=worker_connector), patch.object(
+                              kv_connector_model_runner_mixin,
+                              "get_forward_context"):
+            with mixin._get_kv_connector_output(scheduler_output):
+                events.append("forward")
+        self.assertEqual(events, ["start_load_kv", "forward"])
+        self.assertTrue(scheduler_output.has_sync_kv_loads)
+
+    def test_pull_step_does_not_need_sync_loads(self):
+        # Starting a pull writes nothing into the KV cache.
+        scheduler_output = self._schedule(num_external_tokens=32)
+        self.assertFalse(scheduler_output.has_sync_kv_loads)
 
 
 class TestTPUConnectorWorker(unittest.TestCase):

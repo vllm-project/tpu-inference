@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1, KVConnectorRole, SupportsHMA)
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
@@ -82,6 +83,18 @@ class TPUConnectorHMA(TPUConnector, SupportsHMA):
             "Unexpected call to TPUConnectorHMA.request_finished. "
             "TPUConnectorHMA implements SupportsHMA and only expects "
             "`request_finished_all_groups` to be invoked.")
+
+    def build_connector_meta(
+        self,
+        scheduler_output: SchedulerOutput,
+    ) -> TPUConnectorMetadata:
+        # Unlike TPUConnector, the insert stays after the forward for now.
+        # Decode pulls the whole prompt, including the recurrent state after
+        # its last token, and vLLM then recomputes that last token. Inserting
+        # the state before the forward could apply that token to it twice,
+        # which needs its own fix.
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.build_connector_meta()
 
 
 class TPUConnectorHMAScheduler(TPUConnectorScheduler):
