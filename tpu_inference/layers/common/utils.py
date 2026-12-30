@@ -158,9 +158,16 @@ def general_device_put(tensor: jax.Array | np.ndarray,
     `source_mesh` specifies the mesh on which the input tensor is currently located.
     """
 
+    is_multihost = (envs.TPU_MULTIHOST_BACKEND == "ray"
+                    or not getattr(sharding, "is_fully_addressable", True))
+    if not is_multihost and layout is None:
+        # Every leaf takes the jax.device_put path of _put, so the whole
+        # pytree goes in one call instead of a Python loop of per-leaf calls.
+        # This only saves Python dispatch: JAX still issues one host-to-device
+        # transfer per leaf. Values and shardings are the same.
+        return jax.device_put(tensor, sharding)
+
     def _put(t):
-        is_multihost = (envs.TPU_MULTIHOST_BACKEND == "ray"
-                        or not getattr(sharding, "is_fully_addressable", True))
         already_sharded = (isinstance(t, jax.Array)
                            and not t.is_fully_addressable)
         # If we are not in multi-host setup, or the tensor is already sharded across
@@ -207,12 +214,6 @@ def general_device_put(tensor: jax.Array | np.ndarray,
                                               Format(layout, sharding))
         return global_array
 
-    if envs.TPU_MULTIHOST_BACKEND != "ray" and layout is None:
-        # Every leaf takes the jax.device_put path of _put, so the whole
-        # pytree goes in one call instead of a Python loop of per-leaf calls.
-        # This only saves Python dispatch: JAX still issues one host-to-device
-        # transfer per leaf. Values and shardings are the same.
-        return jax.device_put(tensor, sharding)
     return jax.tree_util.tree_map(_put, tensor)
 
 
