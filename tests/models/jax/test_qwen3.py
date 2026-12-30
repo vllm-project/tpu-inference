@@ -393,3 +393,46 @@ class TestQwen3ForCausalLM:
         assert embed_weight.shape[0] == expected_padded_vocab_size
         if vocab_size % 2 != 0:
             assert embed_weight.shape[0] > vocab_size
+
+    @pytest.mark.parametrize("num_spec_tokens, expected_dqs", [
+        (None, 1),
+        (3, 4),
+    ])
+    def test_decode_query_size_with_spec_config(self, rng, mesh,
+                                                num_spec_tokens, expected_dqs):
+        """Verify speculative decoding decode_query_size propagates to Qwen3Attention and attention()."""
+        init_pp_distributed_environment(
+            ip="",
+            rank=0,
+            world_size=1,
+            device=jax.devices()[0],
+            need_pp=False,
+        )
+        mock_vllm_config = MockVllmConfig("Qwen/Qwen3-0.6B", "auto")
+        if num_spec_tokens is not None:
+            mock_vllm_config.speculative_config = MagicMock(
+                method="ngram", num_speculative_tokens=num_spec_tokens)
+
+        with jax.set_mesh(mesh):
+            model = Qwen3ForCausalLM(mock_vllm_config, rng, mesh)
+
+        for layer in model.model.layers:
+            assert layer.self_attn.decode_query_size == expected_dqs
+
+        attn = model.model.layers[0].self_attn
+        x = jnp.ones((4, attn.hidden_size), dtype=jnp.bfloat16)
+        attn_out = jnp.zeros((4, attn.num_heads, attn.head_dim),
+                             dtype=jnp.bfloat16)
+        md = AttentionMetadata(
+            input_positions=jnp.arange(4, dtype=jnp.int32),
+            block_tables=jnp.zeros((1, ), dtype=jnp.int32),
+            seq_lens=jnp.array([4], dtype=jnp.int32),
+            query_start_loc=jnp.array([0, 4], dtype=jnp.int32),
+            request_distribution=jnp.array([0, 0, 1], dtype=jnp.int32),
+        )
+        with patch("tpu_inference.models.jax.qwen3.attention",
+                   return_value=(None, attn_out)) as mock_attn:
+            attn(None, x, md)
+
+        mock_attn.assert_called_once()
+        assert mock_attn.call_args.kwargs["decode_query_size"] == expected_dqs

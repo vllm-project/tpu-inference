@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import jax
@@ -21,6 +22,7 @@ import pytest
 from flax import nnx
 from flax.typing import PRNGKey
 from jax.sharding import Mesh
+from transformers import LlamaConfig
 from vllm.config import LoadConfig, ModelConfig
 
 from tpu_inference.layers.common.attention_metadata import AttentionMetadata
@@ -196,3 +198,60 @@ class TestEagleLlama3ForCausalLM:
         assert "q_proj" in metadata_map.reshape_map
         assert metadata_map.reshape_map["q_proj"][-1] == (
             2 * mock_vllm_config.model_config.get_hidden_size())
+
+    def test_decode_query_size_with_spec_config(self, rng: PRNGKey,
+                                                mesh: Mesh):
+        """Verify speculative decoding decode_query_size propagates to Eagle3LlamaDecoderLayer and attention()."""
+        hf_config = LlamaConfig(
+            vocab_size=128,
+            draft_vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+        )
+        draft_model_config = SimpleNamespace(
+            hf_config=hf_config,
+            get_vocab_size=lambda: hf_config.vocab_size,
+            get_hidden_size=lambda: hf_config.hidden_size,
+        )
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=hf_config,
+                dtype=jnp.bfloat16,
+                get_vocab_size=lambda: hf_config.vocab_size,
+                get_hidden_size=lambda: hf_config.hidden_size,
+            ),
+            cache_config=SimpleNamespace(cache_dtype="auto"),
+            speculative_config=SimpleNamespace(
+                method="eagle3",
+                num_speculative_tokens=3,
+                draft_model_config=draft_model_config,
+            ),
+        )
+
+        with jax.set_mesh(mesh):
+            model = EagleLlama3ForCausalLM(vllm_config, rng, mesh)
+
+        attn = model.model.layers[0].self_attn
+        assert attn.decode_query_size == 4
+
+        # Eagle3LlamaDecoderLayer concatenates [embeds, hidden_states] (2 * hidden_size).
+        x = jnp.ones((4, 2 * attn.hidden_size), dtype=jnp.bfloat16)
+        attn_out = jnp.zeros((4, attn.num_heads, attn.head_dim),
+                             dtype=jnp.bfloat16)
+        md = AttentionMetadata(
+            input_positions=jnp.arange(4, dtype=jnp.int32),
+            block_tables=jnp.zeros((1, ), dtype=jnp.int32),
+            seq_lens=jnp.array([4], dtype=jnp.int32),
+            query_start_loc=jnp.array([0, 4], dtype=jnp.int32),
+            request_distribution=jnp.array([0, 0, 1], dtype=jnp.int32),
+        )
+        with patch("tpu_inference.models.jax.llama3.attention",
+                   return_value=(None, attn_out)) as mock_attn:
+            attn(None, x, md)
+
+        mock_attn.assert_called_once()
+        assert mock_attn.call_args.kwargs["decode_query_size"] == 4

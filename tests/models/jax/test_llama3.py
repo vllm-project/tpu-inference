@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import jax
@@ -21,6 +22,7 @@ import pytest
 from flax import nnx
 from flax.typing import PRNGKey
 from jax.sharding import Mesh
+from transformers import LlamaConfig
 from vllm.config import LoadConfig, ModelConfig
 
 from tpu_inference.layers.common.attention_metadata import AttentionMetadata
@@ -182,3 +184,56 @@ class TestLlamaForCausalLM:
 
         logits = model.compute_logits(hidden_states)
         assert logits.shape == (1, hf_config.vocab_size)
+
+    @pytest.mark.parametrize("num_spec_tokens, expected_dqs", [
+        (None, 1),
+        (3, 4),
+    ])
+    def test_decode_query_size_with_spec_config(self, rng, mesh,
+                                                num_spec_tokens, expected_dqs):
+        """Verify speculative decoding decode_query_size propagates to LlamaAttention and attention()."""
+        hf_config = LlamaConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+        )
+        spec_config = (SimpleNamespace(method="ngram",
+                                       num_speculative_tokens=num_spec_tokens)
+                       if num_spec_tokens is not None else None)
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=hf_config,
+                dtype=jnp.bfloat16,
+                get_vocab_size=lambda: hf_config.vocab_size,
+            ),
+            cache_config=SimpleNamespace(cache_dtype="auto"),
+            speculative_config=spec_config,
+        )
+
+        with jax.set_mesh(mesh):
+            model = LlamaForCausalLM(vllm_config, rng, mesh)
+
+        for layer in model.model.layers:
+            assert layer.self_attn.decode_query_size == expected_dqs
+
+        attn = model.model.layers[0].self_attn
+        x = jnp.ones((4, attn.hidden_size), dtype=jnp.bfloat16)
+        attn_out = jnp.zeros((4, attn.num_heads, attn.head_dim),
+                             dtype=jnp.bfloat16)
+        md = AttentionMetadata(
+            input_positions=jnp.arange(4, dtype=jnp.int32),
+            block_tables=jnp.zeros((1, ), dtype=jnp.int32),
+            seq_lens=jnp.array([4], dtype=jnp.int32),
+            query_start_loc=jnp.array([0, 4], dtype=jnp.int32),
+            request_distribution=jnp.array([0, 0, 1], dtype=jnp.int32),
+        )
+        with patch("tpu_inference.models.jax.llama3.attention",
+                   return_value=(None, attn_out)) as mock_attn:
+            attn(None, x, md)
+
+        mock_attn.assert_called_once()
+        assert mock_attn.call_args.kwargs["decode_query_size"] == expected_dqs

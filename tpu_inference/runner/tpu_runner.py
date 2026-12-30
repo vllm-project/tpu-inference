@@ -17,7 +17,7 @@ import logging
 import random
 import sys
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 import jax
@@ -555,6 +555,49 @@ class AsyncPreResults:
     continue_decode_actual_steps: Optional[jax.Array] = None
     continue_decode_max_steps: int = 0
     next_tokens_in_tpu: Optional[jax.Array] = None
+
+    req_id_to_state: dict[str, CachedRequestState] = field(init=False,
+                                                           repr=False)
+
+    def __post_init__(self) -> None:
+        self.req_id_to_state = {
+            req_state.req_id: req_state
+            for _, req_state, _ in (self.request_seq_lens or ())
+            if getattr(req_state, "req_id", None) is not None
+        }
+
+
+def _is_valid_async_placeholder_req(
+    runner: "TPUModelRunner",
+    req_id: str,
+) -> bool:
+    """Return True if req_id still owns its step T-1 placeholder and finished prefill.
+
+    Since vllm-project/vllm#63373, preempted requests return with a new
+    CachedRequestState whose prefill_token_ids includes prior output tokens,
+    so we check both state identity and len(prefill_token_ids).
+    """
+    if req_id not in runner._pre_async_results.placeholder_req_id_to_index:
+        return False
+
+    req_state = (runner.requests.get(req_id) if isinstance(
+        runner.requests, dict) else None)
+    pre_req_states = getattr(runner._pre_async_results, "req_id_to_state",
+                             None)
+    if isinstance(pre_req_states, dict) and pre_req_states and (
+            req_state is None or req_state is not pre_req_states.get(req_id)):
+        return False
+
+    req_idx = runner.input_batch.req_id_to_index[req_id]
+    prefill_ids = (getattr(req_state, "prefill_token_ids", None)
+                   if req_state is not None else None)
+    num_prefill_tokens = (len(prefill_ids) if isinstance(
+        prefill_ids,
+        (list, tuple)) else int(runner.input_batch.num_prompt_tokens[req_idx]))
+    if runner.input_batch.num_computed_tokens_cpu[
+            req_idx] < num_prefill_tokens:
+        return False
+    return True
 
 
 @dataclass
@@ -1753,12 +1796,14 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
                     req_state.req_id] = logits_indices_selector[req_idx]
 
         if spec_decode_metadata is not None:
+            valid_req_ids = set(placeholder_req_id_to_index.keys())
             placeholder_req_id_to_index.clear()
             for rank in range(self.dp_size):
                 for i, req_id in enumerate(
                         spec_decode_metadata.req_ids_dp[rank]):
-                    placeholder_req_id_to_index[req_id] = i + rank * (
-                        self.max_num_reqs // self.dp_size)
+                    if req_id in valid_req_ids:
+                        placeholder_req_id_to_index[req_id] = i + rank * (
+                            self.max_num_reqs // self.dp_size)
 
         return placeholder_req_id_to_index
 
@@ -2869,21 +2914,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             for i, req_id in enumerate(req_ids_dp[dp_rank]):
                 acc_cur_len += num_scheduled_tokens_per_req[i]
 
-                req_idx = self.input_batch.req_id_to_index[req_id]
-                is_prefill = self.input_batch.num_computed_tokens_cpu[
-                    req_idx] < self.input_batch.num_prompt_tokens[req_idx]
-
-                # We need an explicit `is_prefill` check here because of preemption.
-                # If a request is preempted and immediately resumed, it goes back to
-                # the prefill stage. However, its `req_id` might still be in
-                # `_pre_async_results.placeholder_req_id_to_index` from the previous step.
-                # Without this check, we would incorrectly perform token substitution
-                # for a resumed prefill request.
-                if is_prefill:
-                    # Skip substitution for prefill requests (including chunked prefill)
-                    continue
-
-                if req_id not in self._pre_async_results.placeholder_req_id_to_index:
+                if not _is_valid_async_placeholder_req(self, req_id):
                     continue
 
                 if not spec_decode_enabled:
@@ -3027,7 +3058,7 @@ class TPUModelRunner(KVConnectorModelRunnerMixin, LoRAModelRunnerMixin):
             for i, req_id in enumerate(req_ids_dp[rank]):
                 acc_cur_len += scheduled_tokens_cur_rank[i]
 
-                if req_id not in self._pre_async_results.placeholder_req_id_to_index:
+                if not _is_valid_async_placeholder_req(self, req_id):
                     continue
 
                 idx = self._pre_async_results.placeholder_req_id_to_index[
