@@ -14,6 +14,7 @@
 """Tests for GQA query-head padding weight loaders and numerical equivalence."""
 
 import math
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +23,7 @@ import torch
 from vllm.model_executor.layers import linear as vllm_linear
 
 from tpu_inference.models.vllm import vllm_model_wrapper
+from tpu_inference.platforms.tpu_platform import _PaddedNumHeads
 
 
 def _make_padded_cfg(
@@ -32,8 +34,7 @@ def _make_padded_cfg(
     head_dim: int = 4,
 ) -> SimpleNamespace:
     return SimpleNamespace(
-        _unpadded_num_attention_heads=orig_heads,
-        num_attention_heads=padded_heads,
+        num_attention_heads=_PaddedNumHeads(padded_heads, orig_heads),
         num_key_value_heads=num_kv_heads,
         head_dim=head_dim,
     )
@@ -309,12 +310,13 @@ def test_wrapped_weight_loaders_v1_v2_and_passthroughs() -> None:
                 2 * 4, 8)
             o_w = torch.arange(8 * 14 * 4, dtype=torch.bfloat16).reshape(
                 8, 14 * 4)
-            down_w = torch.arange(8 * 32, dtype=torch.bfloat16).reshape(8, 32)
+            down_w = torch.arange(8 * 14 * 4, dtype=torch.bfloat16).reshape(
+                8, 14 * 4)
             row_bias = torch.arange(8, dtype=torch.bfloat16)
 
             qkv_param = torch.empty((16 * 4, 8), dtype=torch.bfloat16)
             row_param = torch.empty((8, 16 * 4), dtype=torch.bfloat16)
-            down_param = torch.empty((8, 32), dtype=torch.bfloat16)
+            down_param = torch.empty((8, 14 * 4), dtype=torch.bfloat16)
 
             vllm_linear.QKVParallelLinear.weight_loader(
                 qkv_layer, qkv_param, q_w, "q")
@@ -356,7 +358,7 @@ def test_wrapped_weight_loaders_v1_v2_and_passthroughs() -> None:
         ("qkv_v2", (2 * 4, 8), "v"),
         ("row_v1", (8, 16 * 4), None),
         ("row_v2", (8, 16 * 4), None),
-        ("row_v1", (8, 32), None),
+        ("row_v1", (8, 14 * 4), None),
         ("row_v2", (8, ), None),
     ]
 
@@ -422,10 +424,12 @@ def test_load_weights_binds_draft_model_config_for_speculative_decoding(
 
     def fake_vllm_get_model(*, vllm_config, model_config):
         active_cfg = vllm_model_wrapper._GQA_HEAD_PADDING_HF_TEXT_CONFIG.get()
-        observed["active_cfg_unpadded"] = getattr(
-            active_cfg, "_unpadded_num_attention_heads", None)
-        observed["active_cfg_padded"] = getattr(active_cfg,
-                                                "num_attention_heads", None)
+        active_heads = getattr(active_cfg, "num_attention_heads", None)
+        observed["active_cfg_unpadded"] = (active_heads.unpadded_num_heads
+                                           if isinstance(
+                                               active_heads, _PaddedNumHeads)
+                                           else None)
+        observed["active_cfg_padded"] = active_heads
         # Verify _pad_row_loaded_weight(..., hf_text_cfg=None) pads using the
         # draft config rather than the unpadded target config.
         o_w = torch.arange(8 * 14 * 4, dtype=torch.bfloat16).reshape(8, 14 * 4)
@@ -478,3 +482,126 @@ def test_load_weights_binds_draft_model_config_for_speculative_decoding(
     }
     # ContextVar is reset after load_weights() exits.
     assert vllm_model_wrapper._GQA_HEAD_PADDING_HF_TEXT_CONFIG.get() is None
+
+
+def test_real_vllm_qkv_and_row_parallel_linear_weight_loaders() -> None:
+    """Exercises real VllmQKVParallelLinear (with KV replication) and
+    RowParallelLinear loaders through _gqa_head_padding_weight_loaders."""
+    from vllm.distributed.parallel_state import (
+        ensure_model_parallel_initialized, init_distributed_environment)
+
+    from tpu_inference.layers.vllm.custom_ops.linear import (
+        VllmQKVParallelLinear)
+
+    if not torch.distributed.is_initialized():
+        temp_file = tempfile.mkstemp()[1]
+        init_distributed_environment(
+            1,
+            0,
+            local_rank=0,
+            distributed_init_method=f"file://{temp_file}",
+            backend="gloo",
+        )
+        ensure_model_parallel_initialized(1, 1)
+
+    orig_heads = 14
+    padded_heads = 16
+    num_kv_heads = 2
+    head_dim = 4
+    hidden_size = 8
+    padded_cfg = _make_padded_cfg(orig_heads=orig_heads,
+                                  padded_heads=padded_heads,
+                                  num_kv_heads=num_kv_heads,
+                                  head_dim=head_dim)
+
+    fake_vllm_cfg = MagicMock()
+    fake_vllm_cfg.quant_config.mesh.shape = {"model": 8}
+
+    q_w = torch.arange(1,
+                       orig_heads * head_dim * hidden_size + 1,
+                       dtype=torch.float32).reshape(orig_heads * head_dim,
+                                                    hidden_size)
+    q_b = torch.arange(1, orig_heads * head_dim + 1, dtype=torch.float32)
+    k_w = torch.arange(1,
+                       num_kv_heads * head_dim * hidden_size + 1,
+                       dtype=torch.float32).reshape(num_kv_heads * head_dim,
+                                                    hidden_size)
+    v_w = torch.arange(101,
+                       101 + num_kv_heads * head_dim * hidden_size,
+                       dtype=torch.float32).reshape(num_kv_heads * head_dim,
+                                                    hidden_size)
+    o_w = torch.arange(1,
+                       hidden_size * orig_heads * head_dim + 1,
+                       dtype=torch.float32).reshape(hidden_size,
+                                                    orig_heads * head_dim)
+
+    with (
+            patch(
+                "tpu_inference.layers.vllm.custom_ops.linear."
+                "get_current_vllm_config",
+                return_value=fake_vllm_cfg,
+            ),
+            vllm_model_wrapper._gqa_head_padding_weight_loaders(padded_cfg),
+    ):
+        qkv = VllmQKVParallelLinear(
+            hidden_size=hidden_size,
+            head_size=head_dim,
+            total_num_heads=padded_heads,
+            total_num_kv_heads=num_kv_heads,
+            bias=True,
+            params_dtype=torch.float32,
+        )
+        o_proj = vllm_linear.RowParallelLinear(
+            input_size=padded_heads * head_dim,
+            output_size=hidden_size,
+            bias=False,
+            params_dtype=torch.float32,
+        )
+
+        assert qkv.num_kv_head_replicas == 4
+        assert qkv.total_num_kv_heads == num_kv_heads
+        assert qkv.num_kv_heads == num_kv_heads * 4
+
+        qkv.weight.weight_loader(qkv.weight, q_w, "q")
+        qkv.bias.weight_loader(qkv.bias, q_b, "q")
+        qkv.weight.weight_loader(qkv.weight, k_w, "k")
+        qkv.weight.weight_loader(qkv.weight, v_w, "v")
+        o_proj.weight.weight_loader(o_proj.weight, o_w)
+
+    q_size = padded_heads * head_dim
+    kv_replicated_size = num_kv_heads * 4 * head_dim
+
+    loaded_q = qkv.weight.data[:q_size].reshape(num_kv_heads, 8, head_dim,
+                                                hidden_size)
+    assert torch.equal(
+        loaded_q[:, :7],
+        q_w.reshape(num_kv_heads, 7, head_dim, hidden_size),
+    )
+    assert torch.all(loaded_q[:, 7] == 0)
+
+    loaded_q_bias = qkv.bias.data[:q_size].reshape(num_kv_heads, 8, head_dim)
+    assert torch.equal(loaded_q_bias[:, :7],
+                       q_b.reshape(num_kv_heads, 7, head_dim))
+    assert torch.all(loaded_q_bias[:, 7] == 0)
+
+    expected_k = k_w.reshape(num_kv_heads, head_dim,
+                             hidden_size).repeat_interleave(4, dim=0).reshape(
+                                 kv_replicated_size, hidden_size)
+    expected_v = v_w.reshape(num_kv_heads, head_dim,
+                             hidden_size).repeat_interleave(4, dim=0).reshape(
+                                 kv_replicated_size, hidden_size)
+    assert torch.equal(qkv.weight.data[q_size:q_size + kv_replicated_size],
+                       expected_k)
+    assert torch.equal(
+        qkv.weight.data[q_size + kv_replicated_size:q_size +
+                        2 * kv_replicated_size],
+        expected_v,
+    )
+
+    loaded_o = o_proj.weight.data.reshape(hidden_size, num_kv_heads, 8,
+                                          head_dim)
+    assert torch.equal(
+        loaded_o[:, :, :7],
+        o_w.reshape(hidden_size, num_kv_heads, 7, head_dim),
+    )
+    assert torch.all(loaded_o[:, :, 7] == 0)

@@ -189,17 +189,22 @@ def _disable_uniproc_startup_thread_cap() -> None:
 class _PaddedNumHeads(int):
     """int subclass tagging a padded num_attention_heads value.
 
-    Paired with ``_PaddedHiddenSize`` so that only ``hidden_size // num_heads``
-    (e.g. ``Qwen2Attention.__init__``, which ignores ``config.head_dim``)
-    resolves to the unpadded ``head_dim`` without affecting unrelated floor
-    divisions by the same integer (such as ``hidden_size // tp_size``).
+    Stores ``unpadded_num_heads`` so callers can detect active GQA head padding
+    via ``isinstance(num_heads, _PaddedNumHeads)`` instead of a string-keyed
+    attribute on ``hf_text_config``. Paired with ``_PaddedHiddenSize`` so that
+    only ``hidden_size // num_heads`` (e.g. ``Qwen2Attention.__init__``, which
+    ignores ``config.head_dim``) resolves to the unpadded ``head_dim`` without
+    affecting unrelated floor divisions by the same integer (such as
+    ``hidden_size // tp_size``).
     """
 
-    def __new__(cls, value: int) -> "_PaddedNumHeads":
-        return super().__new__(cls, value)
+    def __new__(cls, value: int, unpadded_num_heads: int) -> "_PaddedNumHeads":
+        obj = super().__new__(cls, value)
+        obj.unpadded_num_heads = int(unpadded_num_heads)
+        return obj
 
-    def __reduce__(self) -> tuple[type, tuple[int]]:
-        return (_PaddedNumHeads, (int(self), ))
+    def __reduce__(self) -> tuple[type, tuple[int, int]]:
+        return (_PaddedNumHeads, (int(self), self.unpadded_num_heads))
 
 
 class _PaddedHiddenSize(int):
@@ -520,11 +525,11 @@ class TpuPlatform(Platform):
                 "config is not supported.")
             return
         try:
-            orig_num_heads = getattr(
-                hf_text_config,
-                "_unpadded_num_attention_heads",
-                getattr(hf_text_config, "num_attention_heads", None),
-            )
+            raw_num_heads = getattr(hf_text_config, "num_attention_heads",
+                                    None)
+            orig_num_heads = (raw_num_heads.unpadded_num_heads
+                              if isinstance(raw_num_heads, _PaddedNumHeads)
+                              else raw_num_heads)
             num_kv_heads = getattr(hf_text_config, "num_key_value_heads", None)
             raw_hidden_size = getattr(hf_text_config, "hidden_size", None)
             explicit_head_dim = getattr(hf_text_config, "head_dim", None)
@@ -605,12 +610,12 @@ class TpuPlatform(Platform):
         # Mutate only hf_text_config; when hf_config is hf_text_config (dense
         # text models), both references observe the update without touching a
         # composite VLM hf_config.
-        hf_text_config._unpadded_num_attention_heads = int(orig_num_heads)
         hf_text_config.head_dim = head_dim
         hf_text_config.hidden_size = _PaddedHiddenSize(hidden_size,
                                                        padded_num_heads,
                                                        head_dim)
-        hf_text_config.num_attention_heads = _PaddedNumHeads(padded_num_heads)
+        hf_text_config.num_attention_heads = _PaddedNumHeads(
+            padded_num_heads, orig_num_heads)
 
         if hasattr(model_config, "get_model_arch_config"):
             model_config.model_arch_config = (

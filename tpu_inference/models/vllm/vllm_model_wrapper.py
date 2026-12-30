@@ -93,21 +93,24 @@ def _get_gqa_padding_spec(
     """Returns ``(orig_heads, padded_heads, num_kv_heads, head_dim)`` when GQA
     head padding is active for ``hf_text_cfg`` (or the active load context).
     """
+    from tpu_inference.platforms.tpu_platform import _PaddedNumHeads
+
     if hf_text_cfg is None:
         hf_text_cfg = _GQA_HEAD_PADDING_HF_TEXT_CONFIG.get()
     if hf_text_cfg is None:
         return None
-    orig_heads = getattr(hf_text_cfg, "_unpadded_num_attention_heads", None)
-    if orig_heads is None:
-        return None
     padded_heads = getattr(hf_text_cfg, "num_attention_heads", None)
+    if not isinstance(padded_heads, _PaddedNumHeads):
+        return None
+    orig_heads = padded_heads.unpadded_num_heads
     num_kv_heads = getattr(hf_text_cfg, "num_key_value_heads", None)
     head_dim = getattr(hf_text_cfg, "head_dim", None)
-    if (isinstance(orig_heads, int) and isinstance(padded_heads, int)
-            and isinstance(num_kv_heads, int) and isinstance(head_dim, int)
-            and orig_heads > 0 and num_kv_heads > 0 and head_dim > 0
-            and padded_heads > orig_heads and orig_heads % num_kv_heads == 0
-            and padded_heads % num_kv_heads == 0):
+    if (isinstance(orig_heads, int) and isinstance(num_kv_heads, int)
+            and isinstance(head_dim, int) and orig_heads > 0
+            and num_kv_heads > 0 and head_dim > 0
+            and int(padded_heads) > orig_heads
+            and orig_heads % num_kv_heads == 0
+            and int(padded_heads) % num_kv_heads == 0):
         return (int(orig_heads), int(padded_heads), int(num_kv_heads),
                 int(head_dim))
     return None

@@ -27,7 +27,7 @@ from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from tpu_inference import envs
 from tpu_inference.core.mamba_prefix_caching import (
     mamba_prefix_caching_enabled, set_mamba_prefix_caching)
-from tpu_inference.platforms.tpu_platform import TpuPlatform
+from tpu_inference.platforms.tpu_platform import TpuPlatform, _PaddedNumHeads
 
 
 class TestTpuPlatform:
@@ -1157,7 +1157,8 @@ class TestGqaHeadPadding:
         hf_text_config = vllm_config.model_config.hf_text_config
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert hf_text_config.num_attention_heads == 14
-        assert not hasattr(hf_text_config, "_unpadded_num_attention_heads")
+        assert not isinstance(hf_text_config.num_attention_heads,
+                              _PaddedNumHeads)
 
     def test_gqa_head_padding_enabled_pads_to_tp_multiple(self, monkeypatch):
         monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
@@ -1167,7 +1168,8 @@ class TestGqaHeadPadding:
 
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert hf_text_config.num_attention_heads == 16
-        assert hf_text_config._unpadded_num_attention_heads == 14
+        assert isinstance(hf_text_config.num_attention_heads, _PaddedNumHeads)
+        assert hf_text_config.num_attention_heads.unpadded_num_heads == 14
         assert hf_text_config.head_dim == 64
         assert int(hf_text_config.hidden_size) == 896
         # Paired _PaddedHiddenSize // _PaddedNumHeads preserves head_dim (64)
@@ -1184,13 +1186,15 @@ class TestGqaHeadPadding:
         ):
             assert int(copied_cfg.hidden_size) == 896
             assert int(copied_cfg.num_attention_heads) == 16
+            assert isinstance(copied_cfg.num_attention_heads, _PaddedNumHeads)
+            assert copied_cfg.num_attention_heads.unpadded_num_heads == 14
             assert copied_cfg.hidden_size // copied_cfg.num_attention_heads == 64
             assert copied_cfg.hidden_size // 16 == 56
 
         # Verify idempotency on repeated invocation
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert hf_text_config.num_attention_heads == 16
-        assert hf_text_config._unpadded_num_attention_heads == 14
+        assert hf_text_config.num_attention_heads.unpadded_num_heads == 14
 
     def test_gqa_head_padding_qwen2_config_deepcopy_pickle_to_dict(
             self, monkeypatch):
@@ -1219,16 +1223,21 @@ class TestGqaHeadPadding:
 
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert qwen_cfg.num_attention_heads == 16
-        assert qwen_cfg._unpadded_num_attention_heads == 14
+        assert isinstance(qwen_cfg.num_attention_heads, _PaddedNumHeads)
+        assert qwen_cfg.num_attention_heads.unpadded_num_heads == 14
         assert qwen_cfg.head_dim == 64
         assert qwen_cfg.hidden_size // qwen_cfg.num_attention_heads == 64
         assert qwen_cfg.hidden_size // 16 == 56
 
         deepcopied = copy.deepcopy(qwen_cfg)
+        assert isinstance(deepcopied.num_attention_heads, _PaddedNumHeads)
+        assert deepcopied.num_attention_heads.unpadded_num_heads == 14
         assert deepcopied.hidden_size // deepcopied.num_attention_heads == 64
         assert deepcopied.hidden_size // 16 == 56
 
         unpickled = pickle.loads(pickle.dumps(qwen_cfg))
+        assert isinstance(unpickled.num_attention_heads, _PaddedNumHeads)
+        assert unpickled.num_attention_heads.unpadded_num_heads == 14
         assert unpickled.hidden_size // unpickled.num_attention_heads == 64
         assert unpickled.hidden_size // 16 == 56
 
@@ -1266,10 +1275,12 @@ class TestGqaHeadPadding:
 
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert vllm_config.model_config.hf_text_config.num_attention_heads == 32
-        assert not hasattr(vllm_config.model_config.hf_text_config,
-                           "_unpadded_num_attention_heads")
+        assert not isinstance(
+            vllm_config.model_config.hf_text_config.num_attention_heads,
+            _PaddedNumHeads)
         assert draft_hf.num_attention_heads == 16
-        assert draft_hf._unpadded_num_attention_heads == 14
+        assert isinstance(draft_hf.num_attention_heads, _PaddedNumHeads)
+        assert draft_hf.num_attention_heads.unpadded_num_heads == 14
         assert draft_hf.head_dim == 64
 
     def test_gqa_head_padding_does_not_mutate_separate_vlm_hf_config(
@@ -1282,9 +1293,10 @@ class TestGqaHeadPadding:
 
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert hf_text_config.num_attention_heads == 16
-        assert hf_text_config._unpadded_num_attention_heads == 14
+        assert isinstance(hf_text_config.num_attention_heads, _PaddedNumHeads)
+        assert hf_text_config.num_attention_heads.unpadded_num_heads == 14
         assert hf_config.num_attention_heads == 14
-        assert not hasattr(hf_config, "_unpadded_num_attention_heads")
+        assert not isinstance(hf_config.num_attention_heads, _PaddedNumHeads)
 
     def test_verify_with_parallel_config_hook_and_arch_config_refresh(
             self, monkeypatch):
@@ -1440,7 +1452,7 @@ class TestGqaHeadPadding:
         )
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert cfg.num_attention_heads == 14
-        assert not hasattr(cfg, "_unpadded_num_attention_heads")
+        assert not isinstance(cfg.num_attention_heads, _PaddedNumHeads)
 
         # Also test explicit is_heterogeneous=True flag.
         vllm_config_flag = self._make_vllm_config()
@@ -1464,7 +1476,8 @@ class TestGqaHeadPadding:
         hf_text_config = vllm_config.model_config.hf_text_config
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert hf_text_config.num_attention_heads == 4
-        assert not hasattr(hf_text_config, "_unpadded_num_attention_heads")
+        assert not isinstance(hf_text_config.num_attention_heads,
+                              _PaddedNumHeads)
 
     def test_gqa_head_padding_skips_ineligible_geometry(self, monkeypatch):
         monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
@@ -1479,7 +1492,8 @@ class TestGqaHeadPadding:
         hf_text_config = vllm_config.model_config.hf_text_config
         TpuPlatform._maybe_pad_gqa_attention_heads(vllm_config)
         assert hf_text_config.num_attention_heads == 14
-        assert not hasattr(hf_text_config, "_unpadded_num_attention_heads")
+        assert not isinstance(hf_text_config.num_attention_heads,
+                              _PaddedNumHeads)
 
     def test_check_and_update_config_enforces_lora_and_role_after_verify_hook(
             self, monkeypatch):
@@ -1489,14 +1503,14 @@ class TestGqaHeadPadding:
         exact target/draft MODEL_IMPL_TYPE validation on the padded config."""
         from vllm.config.model import ModelConfig as _VllmModelConfig
 
-        def _noop_verify(self, parallel_config):
+        def _fake_verify(self, parallel_config):
             tp = parallel_config.tensor_parallel_size
             if self.hf_text_config.num_attention_heads % tp != 0:
                 raise ValueError("num_attention_heads not divisible by tp")
 
         orig_verify = _VllmModelConfig.verify_with_parallel_config
         try:
-            _VllmModelConfig.verify_with_parallel_config = _noop_verify
+            _VllmModelConfig.verify_with_parallel_config = _fake_verify
             monkeypatch.setenv("TPU_PAD_GQA_HEADS", "1")
             TpuPlatform.pre_register_and_update()
 
