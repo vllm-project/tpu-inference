@@ -194,6 +194,27 @@ class TestReorderBatch(unittest.TestCase):
         for rid in result_ids[2:]:
             self.assertGreater(num_scheduled[rid], 1)
 
+    def test_pooling_mixed_batch_preserves_decode_first_reorder(self):
+        """Pooling batches with a 1-token request behind a longer request must
+        still reorder decode-sized requests to the front so RPA attention
+        metadata (which counts <= max_decode_tokens requests assuming they come
+        first) stays valid for decoder-based pooling models.
+
+        `_reorder_batch` does not read `runner_type`; this test guards that
+        existing behavior against regressions that might skip reordering for
+        pooling models.
+        """
+        req_ids = ["r_long", "r_one"]
+        num_scheduled = {"r_long": 512, "r_one": 1}
+        manager, sched_out = _create_manager(req_ids, num_scheduled)
+        manager.model_config.runner_type = "pooling"
+
+        swap_cnt = manager._reorder_batch(sched_out)
+
+        self.assertEqual(swap_cnt, 1)
+        self.assertEqual(manager.input_batch.request_distribution, [1, 1, 2])
+        self.assertEqual(manager.input_batch.req_ids, ["r_one", "r_long"])
+
 
 class TestPersistentBatchManager(unittest.TestCase):
 

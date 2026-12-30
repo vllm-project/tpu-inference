@@ -89,6 +89,7 @@ class TestTPUJaxRunnerDPInputsLightweight:
         self.runner.scheduler_config.async_scheduling = False  # Default to False for most tests
         self.runner._pre_async_results = None  # Default to None for most tests
         self.runner.speculative_config = None  # Default to None (no spec decode)
+        self.runner.skip_sampling_metadata = False
 
         # Bind the actual methods to our mock
         self.runner._prepare_inputs = TPUModelRunner._prepare_inputs.__get__(
@@ -1450,6 +1451,7 @@ class TestSamplingMetadataPassthrough:
         runner.lora_config = None
         runner.scheduler_config.async_scheduling = False
         runner._pre_async_results = None
+        runner.skip_sampling_metadata = False
         mock_kv_cache_config = MagicMock()
         mock_kv_cache_config.kv_cache_groups = [MagicMock()]
         mock_kv_cache_config.has_mamba_layers = False
