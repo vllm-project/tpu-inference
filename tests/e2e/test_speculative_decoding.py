@@ -630,6 +630,8 @@ def mtp_baseline():
     }
     test_prompts = get_eagle3_test_prompts()
     with pytest.MonkeyPatch.context() as mp:
+        # Same attention kernel as the speculative runs it is compared with.
+        mp.setenv("USE_BATCHED_RPA_KERNEL", "1")
         ref_outputs = _get_baseline_results(
             mp,
             sampling_config,
@@ -663,6 +665,8 @@ def test_mtp_correctness(
     model_name = "Qwen/Qwen3.5-4B"
     monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
     monkeypatch.setenv("DRAFT_MODEL_IMPL_TYPE", "vllm")
+    # Qwen3.5 has GDN layers: verify windows must run in the decode segment.
+    monkeypatch.setenv("USE_BATCHED_RPA_KERNEL", "1")
 
     speculative_config = {
         "method": "mtp",
@@ -702,6 +706,8 @@ def test_mtp_performance(
     model_name = "Qwen/Qwen3.5-4B"
     monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
     monkeypatch.setenv("DRAFT_MODEL_IMPL_TYPE", "vllm")
+    # Qwen3.5 has GDN layers: verify windows must run in the decode segment.
+    monkeypatch.setenv("USE_BATCHED_RPA_KERNEL", "1")
 
     extra_kwargs = {
         "seed": 42,
