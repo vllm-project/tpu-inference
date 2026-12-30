@@ -116,6 +116,9 @@ if TYPE_CHECKING:
     TPU_MOE_LOWTOK: bool = False
     TPU_MOE_LOWTOK_MAX_TOKENS: int = 128
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
+    JINA_BERT_DEVICE_POOLING: bool = True
+    JINA_BERT_FUSED_POOLING: bool = True
+    TPU_POOLING_FAST_PATH: bool = True
 
 
 def env_with_choices(
@@ -739,6 +742,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_TOPK_WEIGHTS_FLOAT32":
     lambda: (env_bool("TPU_MOE_TOPK_WEIGHTS_FLOAT32", default=False)
              () or env_bool("MOE_TOPK_WEIGHTS_FLOAT32", default=False)()),
+    # JinaBert on-device pooling and sequence classification: runs per-request
+    # mean pooling (+ L2 normalization for embeddings, or linear head +
+    # activation for DeviceSeqClassifier) on the TPU so only [num_reqs, hidden]
+    # or [num_reqs, num_labels] is copied to the host. Set to 0 to run pooling
+    # entirely in vLLM's CPU pooler.
+    "JINA_BERT_DEVICE_POOLING":
+    env_bool("JINA_BERT_DEVICE_POOLING", default=True),
+    # Fuse JinaBert on-device mean pooling / L2 normalization and
+    # DeviceSeqClassifier into the primary model forward JIT (`run_model`) so
+    # the step executes in a single TPU dispatch with no separate pooling
+    # kernel launch or bounds H2D transfer. Set to 0 to run device pooling as
+    # a separate JIT call.
+    "JINA_BERT_FUSED_POOLING":
+    env_bool("JINA_BERT_FUSED_POOLING", default=True),
+    # Pooling runner host fast path: skip the sampling metadata (unused by
+    # pooling models) and run vLLM's CPU pooler with plain torch instead of
+    # under torchax's dispatch modes (same ops, bitwise-identical output).
+    # Set to 0 for the previous behaviour.
+    "TPU_POOLING_FAST_PATH":
+    env_bool("TPU_POOLING_FAST_PATH", default=True),
 }
 
 
