@@ -14,12 +14,15 @@
 # limitations under the License.
 #
 # ------------------------------------------------------
-# Build the tpu-inference release wheel.
+# Build the tpu-inference wheel, for a release or for CI.
 #
 # Version (resolved by release_version in .buildkite/release/lib.sh):
 #   - Set once by preflight.sh in Buildkite meta-data (release-version), or
 #     resolved on the spot from RELEASE_VERSION / BUILDKITE_BRANCH
 #     (RELEASE_BRANCH_REGEX in .buildkite/release/lib.sh).
+#   - In the wheel steps (.buildkite/pipeline_build_wheels.yml),
+#     release/set_test_wheel_version.sh sets it first: 0.0.0+g<commit>,
+#     which PyPI rejects.
 #   - setup.py reads it from VLLM_VERSION_OVERRIDE (it falls back to 0.0.0),
 #     so it is forced there.
 #
@@ -31,6 +34,12 @@
 # Output:
 #   dist/tpu_inference-<version>-py3-none-any.whl, uploaded as a Buildkite
 #   artifact. Build meta-data TPU_INFERENCE_WHEEL_NAME for later steps.
+#
+# Usage:
+#   build_tpu_inference_wheel.sh [--skip-pypi-check]
+#
+#   --skip-pypi-check  Do not check that the version is absent from PyPI:
+#                      for a build that publishes nothing (the wheel steps).
 #
 # ------------------------------------------------------
 
@@ -45,17 +54,27 @@ PUBLISH_PYPI="${PUBLISH_PYPI:-tpu-inference}"
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/../release/lib.sh"
 
+CHECK_PYPI=1
+for arg in "$@"; do
+    case "${arg}" in
+        --skip-pypi-check) CHECK_PYPI=0 ;;
+        *) die "unknown argument '${arg}' (usage: build_tpu_inference_wheel.sh [--skip-pypi-check])." ;;
+    esac
+done
+
 command -v buildkite-agent >/dev/null 2>&1 \
     || die "buildkite-agent not found: this script only runs in Buildkite."
 
-# --- Resolve the release version ---------------------------------------------
-echo "--- :label: Resolving release version"
+# --- Resolve the version -----------------------------------------------------
+echo "--- :label: Resolving version"
 VERSION="$(release_version)"
-echo "Release version: ${VERSION}"
+echo "Version: ${VERSION}"
 
 # Stop before building if this version is already on PyPI (versions can't be
-# reused).
-check_not_published "${PUBLISH_PYPI}" "${VERSION}"
+# reused). A build that publishes nothing passes --skip-pypi-check.
+if [[ "${CHECK_PYPI}" == "1" ]]; then
+    check_not_published "${PUBLISH_PYPI}" "${VERSION}"
+fi
 
 # --- Private build venv ------------------------------------------------------
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tpu-inference-build.XXXXXX")"
@@ -88,7 +107,7 @@ shopt -u nullglob
     || die "expected exactly one wheel in dist/, found ${#WHEELS[@]}."
 WHEEL="${WHEELS[0]}"
 
-# The file name must carry exactly the release version; anything else (e.g.
+# The file name must carry exactly the resolved version; anything else (e.g.
 # 0.0.0) means VLLM_VERSION_OVERRIDE did not take effect.
 "$PY" "$WHEEL_UTILS" verify_built_wheel "$WHEEL" "$VERSION"
 

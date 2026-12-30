@@ -14,7 +14,8 @@
 # limitations under the License.
 #
 # ------------------------------------------------------
-# Build the combined `vllm-tpu` release wheel and sdist from upstream vLLM.
+# Build the combined `vllm-tpu` wheel and sdist from upstream vLLM, for a
+# release or for CI.
 #
 # The result is vLLM renamed to `vllm-tpu`, built for its in-tree TPU target,
 # with a pip dependency on `tpu-inference` (this repo). tpu-inference is not
@@ -48,13 +49,16 @@
 # Usage:
 #   ./build_vllm_tpu_wheel.sh <version>
 #
-#   <version>    tpu-inference version to pin, built in the same release (the
-#                release pipeline checks the two resolve together before
-#                publishing either); also used as the vllm-tpu version.
+#   <version>    tpu-inference version to pin, built in the same release or
+#                CI build (check_wheels.sh checks that the two resolve
+#                together); also used as the vllm-tpu version. A
+#                release version, or the wheel steps' test wheel version
+#                (0.0.0+g<commit>, release/set_test_wheel_version.sh).
 #
 # Examples:
 #   ./build_vllm_tpu_wheel.sh 0.31.0
 #   ./build_vllm_tpu_wheel.sh 0.31.0rc1
+#   ./build_vllm_tpu_wheel.sh 0.0.0+g0123456789ab
 #
 # Requirements (checked up front):
 #   - Linux (vLLM forces a CPU build on macOS). No TPU needed.
@@ -64,16 +68,19 @@
 #     derives the manylinux tag from them and cannot tag a pure-Python
 #     wheel. The script stops with a clear error if there are none.
 #   Build dependencies go into a private temp venv, so the caller's packages
-#   (e.g. TPU jax on a TPU VM) are never touched.
+#   (e.g. TPU jax on a TPU VM) are never touched. cmake and ninja are among
+#   them, so the host needs neither.
 #
 # Building a wheel from the sdist later needs the same VLLM_TARGET_DEVICE=tpu
 # and VLLM_VERSION_OVERRIDE as below; otherwise vLLM builds its CUDA target.
 #
 # Environment:
 #   VLLM_REPO              vLLM git remote (default: upstream vllm-project/vllm).
-#   VLLM_REF_OVERRIDE      Dev only: build this vLLM branch, tag or full SHA
-#                          instead of vllm_lkg.version. Never set it for a
-#                          release; the result was not tested with this
+#   VLLM_REF_OVERRIDE      Build this vLLM branch, tag or full SHA instead of
+#                          vllm_lkg.version: for dev builds, and for the
+#                          wheel steps, which pass the vLLM commit the CI
+#                          image is built from. Never set it for a release;
+#                          the result was not tested with this
 #                          tpu-inference.
 #   OUTPUT_DIR             Output directory (default: <repo-root>/dist). Old
 #                          vllm_tpu-* files are removed; tpu_inference-* files
@@ -96,7 +103,8 @@ WHEEL_UTILS="${SCRIPT_DIR}/wheel_utils.py"
 # Provides get_vllm_commit_hash (the vLLM commit in .buildkite/vllm_lkg.version).
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/configs/pipeline_config.sh"
-# Provides die, is_valid_release_version and check_manylinux_tag.
+# Provides die, is_valid_release_version, is_test_wheel_version and
+# check_manylinux_tag.
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/../release/lib.sh"
 
@@ -129,15 +137,17 @@ METADATA_FILES=(
 usage() {
     echo "Usage: $0 <version>"
     echo ""
-    echo "  <version>   The tpu-inference version of this release. Used to"
+    echo "  <version>   The tpu-inference version of this release, or a test"
+    echo "              wheel version (0.0.0+g<commit>). Used to"
     echo "              pin tpu-inference==<version> and as vllm-tpu's own"
     echo "              version, e.g. 0.31.0rc1 -> both are 0.31.0rc1."
     echo ""
     echo "vLLM is built at the commit in .buildkite/vllm_lkg.version"
-    echo "(VLLM_REF_OVERRIDE=<ref> for dev builds only)."
+    echo "(VLLM_REF_OVERRIDE=<ref> for dev builds and the wheel steps; never a release)."
     echo ""
     echo "Examples: $0 0.31.0"
     echo "          $0 0.31.0rc1"
+    echo "          $0 0.0.0+g0123456789ab"
 }
 
 require_cmd() {
@@ -152,11 +162,15 @@ fi
 
 CORE_VERSION=$1
 [[ -n "${CORE_VERSION}" ]] || die "<version> must not be empty."
-# The release pipeline passes the version preflight settled; this catches a
-# mistyped one in a manual run before the long build.
-is_valid_release_version "${CORE_VERSION}" \
-    || die "'${CORE_VERSION}' is not a release version PyPI accepts" \
-           "(X.Y.Z, optionally followed by aN, bN, rcN, .postN or .devN)."
+# The release pipeline passes the version preflight settled, and the wheel
+# steps their test wheel version; this catches a mistyped one in a manual
+# run before the long build.
+if ! is_valid_release_version "${CORE_VERSION}" \
+    && ! is_test_wheel_version "${CORE_VERSION}"; then
+    die "'${CORE_VERSION}' is not a release version PyPI accepts" \
+        "(X.Y.Z, optionally followed by aN, bN, rcN, .postN or .devN)" \
+        "or a test wheel version (0.0.0+g<commit>)."
+fi
 WHEEL_VERSION="${CORE_VERSION}"
 
 # The vLLM ref CI tested (vllm_lkg.version), unless overridden.
@@ -319,6 +333,9 @@ echo "Installing build dependencies from ${BUILD_REQUIREMENTS_FILE}..."
 rm -f "${OUTPUT_DIR}"/vllm_tpu-*.whl "${OUTPUT_DIR}"/vllm_tpu-*.tar.gz
 
 echo "Building vllm-tpu sdist and wheel into ${OUTPUT_DIR}..."
+# vLLM's setup.py runs cmake and ninja by name, so the venv they were just
+# installed into comes first on PATH.
+PATH="${WORK_DIR}/venv/bin:${PATH}" \
 VLLM_TARGET_DEVICE=tpu \
 VLLM_VERSION_OVERRIDE="${WHEEL_VERSION}" \
 SETUPTOOLS_SCM_PRETEND_VERSION="${WHEEL_VERSION}" \
@@ -370,7 +387,7 @@ check_manylinux_tag "$FINAL_WHEEL"
 echo "Platform tag: $(wheel_platform_tag "$FINAL_WHEEL")" \
     "(at most manylinux_${WHEEL_MAX_MANYLINUX})"
 
-# The file name must carry exactly the release version; anything else means
+# The file name must carry exactly the given version; anything else means
 # VLLM_VERSION_OVERRIDE did not take effect.
 "$PY" "$WHEEL_UTILS" verify_built_wheel "$FINAL_WHEEL" "$WHEEL_VERSION" 2>/dev/null \
     || die "$(basename "$FINAL_WHEEL") does not carry version ${WHEEL_VERSION}."

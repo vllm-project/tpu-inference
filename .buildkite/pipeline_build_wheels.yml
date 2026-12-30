@@ -1,0 +1,100 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Test wheels: build the tpu-inference and vllm-tpu wheels (and the vllm-tpu
+# sdist) from this commit with the release's own scripts, check that the two
+# wheels resolve together, then install them into a new venv on a TPU and
+# serve from it. Both of those steps take the wheels from this build's
+# artifacts. bootstrap.sh uploads this file (scripts/wheel_steps.sh).
+#
+# A failed step fails the build. Where integration_promote.yml is uploaded, its
+# `wait` covers these steps too.
+#
+# The files stay artifacts of this build and go nowhere else: their version is
+# the test version of release/set_test_wheel_version.sh. vLLM is built at the
+# commit the CI image is built from (the VLLM_COMMIT_HASH meta-data).
+
+x-wheel-step: &wheel_step
+  # The agents the CI image is built on.
+  agents:
+    queue: cpu_64_core
+  timeout_in_minutes: 60
+  # The steps fetch from GitHub, PyPI and download.pytorch.org; one retry
+  # covers a failed fetch.
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
+
+steps:
+  - group: "Build Wheels"
+    key: "build_wheels"
+    steps:
+      - label: ":package: Build the tpu-inference wheel"
+        key: "build_tpu_inference_wheel"
+        <<: *wheel_step
+        commands:
+          # The version every wheel step reads (release_version), set once, as
+          # preflight.sh does in a release.
+          - bash .buildkite/release/set_test_wheel_version.sh
+          - bash .buildkite/scripts/build_tpu_inference_wheel.sh --skip-pypi-check
+
+      # After the first step, which sets the version this one reads.
+      - label: ":package: Build the vllm-tpu wheel"
+        key: "build_vllm_tpu_wheel"
+        depends_on: "build_tpu_inference_wheel"
+        <<: *wheel_step
+        commands:
+          # The vLLM the CI image is built from (bootstrap.sh).
+          - |
+            set -euo pipefail
+            VLLM_REF_OVERRIDE="$$(buildkite-agent meta-data get VLLM_COMMIT_HASH)"
+            export VLLM_REF_OVERRIDE
+            bash .buildkite/release/build_and_upload_vllm_tpu_wheel.sh
+
+      - label: ":mag: Check the artifact wheels resolve together"
+        key: "check_wheels"
+        depends_on: "build_vllm_tpu_wheel"
+        <<: *wheel_step
+        commands:
+          - bash .buildkite/release/check_wheels.sh --annotation-context test-wheels
+
+      # The wheels installed into a new venv on a TPU and served from it
+      # (release/smoke_test_wheels.sh), in the build's MODEL_IMPL_TYPE. The
+      # pod holds one v7x chip of the kube fleet and runs the tpu7x CI image,
+      # so the step waits for that image build too.
+      - label: ":rocket: Smoke test the artifact wheels on a TPU"
+        key: "smoke_test_wheels"
+        # 1 where runs_wheel_smoke_test says (scripts/wheel_steps.sh). An
+        # upload of this file on its own leaves the step out: it needs the
+        # image build.
+        if: '"${RUN_WHEEL_SMOKE_TEST:-0}" == "1"'
+        depends_on:
+          - "check_wheels"
+          - "build_docker_tpu7x"
+        agents:
+          queue: "kube"
+        # Covers the wait for a TPU as well as the run. TPU_MAX_RUNTIME_SECONDS
+        # below bounds the run itself, and has to stay under this.
+        timeout_in_minutes: 120
+        env:
+          SHAPE: "tpu7x-standard-1t/1x1x1"
+          TPU_VERSION: "tpu7x"
+          TPU_MAX_RUNTIME_SECONDS: "3600"
+          ARTIFACTS_DIR: "wheel_smoke_artifacts"
+        plugins:
+          - kubernetes:
+              podTemplate: tpu-launcher
+        commands:
+          - .buildkite/kubernetes/run.sh bash /workspace/tpu_inference/.buildkite/release/smoke_test_wheels.sh
