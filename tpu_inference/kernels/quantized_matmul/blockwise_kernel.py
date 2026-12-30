@@ -72,8 +72,26 @@ def quantized_matmul_kernel(
     out_block_size = tuned_value.out_block_size
     in_block_size = tuned_value.in_block_size
     n_lane_multiplier = tuned_value.n_lane_multiplier
-    # The num_blocks should become 1 in case of channelwise.
-    block_size = tuned_value.in_block_size if block_size == orig_n_in else block_size
+    if block_size <= 0 or in_block_size <= 0:
+        raise ValueError(
+            f"{block_size=} and {in_block_size=} must be positive."
+        )
+    # Channelwise quantization fits in a single scale block when
+    # orig_n_in <= in_block_size.
+    if block_size == orig_n_in and orig_n_in <= in_block_size:
+        block_size = in_block_size
+    if in_block_size % block_size != 0:
+        raise ValueError(
+            f"{in_block_size=} must be a positive multiple of {block_size=}."
+        )
+    expected_w_scale_blocks = next_multiple(orig_n_in, block_size) // block_size
+    expected_w_scale_shape = (expected_w_scale_blocks, 1, orig_n_out)
+    if w_scale.shape != expected_w_scale_shape:
+        raise ValueError(
+            f"Expected w_scale.shape == {expected_w_scale_shape} "
+            f"for {orig_n_in=}, {orig_n_out=}, and {block_size=}, "
+            f"got {w_scale.shape=}."
+        )
 
     # Pad the inputs to be multiple of block size.
     padded_n_batch = next_multiple(orig_n_batch, batch_block_size)
@@ -128,6 +146,9 @@ def quantized_matmul_kernel(
     )
 
     steps_k = in_block_size // block_size
+    if w_scale.shape[0] < n_in * steps_k:
+        w_scale = jnp.pad(
+            w_scale, ((0, n_in * steps_k - w_scale.shape[0]), (0, 0), (0, 0)))
     # n_lane_multiplier > 1 could improve perf by reducing loop overhead and increasing instruction-level parallelism,
     # allowing the compiler to overlap output fusion and packing overhead with MXU computation
     # TODO: use pltpu.get_tpu_info().mxu_column_size when JAX version is newer
@@ -137,7 +158,7 @@ def quantized_matmul_kernel(
     def kernel(lhs_ref, rhs_ref, w_scales_ref, out_ref, acc_scratch):
         pid_k = pl.program_id(2)
         is_first_step = pid_k == 0
-        is_last_step = pid_k == (orig_n_in // in_block_size - 1)
+        is_last_step = pid_k == (n_in - 1)
 
         def accum(is_first_step, is_last_step):
             accumulators = [None] * steps_n
