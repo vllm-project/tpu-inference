@@ -536,3 +536,42 @@ class TestPrecompileSpecDecodeDPSharding:
             ShardingAxisName.ATTN_DATA, None)
         assert spec_token_ids.sharding.spec == PartitionSpec(
             ShardingAxisName.ATTN_DATA)
+
+
+class TestMaxMmPrecompileTokens:
+
+    def test_get_max_mm_precompile_tokens_opt_in(self, monkeypatch):
+        manager = CompilationManager.__new__(CompilationManager)
+        manager.runner = SimpleNamespace(vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(
+                vision_config=SimpleNamespace(default_output_length=256)))))
+
+        # Default (unset / 0): uncapped (full precompile across all buckets).
+        monkeypatch.delenv("MAX_MM_PRECOMPILE_TOKENS", raising=False)
+        assert CompilationManager._get_max_mm_precompile_tokens(
+            manager) is None
+
+        # Opt-in via MAX_MM_PRECOMPILE_TOKENS: floors at vision token budget.
+        monkeypatch.setenv("MAX_MM_PRECOMPILE_TOKENS", "1024")
+        assert CompilationManager._get_max_mm_precompile_tokens(
+            manager) == 1024
+
+        monkeypatch.setenv("MAX_MM_PRECOMPILE_TOKENS", "128")
+        assert CompilationManager._get_max_mm_precompile_tokens(manager) == 256
+
+        # Gemma 4 default_output_length=280 snaps up to covering 512 bucket.
+        manager.runner = SimpleNamespace(
+            num_tokens_paddings=[16, 32, 64, 128, 256, 512, 1024, 2048],
+            vllm_config=SimpleNamespace(model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(vision_config=SimpleNamespace(
+                    default_output_length=280)))))
+        monkeypatch.setenv("MAX_MM_PRECOMPILE_TOKENS", "64")
+        assert CompilationManager._get_max_mm_precompile_tokens(manager) == 512
+
+        # Gemma 3 stores mm_tokens_per_image at top-level hf_config.
+        manager.runner = SimpleNamespace(
+            num_tokens_paddings=[16, 32, 64, 128, 256, 512],
+            vllm_config=SimpleNamespace(model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(mm_tokens_per_image=256))))
+        monkeypatch.setenv("MAX_MM_PRECOMPILE_TOKENS", "64")
+        assert CompilationManager._get_max_mm_precompile_tokens(manager) == 256

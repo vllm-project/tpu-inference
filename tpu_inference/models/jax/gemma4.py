@@ -989,7 +989,9 @@ class Gemma4Model(JaxModule):
             layer_idx = i + self.start_layer
             layer_name = f"layer.{layer_idx}"
             if isinstance(attention_metadata, dict):
-                layer_attn_metadata = attention_metadata[layer_name]
+                attn_meta_key = (layer.self_attn.kv_sharing_target_layer_name
+                                 or layer_name)
+                layer_attn_metadata = attention_metadata[attn_meta_key]
             else:
                 layer_attn_metadata = attention_metadata
 
