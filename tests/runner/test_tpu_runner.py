@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 from vllm.config import (CacheConfig, ModelConfig, ParallelConfig,
                          SchedulerConfig, SpeculativeConfig, VllmConfig)
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import BaseDummyOptions, MultiModalConfig
 from vllm.distributed.aux_output_connector.connector import \
     AuxOutputConnectorMetadata
 
@@ -1731,30 +1731,39 @@ class TestTPUJaxRunnerDisableMM:
         )
 
     @pytest.mark.parametrize(
-        "limit_per_prompt, still_mm_after_loading_model",
+        "limit_per_prompt, language_model_only, still_mm_after_loading_model",
         [
             ({
                 "image": BaseDummyOptions(count=0),
                 "video": BaseDummyOptions(count=0)
-            }, False),
+            }, False, False),
             ({
                 "video": BaseDummyOptions(count=0)
-            }, False),
+            }, False, False),
             ({
                 "image": BaseDummyOptions(count=0),
                 "video": BaseDummyOptions(count=1)
-            }, True),
+            }, False, True),
             (
                 {
                     # Empty limit means no limit, which should not disable MM.
                 },
-                True)
+                False,
+                True),
+            (
+                {
+                    # --language-model-only: vLLM does not build the encoder.
+                },
+                True,
+                False),
         ])
     def test_multimodal_model_loading_with_limits(
-            self, limit_per_prompt, still_mm_after_loading_model):
+            self, limit_per_prompt, language_model_only,
+            still_mm_after_loading_model):
         """Test that "--limit-mm-per-prompt" config can disable multi-modality for a multi-modal model.
 
         If an user *explicitly* sets the limit for all modalities to 0, then we can safely disable multi-modality even if the model itself claims to be multimodal.
+        "--language-model-only" disables it too: the encoder is not built then.
         """
         with patch('jax.devices', return_value=self.mock_devices), \
              patch('jax.make_mesh', return_value=self.mock_mesh), \
@@ -1768,8 +1777,10 @@ class TestTPUJaxRunnerDisableMM:
                                        trust_remote_code=False,
                                        seed=0,
                                        dtype='bfloat16')
-            model_config.multimodal_config = MagicMock()
+            # spec: fails if vLLM's MultiModalConfig drops a field read here.
+            model_config.multimodal_config = MagicMock(spec=MultiModalConfig)
             model_config.multimodal_config.limit_per_prompt = limit_per_prompt
+            model_config.multimodal_config.language_model_only = language_model_only
 
             cache_config = CacheConfig(
                 block_size=16,
