@@ -24,7 +24,8 @@ import numpy as np
 import pytest
 
 from tpu_inference.layers.jax.sample.rejection_sampler import (
-    PLACEHOLDER_TOKEN_ID, RejectionSampler, _compute_probs)
+    PLACEHOLDER_TOKEN_ID, RejectionSampler, _can_use_candidate_rejection,
+    _candidate_random_rejection_sample, _compute_probs)
 from tpu_inference.layers.jax.sample.sampling_metadata import \
     TPUSupportedSamplingMetadata
 
@@ -1743,3 +1744,188 @@ class TestComputeProbsStaticFilterFlags:
         np.testing.assert_array_equal(
             fn(logits, num_draft_tokens, metadata(*needs)),
             fn(logits, num_draft_tokens, metadata()))
+
+
+class TestCandidateRandomRejectionSampler:
+    """Tests for the O(T * C) candidate-space random rejection fastpath."""
+
+    def test_can_use_candidate_rejection_handles_padded_rows(self):
+        num_draft = jnp.array([3, 2, 0, 0], dtype=jnp.int32)
+        padded_meta = TPUSupportedSamplingMetadata(
+            temperature=jnp.array([0.8, 1.0, 1.0, 1.0], dtype=jnp.float32),
+            top_k=jnp.array([20, 64, 0, 0], dtype=jnp.int32),
+            top_p=jnp.array([0.95, 1.0, 1.0, 1.0], dtype=jnp.float32),
+            do_sampling=True,
+            needs_top_k=True,
+            needs_top_p=True,
+        )
+        assert bool(_can_use_candidate_rejection(None, num_draft, padded_meta))
+
+        # Active row with top_k > 64 or top_k <= 0 must fall back.
+        for bad_k in ([20, 65, 0, 0], [20, 0, 0, 0], [-1, 20, 0, 0]):
+            bad_meta = TPUSupportedSamplingMetadata(
+                temperature=padded_meta.temperature,
+                top_k=jnp.array(bad_k, dtype=jnp.int32),
+                top_p=padded_meta.top_p,
+                do_sampling=True,
+                needs_top_k=True,
+                needs_top_p=True,
+            )
+            assert not bool(
+                _can_use_candidate_rejection(None, num_draft, bad_meta))
+
+        # Explicit draft_probs must fall back.
+        dummy_probs = jnp.ones((5, 16), dtype=jnp.float32)
+        assert not bool(
+            _can_use_candidate_rejection(dummy_probs, num_draft, padded_meta))
+
+    def test_candidate_fastpath_prefilter_parity_and_support(
+            self, rejection_sampler):
+        """With vocab_size=4096 (prefilter path) and padded request slots,
+        candidate rejection matches `_compute_probs` support and acceptance."""
+        vocab_size = 4096
+        num_draft = jnp.array([3, 2, 1, 0], dtype=jnp.int32)
+        total_tokens = 8  # 6 active + 2 trailing padded slots
+        key = jax.random.PRNGKey(42)
+        logits = jax.random.normal(key, (total_tokens, vocab_size)) * 2.5
+        meta = TPUSupportedSamplingMetadata(
+            temperature=jnp.array([0.7, 1.0, 1.3, 1.0], dtype=jnp.float32),
+            top_k=jnp.array([1, 16, 64, 0], dtype=jnp.int32),
+            top_p=jnp.array([1.0, 0.85, 0.95, 1.0], dtype=jnp.float32),
+            do_sampling=True,
+            needs_top_k=True,
+            needs_top_p=True,
+        )
+        ref_probs = np.asarray(_compute_probs(logits, num_draft, meta))
+
+        # Put draft token on the argmax for seq 0 (top_k=1 -> prob 1.0, always
+        # accepted) and on a zero-probability token for seq 1 (always rejected).
+        argmax_ids = np.argmax(ref_probs, axis=-1)
+        argmin_ids = np.argmin(ref_probs, axis=-1)
+        draft = np.array([
+            argmax_ids[0], argmax_ids[1], argmax_ids[2], argmin_ids[3],
+            argmax_ids[4], argmax_ids[5], -1, -1
+        ],
+                         dtype=np.int32)
+        bonus = jnp.array([11, 22, 33, 44], dtype=jnp.int32)
+
+        out, incomplete = _candidate_random_rejection_sample(
+            jnp.array(draft),
+            num_draft,
+            logits,
+            bonus,
+            meta,
+            jax.random.PRNGKey(7),
+        )
+        assert not bool(incomplete)
+
+        out_full = rejection_sampler(
+            draft_token_ids=jnp.array(draft),
+            num_draft_tokens=num_draft,
+            draft_probs=None,
+            target_logits=logits,
+            bonus_token_ids=bonus,
+            sampling_metadata=meta,
+            key=jax.random.PRNGKey(7),
+        )
+        parsed = rejection_sampler.parse_output(
+            out_full,
+            vocab_size=vocab_size,
+            num_draft_tokens_cpu=np.asarray(num_draft),
+            batch_size=4,
+            padded_tokens_length=total_tokens,
+        )
+        # Seq 0 (top_k=1, matching argmax): all 3 accepted + bonus 11.
+        assert parsed[0] == [
+            int(argmax_ids[0]),
+            int(argmax_ids[1]),
+            int(argmax_ids[2]), 11
+        ]
+        # Seq 1 (draft[3] has prob 0): rejected at pos 0, recovered token must
+        # have positive mass under `_compute_probs` and != draft[3].
+        assert len(parsed[1]) == 1
+        rec_tok = parsed[1][0]
+        assert rec_tok != int(draft[3])
+        assert ref_probs[3, rec_tok] > 0.0
+        # Seq 3 (num_draft=0 padded): receives bonus 44.
+        assert parsed[3] == [44]
+
+    def test_candidate_tie_overflow_falls_back_to_full_vocab(
+            self, rejection_sampler):
+        """When >128 tokens tie at the top-k cutoff, `incomplete` is True and
+        `RejectionSampler` transparently falls back to full-vocab sampling."""
+        vocab_size = 256
+        num_draft = jnp.array([2], dtype=jnp.int32)
+        # All 256 tokens tie -> 128th candidate equals k-th value -> overflow.
+        logits = jnp.zeros((2, vocab_size), dtype=jnp.float32)
+        draft = jnp.array([0, 1], dtype=jnp.int32)
+        bonus = jnp.array([5], dtype=jnp.int32)
+        meta = TPUSupportedSamplingMetadata(
+            temperature=jnp.array([1.0], dtype=jnp.float32),
+            top_k=jnp.array([10], dtype=jnp.int32),
+            top_p=jnp.array([1.0], dtype=jnp.float32),
+            do_sampling=True,
+            needs_top_k=True,
+            needs_top_p=False,
+        )
+        _, incomplete = _candidate_random_rejection_sample(
+            draft, num_draft, logits, bonus, meta, jax.random.PRNGKey(0))
+        assert bool(incomplete)
+
+        # End-to-end call must succeed via full-vocab fallback and sample valid
+        # tokens from the uniform tied distribution (including ids >= 128).
+        recovered_ids = set()
+        for seed in range(32):
+            out = rejection_sampler(
+                draft_token_ids=draft,
+                num_draft_tokens=num_draft,
+                draft_probs=None,
+                target_logits=logits,
+                bonus_token_ids=bonus,
+                sampling_metadata=meta,
+                key=jax.random.PRNGKey(seed),
+            )
+            parsed = rejection_sampler.parse_output(
+                out,
+                vocab_size=vocab_size,
+                num_draft_tokens_cpu=np.asarray(num_draft),
+                batch_size=1,
+                padded_tokens_length=2,
+            )
+            assert len(parsed[0]) >= 1
+            for tok in parsed[0]:
+                assert 0 <= tok < vocab_size
+            recovered_ids.add(parsed[0][0])
+        assert any(tok >= 128 for tok in recovered_ids)
+
+    def test_candidate_padded_negative_draft_never_accepted(
+            self, rejection_sampler):
+        """Padded (-1) draft slots stay rejected on the candidate fastpath."""
+        vocab_size = 4096
+        num_draft = jnp.array([2], dtype=jnp.int32)
+        draft = jnp.array([-1, -1], dtype=jnp.int32)
+        bonus = jnp.array([7], dtype=jnp.int32)
+        logits = jnp.full((2, vocab_size), -50.0, dtype=jnp.float32)
+        logits = logits.at[0, vocab_size - 1].set(50.0)
+        logits = logits.at[1, 5].set(50.0)
+        meta = TPUSupportedSamplingMetadata(
+            temperature=jnp.array([1.0], dtype=jnp.float32),
+            top_k=jnp.array([10], dtype=jnp.int32),
+            top_p=jnp.array([0.95], dtype=jnp.float32),
+            do_sampling=True,
+            needs_top_k=True,
+            needs_top_p=True,
+        )
+        out = rejection_sampler(
+            draft_token_ids=draft,
+            num_draft_tokens=num_draft,
+            draft_probs=None,
+            target_logits=logits,
+            bonus_token_ids=bonus,
+            sampling_metadata=meta,
+            key=jax.random.PRNGKey(0),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(out),
+            [vocab_size - 1, PLACEHOLDER_TOKEN_ID, PLACEHOLDER_TOKEN_ID],
+        )
