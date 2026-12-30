@@ -932,3 +932,46 @@ def test_prompt_targets_do_not_cross_a_chunk_boundary():
     assert targets[4:6].tolist() == [91, 92]
     # Rows no request claims stay 0 and are never read back.
     assert targets[6:].tolist() == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "batch_size,vocab_size,max_logprobs",
+    [
+        (8, 4096, 5),
+        (256, 4096, 5),  # exercises mb=128 microbatching
+        (16, 4100, 10),  # non-128-aligned vocab exercises padding + clamp
+        (8, 4096, 0),
+    ])
+def test_compute_and_gather_logprobs_fused_contig_parity(
+        batch_size, vocab_size, max_logprobs):
+    """Fused logsumexp + contiguous-128 chunked top-k matches log_softmax + gather_logprobs."""
+    from tpu_inference.layers.jax.sample.sampling import (
+        compute_and_gather_logprobs, compute_logprobs, gather_logprobs)
+
+    rng = np.random.default_rng(123)
+    logits_np = rng.standard_normal(
+        (batch_size, vocab_size)).astype(np.float32) * 3.0
+    logits_np[0, 5:] = -np.inf  # sparse processed_logprobs row
+    toks_np = rng.integers(0, vocab_size, size=(batch_size, ), dtype=np.int32)
+    toks_np[0] = 2
+
+    mesh = Mesh(np.array(jax.devices()[:1]).reshape((1, )), ("data", ))
+    logits = jnp.asarray(logits_np)
+    toks = jnp.asarray(toks_np)
+
+    ref_lp = compute_logprobs(logits)
+    ref = gather_logprobs(ref_lp, toks, max_logprobs)
+    with jax.set_mesh(mesh):
+        got = compute_and_gather_logprobs(logits,
+                                          toks,
+                                          max_logprobs=max_logprobs)
+
+    got_ids = np.asarray(got.logprob_token_ids)
+    assert np.all((got_ids >= 0) & (got_ids < vocab_size))
+    np.testing.assert_array_equal(got_ids[:, 0], toks_np)
+    np.testing.assert_allclose(np.asarray(got.logprobs),
+                               np.asarray(ref.logprobs),
+                               atol=2e-4,
+                               rtol=1e-4)
+    np.testing.assert_array_equal(np.asarray(got.selected_token_ranks),
+                                  np.asarray(ref.selected_token_ranks))
