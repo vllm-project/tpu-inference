@@ -77,13 +77,13 @@ class RejectionSampler:
             output_token_ids: A tensor containing the final output token IDs.
         """
         return self.forward(
-            draft_token_ids=draft_token_ids,
-            num_draft_tokens=num_draft_tokens,
-            draft_probs=draft_probs,
-            target_logits=target_logits,
-            bonus_token_ids=bonus_token_ids,
-            sampling_metadata=sampling_metadata,
-            key=key,
+            draft_token_ids,
+            num_draft_tokens,
+            draft_probs,
+            target_logits,
+            bonus_token_ids,
+            sampling_metadata,
+            key,
         )
 
     @jax.jit(static_argnums=(0, ))
