@@ -57,13 +57,17 @@ class NgramProposer:
         else:
             self.num_numba_thread_available = 1
 
-        # Trigger Numba JIT compilation for N-gram proposer.
-        # This usually takes less than 1 second.
-        self.propose(
+        # Trigger Numba JIT compilation for N-gram proposer, so that the first
+        # request does not pay for it. The kernel only runs for requests that
+        # need a proposal, so warm it up with one. The dtypes match the
+        # runner's buffers, which makes this compile the specialization that
+        # real batches use.
+        self.batch_propose(
+            1,
+            [0],
+            np.ones(1, dtype=np.int32),
+            np.zeros((1, 1), dtype=np.int32),
             self.k,
-            [[]] * 1024,
-            np.zeros(1024, dtype=np.int32),
-            np.zeros((1024, self.max_model_len), dtype=np.int32),
         )
 
     def batch_propose(
