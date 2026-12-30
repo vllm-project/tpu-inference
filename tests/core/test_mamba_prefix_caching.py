@@ -20,7 +20,7 @@ import pytest
 
 from tpu_inference.core.mamba_prefix_caching import (
     mamba_manager_params, mamba_prefix_caching_enabled,
-    set_mamba_prefix_caching)
+    set_mamba_prefix_caching, validate_mamba_prefix_caching_config)
 
 
 @dataclasses.dataclass
@@ -124,3 +124,37 @@ def test_manager_params(enabled):
     assert legacy == {"mamba_cache_mode": "align" if enabled else "none"}
     current = mamba_manager_params(SimpleNamespace(Params=Params), enabled)
     assert current == {"enable_prefix_caching": enabled}
+
+
+def test_validate_rejects_align_split_brain():
+    """Prefix caching on a hybrid model without is_hybrid or mamba_block_size
+    would make worker and EngineCore checks disagree."""
+    cache_config = _CacheConfig(enable_prefix_caching=True,
+                                mamba_block_size=None)
+    with pytest.raises(ValueError, match="model_config.is_hybrid"):
+        validate_mamba_prefix_caching_config(cache_config,
+                                             _model_config(False))
+
+    # A bool mamba_block_size is not a valid int block size either.
+    bool_cache_config = _CacheConfig(enable_prefix_caching=True,
+                                     mamba_block_size=True)
+    with pytest.raises(ValueError, match="model_config.is_hybrid"):
+        validate_mamba_prefix_caching_config(bool_cache_config,
+                                             _model_config(False))
+
+
+@pytest.mark.parametrize("cache_config, model_config", [
+    (_CacheConfig(enable_prefix_caching=True,
+                  mamba_block_size=None), _model_config(True)),
+    (_CacheConfig(enable_prefix_caching=True,
+                  mamba_block_size=256), _model_config(False)),
+    (_CacheConfig(enable_prefix_caching=False,
+                  mamba_block_size=None), _model_config(False)),
+    (_LegacyCacheConfig(enable_prefix_caching=True,
+                        mamba_cache_mode="align"), _model_config(False)),
+    (_LegacyCacheConfig(enable_prefix_caching=True,
+                        mamba_cache_mode="none"), _model_config(False)),
+    (None, _model_config(False)),
+])
+def test_validate_accepts_consistent_configs(cache_config, model_config):
+    validate_mamba_prefix_caching_config(cache_config, model_config)
