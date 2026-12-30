@@ -81,6 +81,7 @@ nav:
     - 'JAX Model Development': developers_guide/jax_model_development.md
     - 'Torchax Model Development': developers_guide/torchax_model_development.md
     - 'Profiling' : developers_guide/profiling.md
+    - 'Encoder ALiBi Flash Attention': developers_guide/encoder_alibi_kernel.md
 
 plugins:
   - search
