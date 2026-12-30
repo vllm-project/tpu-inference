@@ -696,8 +696,10 @@ class Sharding:
         """Return the overrides from the vLLM config for the given sharding phase."""
         overrides = {}
         try:
-            overrides = self.vllm_config.additional_config["sharding"][
-                "logical_rules"]["all"]
+            # Copy so that the phase-specific update below does not modify
+            # the user's "all" rules, which are shared by both phases.
+            overrides = dict(self.vllm_config.additional_config["sharding"]
+                             ["logical_rules"]["all"])
         except KeyError:
             pass
 
