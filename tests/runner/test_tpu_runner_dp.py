@@ -693,6 +693,69 @@ class TestTPUJaxRunnerDPInputsLightweight:
     @patch('tpu_inference.runner.tpu_runner.device_array',
            side_effect=lambda mesh, tensors, **kwargs: tensors)
     @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
+    def test_prepare_inputs_dp_passes_global_token_total(
+            self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
+            mock_named_sharding, mock_device_put):
+        """LoRA padding and batch stats get the total over all DP ranks.
+
+        The per-rank loop in _prepare_inputs must not overwrite the global
+        token count; otherwise these consumers see only the last rank's count.
+        """
+
+        def mock_get_padded_token_len(paddings_list, val):
+            if val <= 1:
+                return 4
+            elif val <= 3:
+                return 8
+            else:
+                return 16
+
+        mock_runner_utils.get_padded_token_len.side_effect = mock_get_padded_token_len
+
+        # Rank 0 gets 2 tokens, rank 1 gets 3: the global total (5) differs
+        # from the last rank's count (3).
+        num_scheduled_tokens = {"req1": 2, "req2": 3}
+        assigned_dp_ranks = {"req1": 0, "req2": 1}
+
+        self.runner.input_batch.num_reqs = 2
+        self.runner.input_batch.req_ids = ["req1", "req2"]
+        self.runner.input_batch.num_computed_tokens_cpu = np.array([5, 6])
+        self.runner.input_batch.token_ids_cpu = np.zeros((8, 64),
+                                                         dtype=np.int32)
+
+        scheduler_output = self._create_mock_scheduler_output(
+            num_scheduled_tokens, assigned_dp_ranks)
+
+        self.runner.uses_mrope = False
+        self.runner.phase_based_profiler = MagicMock()
+        self.runner.lora_config = MagicMock()
+        self.runner.mesh = MagicMock()
+        self.runner.mm_manager = MagicMock()
+        self.runner.speculative_decoding_manager = MagicMock()
+        self.runner.lora_utils = MagicMock()
+
+        result = self.runner._prepare_inputs(scheduler_output)
+        input_ids = result[0]
+        padded_total = len(input_ids)
+        assert padded_total == 16
+
+        self.runner.lora_utils.set_active_loras.assert_called_once()
+        lora_args = self.runner.lora_utils.set_active_loras.call_args.args
+        num_tokens_per_req, total_tokens, padded_total_tokens = lora_args
+        np.testing.assert_array_equal(num_tokens_per_req, [2, 3])
+        assert total_tokens == 5
+        assert padded_total_tokens == padded_total
+
+        stats_args = mock_runner_utils.get_batch_composition_stats.call_args.args
+        assert stats_args[2] == 5  # total_num_scheduled_tokens
+        assert stats_args[4] == padded_total
+
+    @patch('jax.device_put', side_effect=lambda x, y: x)
+    @patch('tpu_inference.runner.tpu_runner.NamedSharding')
+    @patch('tpu_inference.runner.tpu_runner.runner_utils')
+    @patch('tpu_inference.runner.tpu_runner.device_array',
+           side_effect=lambda mesh, tensors, **kwargs: tensors)
+    @patch('tpu_inference.runner.tpu_runner.TPUSupportedSamplingMetadata')
     def test_prepare_inputs_dp_verify_content_empty_rank(
             self, mock_sampling_metadata, mock_device_array, mock_runner_utils,
             mock_named_sharding, mock_device_put):
