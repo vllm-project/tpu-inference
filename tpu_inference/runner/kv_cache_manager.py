@@ -2158,7 +2158,7 @@ class KVCacheManager:
             prompt_token_ids=request.prompt_token_ids,
             output_token_ids=[request.all_token_ids[-1]],
             sampling_params=request.sampling_params,
-            block_ids=tuple(block_ids),
+            packed_block_ids=tuple(block_ids),
             num_computed_tokens=request.num_computed_tokens,
             prefill_token_ids=request.prefill_token_ids,
             lora_request=request.lora_request,

@@ -196,7 +196,7 @@ class TestKVCacheManager:
             prefill_token_ids=list(range(prompt_len)),
             output_token_ids=[],
             sampling_params=mock_sampling_params,
-            block_ids=tuple([prefill_block_ids]),
+            packed_block_ids=tuple([prefill_block_ids]),
             num_computed_tokens=0,
             lora_request=None,
             mm_features=[],

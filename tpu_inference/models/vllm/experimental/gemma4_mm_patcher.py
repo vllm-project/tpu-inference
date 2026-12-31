@@ -106,9 +106,6 @@ def _ple_forward(
                 self.config.text_config.hidden_size_per_layer_input,
             )
 
-    # [upstream forward, verbatim]
-    self._clear_mm_prefix_for_full_attn_layers()
-
     hidden_states = self.language_model.model(
         input_ids,
         positions,
