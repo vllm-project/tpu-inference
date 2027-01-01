@@ -1919,18 +1919,11 @@ class TPUOffloadConnectorWorker:
             )
             return None
 
-        # Verify if blocks_to_save is a contiguous subarray of full_block_ids
-        first_src_block = blocks_to_save[0]
-        last_src_block = blocks_to_save[-1]
-        try:
-            first_block_idx_in_full = full_block_ids.index(first_src_block)
-            last_block_idx_in_full = full_block_ids.index(last_src_block)
-            if not (last_block_idx_in_full - first_block_idx_in_full + 1
-                    == len(blocks_to_save)):
-                raise ValueError(
-                    f"Request({req_id}): blocks_to_save {blocks_to_save} does not exist in full_block_ids {full_block_ids}"
-                )
-        except Exception:
+        # blocks_to_save need not be contiguous: the scheduler skips blocks
+        # whose hashes are already in the CPU cache (see
+        # LRUCacheManager.allocate_for_save), and the gather takes any list
+        # of block ids. Only check that every block belongs to the request.
+        if not set(blocks_to_save).issubset(full_block_ids):
             raise ValueError(
                 f"Request({req_id}): blocks_to_save {blocks_to_save} contains blocks not present in local_block_ids {full_block_ids}"
             )
@@ -1991,8 +1984,8 @@ class TPUOffloadConnectorWorker:
         """
         Implements Stage 1 of the Batched Save pipeline:
         Validates all requests in the batch using the standard _prepare_save_plan
-        logic (ensuring per-request block contiguity), and gathers all data into
-        a single contiguous unified HBM staging buffer.
+        logic (every block to save must belong to its request), and gathers all
+        data into a single contiguous unified HBM staging buffer.
 
         Returns:
             A tuple containing:
