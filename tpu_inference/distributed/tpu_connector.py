@@ -177,7 +177,17 @@ class TPUConnector(KVConnectorBase_V1):
         scheduler_output: SchedulerOutput,
     ) -> TPUConnectorMetadata:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.build_connector_meta()
+        meta = self.connector_scheduler.build_connector_meta()
+        if any(load_meta.remote_block_ids is None
+               for load_meta in meta.reqs_to_load.values()):
+            # For these requests the worker writes the KV it pulled into their
+            # blocks in start_load_kv(), and the requests run in this step.
+            # The runner calls start_load_kv() after the forward unless the
+            # step has synchronous loads, so the forward would read the blocks
+            # before the KV is written. (vLLM's Mooncake and HiSparse
+            # connectors set this flag here for the same reason.)
+            scheduler_output.has_sync_kv_loads = True
+        return meta
 
     def request_finished(
         self,
@@ -710,8 +720,10 @@ class TPUConnectorWorker:
 
     def process_send_load(self, metadata: TPUConnectorMetadata):
         """
-        This is called in runner before calling model forward,
-        whenever the scheduler_output.total_num_scheduled_tokens is empty or not.
+        This is called in start_load_kv() in every step, whether or not
+        scheduler_output.total_num_scheduled_tokens is 0. It runs before the
+        model forward in steps that insert pulled KV (build_connector_meta()
+        sets has_sync_kv_loads), and after it otherwise.
         """
         reqs = metadata.reqs_to_send
         if reqs:
