@@ -1335,6 +1335,11 @@ class DPScheduler(SchedulerInterface):
         pending_structured_output_tokens = any(
             getattr(o, "pending_structured_output_tokens", False)
             for o in rank_outputs)
+        # The worker starts the step's KV loads before the forward only if
+        # this is set; otherwise synchronous loads (e.g. KV offload hits)
+        # land after the forward that reads them.
+        has_sync_kv_loads = any(
+            getattr(o, "has_sync_kv_loads", False) for o in rank_outputs)
 
         return DPSchedulerOutput(
             scheduled_new_reqs=all_new_reqs,
@@ -1353,6 +1358,7 @@ class DPScheduler(SchedulerInterface):
             aux_output_connector_metadata=combined_aux_output_metadata,
             has_structured_output_requests=has_structured_output_requests,
             pending_structured_output_tokens=pending_structured_output_tokens,
+            has_sync_kv_loads=has_sync_kv_loads,
         )
 
     @staticmethod
