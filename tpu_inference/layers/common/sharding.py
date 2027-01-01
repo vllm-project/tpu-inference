@@ -340,10 +340,20 @@ class ShardingConfigManager:
             # When num_kv_heads * 2 / packing < TP, tensor parallelism would
             # duplicate KV heads across devices, wasting kv cache memory.
             # Use attention DP instead to reduce per-device num_kv_heads and
-            # eliminate this waste.
+            # eliminate this waste. When expert_parallelism > 1, use a floor of
+            # min(2, num_kv_heads). This only changes configs where
+            # 2 * num_kv_heads / packing < 2 (packing >= 4, e.g. an FP8 KV
+            # cache or head_dim 64). Without the floor, num_kv_heads=2 models
+            # with an FP8 KV cache collapse expert_parallelism to 1 and
+            # replicate all non-MoE weights; with it they get the same layout
+            # as a bf16 KV cache, at the cost of padding half of each packed
+            # KV row.
 
             if envs.USE_BATCHED_RPA_KERNEL and envs.USE_BATCHED_RPA_SEQ_ON_LANE:
                 num_kv_heads_per_device_in_kv_cache = max(1, num_kv_heads * 2)
+            elif expert_parallelism > 1:
+                num_kv_heads_per_device_in_kv_cache = max(
+                    1, min(2, num_kv_heads), (num_kv_heads * 2) / packing)
             else:
                 num_kv_heads_per_device_in_kv_cache = max(
                     1, (num_kv_heads * 2) / packing)
