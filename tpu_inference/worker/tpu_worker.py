@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import jax
 import jaxlib
+import numpy as np
+from jax.experimental import multihost_utils
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer import (ensure_kv_transfer_initialized,
                                           has_kv_transfer_group)
@@ -34,6 +36,22 @@ from tpu_inference.offload.metrics import TPUKVCacheStatsLogger
 from tpu_inference.runner.tpu_runner import TPUModelRunner
 
 logger = init_logger(__name__)
+
+_MIB = 1024 * 1024
+
+
+def _min_sync_hbm_bytes(local_bytes: int) -> int:
+    """Min-reduces an HBM budget across JAX processes (in MiB for int32 safety)."""
+    if jax.process_count() <= 1:
+        return local_bytes
+    local_mib = local_bytes // _MIB
+    gathered = multihost_utils.process_allgather(np.int32(local_mib))
+    min_mib = int(np.min(gathered))
+    if min_mib != local_mib:
+        logger.info(
+            "Cross-host KV-budget min-sync across %d hosts: %d -> %d MiB",
+            jax.process_count(), local_mib, min_mib)
+    return min_mib * _MIB
 
 
 def _chips_per_process_bounds(num_chips: int) -> str:
@@ -593,12 +611,31 @@ class TPUWorker(WorkerBase):
                     f"{total_hbm_used_gb=}GiB | "
                     f"{total_hbm_avail_gb=}GiB")
 
-        if total_hbm_avail <= 0:
-            raise ValueError(f"{total_hbm_used_gb=}GiB exceeds "
-                             f"{total_hbm_limit_cap_gb=}GiB by "
-                             f"{-total_hbm_avail_gb}GiB. Please consider "
-                             f"increasing --gpu-memory-utilization from "
+        # Every host must allocate the same number of KV-cache blocks: the
+        # count is part of the compiled model's input shapes. Under plain SPMD
+        # each host's EngineCore sees only its own worker, so min-reduce the
+        # budget here (with PP, EngineCore reconciles it across stages). Sync
+        # before the checks below so that every host joins the collective.
+        local_hbm_avail = total_hbm_avail
+        if self.parallel_config.pipeline_parallel_size == 1:
+            total_hbm_avail = _min_sync_hbm_bytes(total_hbm_avail)
+
+        if local_hbm_avail < _MIB:
+            raise ValueError(f"{total_hbm_used_gb=}GiB leaves "
+                             f"{total_hbm_avail_gb}GiB of "
+                             f"{total_hbm_limit_cap_gb=}GiB for the KV cache "
+                             "on this host (less than 1 MiB). Please consider "
+                             "increasing --gpu-memory-utilization from "
                              f"{gpu_memory_utilization} to a larger value.")
+        if total_hbm_avail <= 0:
+            min_hbm_avail_gb = round(total_hbm_avail / utils.GBYTES, 2)
+            raise ValueError(
+                "Another host has no HBM left for the KV cache (smallest "
+                f"per-host budget {min_hbm_avail_gb}GiB; this host has "
+                f"{total_hbm_avail_gb}GiB). Please consider increasing "
+                f"--gpu-memory-utilization from {gpu_memory_utilization} to "
+                "a larger value.")
+
         return total_hbm_avail
 
     def execute_model(
