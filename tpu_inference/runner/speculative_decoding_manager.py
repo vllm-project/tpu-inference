@@ -26,6 +26,7 @@ from tpu_inference.layers.common.sharding import ShardingAxisName
 from tpu_inference.runner import utils as runner_utils
 from tpu_inference.runner.utils import SpecDecodeMetadata
 from tpu_inference.spec_decode.jax.eagle3 import Eagle3Proposer
+from tpu_inference.spec_decode.jax.suffix import TpuSuffixProposer
 from tpu_inference.spec_decode.methods import uses_eagle
 from tpu_inference.spec_decode.ngram_proposer import NgramProposer
 from tpu_inference.utils import device_array, safe_device_get
@@ -84,9 +85,19 @@ class SpeculativeDecodingManager:
         hidden_states: Optional[jnp.ndarray] = None,
     ) -> None:
         if async_scheduling:
-            assert uses_eagle(self.runner.speculative_config), (
-                "async scheduling is only supported with eagle3 spec decoding")
-        if self.runner.speculative_config.method == "ngram":
+            assert (uses_eagle(self.runner.speculative_config)
+                    or self.runner.speculative_config.method == "suffix"), (
+                        "async scheduling is only supported with eagle3 or "
+                        "on-TPU suffix spec decoding")
+        if self.runner.speculative_config.method == "suffix":
+            self._draft_token_ids = self.propose_suffix_draft_token_ids(
+                spec_decode_metadata,
+                sampled_output,
+                discard_sampled_tokens_req_indices,
+                async_scheduling,
+            )
+            self._req_indices_dp = spec_decode_metadata.req_indices_dp
+        elif self.runner.speculative_config.method == "ngram":
             assert isinstance(self.runner.drafter, NgramProposer)
             # For n-gram based proposer, the drafter run on host
             # cpu, therefore, we need to first copy the sampled
@@ -135,6 +146,29 @@ class SpeculativeDecodingManager:
             raise NotImplementedError(
                 f"Speculative decoding method "
                 f"'{self.runner.speculative_config.method}' is not supported.")
+
+    def propose_suffix_draft_token_ids(
+        self,
+        spec_decode_metadata: SpecDecodeMetadata,
+        sampled_output: jnp.ndarray,
+        discard_sampled_tokens_req_indices: list[int],
+        async_scheduling: bool,
+    ) -> list[list[int]] | jnp.ndarray:
+        assert isinstance(self.runner.drafter, TpuSuffixProposer)
+        draft_token_ids = self.runner.drafter.propose_on_tpu(
+            spec_decode_metadata,
+            sampled_output,
+            discard_sampled_tokens_req_indices,
+        )
+        num_spec = self.runner.speculative_config.num_speculative_tokens
+        if async_scheduling:
+            if jnp.ndim(draft_token_ids) == 1:
+                draft_token_ids = jnp.expand_dims(draft_token_ids, 1)
+            return draft_token_ids[:, :num_spec]
+        draft_token_ids = np.array(safe_device_get(draft_token_ids))
+        if draft_token_ids.ndim == 1:
+            draft_token_ids = np.expand_dims(draft_token_ids, axis=-1)
+        return draft_token_ids[:, :num_spec].tolist()
 
     def propose_dflash_draft_token_ids(
         self,
