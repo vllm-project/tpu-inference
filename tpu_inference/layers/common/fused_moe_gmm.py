@@ -856,10 +856,12 @@ def moe_gmm_local(x: jax.Array,
                                       cur_weights.reshape(-1),
                                       cur_mask.reshape(-1), topk)
         else:
+            # Only this chunk's tokens: with chunked reduce-scatter, gathering
+            # every token here would repeat the full result once per chunk.
             chunk_hidden = dense_gather_reduce(
                 gmm2_res,
-                topk_argsort_revert_indices,
-                topk_weights,
+                cur_indices,
+                cur_weights,
                 topk,
             )
         if enable_rs_kernel:
