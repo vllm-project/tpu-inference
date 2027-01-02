@@ -18,9 +18,11 @@ import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from tpu_inference.kernels.experimental.deepseek_v4.compress_and_store import (
-    compress_store_ref, config)
+    buffered_ref, compress_store_ref, config)
 from tpu_inference.kernels.experimental.deepseek_v4.compress_and_store import \
     kernel as compress_store
 from tpu_inference.kernels.experimental.deepseek_v4.compress_and_store import \
@@ -503,6 +505,89 @@ class CompressStoreTest(jtu.JaxTestCase):
                 and not jtu.is_device_tpu_at_least(version=7)):
             self.skipTest("skip csa_decode_batch_large on TPUv6e")
         self.run_compress_store_correctness(**cfg)
+
+    @parameterized.named_parameters(
+        ("rope_short_grid", config.Mode.CSA, 2),
+        ("rope_slot_reuse", config.Mode.CSA, 6),
+        ("indexer_short_grid", config.Mode.CSA_INDEXER, 2),
+        ("indexer_slot_reuse", config.Mode.CSA_INDEXER, 6),
+    )
+    def test_cache_writeback_buffer_lifetime(self, mode, num_tiles):
+        tile_n = 4
+        cfg = config.Configs.make(mode,
+                                  size_n=tile_n * num_tiles,
+                                  physical_page_size=32,
+                                  tile_n=tile_n)
+        is_rope = mode == config.Mode.CSA
+        cache_shape = (cfg.rope_cache_shape(1)
+                       if is_rope else cfg.cache_shape(1))
+        slots_per_row = cfg.hbm_pack if is_rope else cfg.tokens_in_second_minor
+
+        def kernel(slot_ref, is_first_ref, cache_ref, _):
+            allocations, specs, args = buffered_ref.create_allocs_and_specs(
+                cfg,
+                cache_ref=cache_ref,
+                rope_cache_ref=cache_ref,
+                state_cache_ref=None,
+                cos_sin_cache_ref=None,
+                positions_ref=None,
+                block_table_ref=None,
+                block_table_stride=0,
+                token_to_req_indices_ref=None,
+                kv_slot_mapping_ref=slot_ref,
+                is_first_mask_ref=is_first_ref,
+                is_first_mask_rope_ref=is_first_ref,
+            )
+            # Exercise the actual read/modify/write window independently of
+            # the compressor math. Only overwrite the first packed sub-slot.
+            window_index = 3 if is_rope else 1
+
+            def write_tile(window):
+                value = (pl.program_id(0) + 1).astype(jnp.uint8)
+                if is_rope:
+                    window[0, 0, :] = jnp.full((cache_shape[-1], ), value)
+                else:
+                    window[0, 0, 0, :] = jnp.full((cache_shape[-1], ), value)
+
+            pipeline = pltpu.emit_pipeline(write_tile,
+                                           grid=(num_tiles, ),
+                                           in_specs=[specs[window_index]],
+                                           out_specs=[])
+
+            def run(window):
+                pipeline(args[window_index], allocations=(window, ))
+
+            pl.run_scoped(run, allocations[window_index])
+
+        # Each tile updates a different HBM row. The rest of the cache must
+        # retain its original bytes, including neighbors in the updated row.
+        slots = np.full((num_tiles, tile_n), -1, np.int32)
+        slots[:, 0] = np.arange(num_tiles) * slots_per_row
+        slots = slots.ravel()
+        initial = np.random.default_rng(0).integers(0,
+                                                    256,
+                                                    size=cache_shape,
+                                                    dtype=np.uint8)
+        expected = initial.copy()
+        tile_values = np.arange(1, num_tiles + 1, dtype=np.uint8)
+        expected[0, :num_tiles, 0, :] = tile_values[:, None]
+        with jax.default_device(jax.local_devices(backend="cpu")[0]):
+            result = pl.pallas_call(
+                kernel,
+                out_shape=jax.ShapeDtypeStruct(cache_shape, jnp.uint8),
+                in_specs=[
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                ],
+                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+                input_output_aliases={2: 0},
+                # Distinguish the concurrent DMA events in the race detector.
+                interpret=pltpu.InterpretParams(detect_races=True,
+                                                vector_clock_size=64),
+            )(jnp.asarray(slots), jnp.asarray(slots >= 0),
+              jnp.asarray(initial))
+            self.assertArraysEqual(result, expected)
 
     def test_derive_aliases(self):
         # HCA: has_rope=True, has_rope_cache=False, num_scalar_prefetch=5

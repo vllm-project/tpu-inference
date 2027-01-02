@@ -35,7 +35,7 @@ class _BufferedRef(pltpu.BufferedRef):
         spec: pl.BlockSpec,
         dtype_or_type: jax.Array,
         buffer_type: pltpu.BufferType,
-        buffer_count: int,
+        buffer_count: int | tuple[int, int],
         use_lookahead: bool,
         cfgs: config.Configs,
     ):
@@ -462,11 +462,14 @@ def create_allocs_and_specs(
     is_indexer = cfgs.dims.mode == config.Mode.CSA_INDEXER
     buffer_type = (pltpu.BufferType.INPUT_OUTPUT
                    if is_indexer else pltpu.BufferType.OUTPUT)
+    # Read/modify/write windows need a third slot so the next copy-in
+    # cannot overwrite a slot whose asynchronous write-back is pending.
+    read_write_buffer_count = (2, 2)
     output_alloc = OutputRef.create(
         spec=output_spec,
         dtype_or_type=jnp.uint8,
         buffer_type=buffer_type,
-        buffer_count=2,
+        buffer_count=read_write_buffer_count if is_indexer else 2,
         use_lookahead=False,
         cfgs=cfgs,
     )
@@ -508,7 +511,7 @@ def create_allocs_and_specs(
             spec=rope_spec,
             dtype_or_type=jnp.uint8,
             buffer_type=pltpu.BufferType.INPUT_OUTPUT,
-            buffer_count=2,
+            buffer_count=read_write_buffer_count,
             use_lookahead=False,
             cfgs=cfgs,
         )
